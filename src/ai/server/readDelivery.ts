@@ -1,4 +1,3 @@
-import { acknowledgeCompleteNodeReads } from './nodeReadEvidence';
 import type { AppSnapshot, ContextManifest, ModelStep } from '../domain';
 import { isReceipted, originResultId } from './readVisibility';
 import { isDataRead } from './toolContextKinds';
@@ -22,22 +21,10 @@ export function acknowledgeReadDelivery(state:AppSnapshot,manifest:ContextManife
       call.presentedAt??=step.ordinal;
       call.firstDelivery??={manifestId:manifest.id,stepId:step.id,sequence:step.completedSequence};
     }
-  if(deliveredTask)acknowledgeCompleteNodeReads(state,manifest,deliveredTask);
   const sent=new Map(manifest.stageDraft?.entries.filter(e=>e.lifecycle==='temporary').map(e=>[e.id,e])??[]);
   const task=state.tasks.find(t=>t.id===step.taskId),stage=state.workspaces.find(w=>w.id===task?.workspaceId)?.contextStage;
   for(const entry of stage?.entries??[])if(sent.get(entry.id)?.contentSignature===entry.contentSignature&&sent.has(entry.id)){
     if(!entry.firstDeliveredStepId){entry.firstDeliveredStepId=step.id;entry.firstDeliveredSequence=step.completedSequence;}
     else if(entry.firstDeliveredStepId===step.id)entry.firstDeliveredSequence??=step.completedSequence;
-  }
-  const delivered=manifest.stageDraft?.directoryAreas,current=stage?.directoryAreas;
-  if(delivered&&current){
-    const shown=new Set(delivered.cache.renderGroups.flatMap(group=>group.memberEntryIds));
-    const pending=current.cache.entries.filter(entry=>entry.pendingFirstDelivery&&shown.has(entry.id)
-      &&delivered.cache.entries.some(sent=>sent.id===entry.id&&JSON.stringify(sent.replay)===JSON.stringify(entry.replay)))
-      .sort((a,b)=>(a.pendingEnteredOrder??Number.MAX_SAFE_INTEGER)-(b.pendingEnteredOrder??Number.MAX_SAFE_INTEGER)||a.id.localeCompare(b.id));
-    for(const entry of pending){
-      entry.firstEnteredOrder=current.cache.nextEnteredOrder++;
-      entry.pendingFirstDelivery=false;delete entry.pendingEnteredOrder;
-    }
   }
 }

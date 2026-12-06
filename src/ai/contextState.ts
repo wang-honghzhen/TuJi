@@ -66,9 +66,7 @@ export interface ContextBuildOptions { mode?: 'append' | 'refactor' | 'compact';
   /** Refill caused by the final notice check, even during a capacity maintenance round. */
   noticeRefill?:boolean;
   maintenanceIntent?: 'notice' | 'capacity' | 'ordinary';
-  canvasMaintenance?: import('./server/canvasRefresh').CanvasMaintenance;
   /** One private replay cache for all builds in a maintenance round. Never persisted. */
-  directoryMaintenance?: import('./server/directoryCacheState').DirectoryMaintenance;
   summaryMaintenance?: import('./server/summaryRegions').SummaryMaintenance;
   cold?: import('./server/coldStore').ColdSourceStore;
   noticeReceiptIds?: string[];
@@ -121,8 +119,6 @@ export interface FrozenRead { id: string; taskId: string; callId: string; canvas
   noteBinding?: { notebookId: string; noteId: string; version: number };
   /** Current system directory pagination, independent of model tool result lifetimes. */
   directoryView?: true;
-  directoryReplay?: import('./server/directoryEvidence').DirectoryReplayRequest;
-  pageGraphUsage?: import('./server/directoryEvidence').GraphUsageEvidence[][];
   originResultIds?: string[];
   pageBudget?: number;
   queryKey?:string;
@@ -144,18 +140,15 @@ export interface ExpansionUse { presented?: boolean; callId: string; order: numb
   messages: ProtocolMessage[]; sources: SourceRef[]; parts?: ExpansionPart[] }
 export interface ProgressEvent { id: string; taskId: string; version: number; text: string; sequence: number;
   createdAt: string; sourceRefs: SourceRef[] }
-export interface ContextStage { version: 1; generation: number; taskId: string; entries: PromptEntry[]; eventIds: string[];
+export interface ContextStage { canvasNoticeRevision?: number; sourceNoticeVersions?: import('./domain').Workspace['seenSourceVersions']; version: 1; generation: number; taskId: string; entries: PromptEntry[]; eventIds: string[];
   attachmentProtectionCalls?: string[];
   receiptedNoticeIds?: string[];
   taskNoticeBatch?: import('./server/taskNotices').TaskNoticeBatch;
   reviewFence?: string; reviewNoticeIds?: string[]; coveredReviewIds?: string[];
   pendingNoticeAttempt?:{fence:string;signature:string;availableTokens?:number;resourceBytes?:number;reasons:string[]};
-  canvasRefresh?:import('./server/canvasRefresh').CanvasRefreshState;
   canvasEvidenceFence?:string;
   retentionRevision?: number; retentionDraft?: RetentionDraft; directoryRegion?: DirectoryRegion;
-  directoryAreas?: import('./server/directoryCacheState').DirectoryAreas;
   summaryRegions?: import('./server/summaryRegions').SummaryRegions;
-  versionNotices?: import('./server/noticeMaintenance').NoticeState;
   removedTemporaryIds?: string[];
   residentTaskIds?: string[]; afterTaskId?: string;
   /** Uncommitted system directory snapshots, installed only with the request. */

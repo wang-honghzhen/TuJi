@@ -30,7 +30,11 @@ export function toolDescription(call:ToolCallRecord,snapshot?:ToolDescriptionSta
   const artifact=sourceIdArg?[...snapshot?.artifacts??[],...snapshot?.snapshots.flatMap(s=>s.artifacts??[])??[]].find(a=>a.id===sourceIdArg&&(!call.attachmentRead?.versions[a.id]||a.version===call.attachmentRead.versions[a.id])):undefined;
   const file=compact(artifact?.name??'资料',90);
   let description=scope;
-  if(call.name==='graph_read_directory')description=`${scope||'当前画布'} · ${args.mode==='children'?'直属子图目录':'子图目录树'}`;
+  if(call.name==='graph_list')description=(scope||'当前画布')+' · 目录大纲';
+  else if(call.name==='graph_analyze')description='画布结构分析 · '+compact(args.check);
+  else if(call.name==='graph_relations')description='查询关系 · '+(compact(args.kind)||'全部类型');
+  else if(call.name==='graph_edit')description=(args.operations?.length??0)+' 项画布操作 · '+compact(args.reason);
+  else if(call.name==='graph_read_directory')description=`${scope||'当前画布'} · ${args.mode==='children'?'直属子图目录':'子图目录树'}`;
   else if(call.name==='graph_read_subgraph')description=`${scope||'当前画布'} · 直属节点与关系`;
   else if(call.name==='graph_read_dependencies'){
     const direction=args.direction==='incoming'?'依赖此节点':args.direction==='both'?'双向依赖':'此节点依赖';

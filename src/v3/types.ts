@@ -71,13 +71,9 @@ export interface CanvasRecord {
   directories: Record<string, CanvasDirectory>;
   placements: Record<string, Placement>;
   collapsed: Record<string, true>;
-  /** Relative integer elevation for mounted regions on this canvas. An omitted offset inherits the parent plane. */
-  spatialLayerOffsets?: Record<string, number>;
   /** Canvas-only collision adjustments made while opening a folded region.
    * The canonical anchor remains unchanged, including shared document content. */
   presentationPlacements?: Record<string, Point & { parentId: string; baseX: number; baseY: number }>;
-  /** Branches removed from this canvas only; original document ownership is retained. */
-  excludedDocumentIds?: string[];
   /** Retained node references after a shared document layer is dissolved; these do not own the node. */
   nodeReferenceIds?: string[];
   isDraft?: boolean;

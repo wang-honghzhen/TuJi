@@ -94,7 +94,7 @@ export function capturePromptFork(state: AppSnapshot, source: Session, cold?: im
   const artifacts=effectiveArtifacts(state,latest,stage.residentTaskIds).flatMap(a=>a.artifact?[a.artifact]:[]);
   const requiredArtifacts=artifacts.map(a=>({id:a.id,version:a.version,hash:a.hash}));
   const requiredSummaries=archive.filter(s=>visited.has(s.id)).map(s=>({id:s.id,version:s.version}));
-  const requiredCalls=[...new Set([...stage.entries.flatMap(e=>e.readCallIds??[]),...stage.summaryRegions?.members.flatMap(m=>m.callIds)??[],...stage.canvasRefresh?.members.flatMap(m=>m.callIds)??[]])];
+  const requiredCalls=[...new Set([...stage.entries.flatMap(e=>e.readCallIds??[]),...stage.summaryRegions?.members.flatMap(m=>m.callIds)??[]])];
   const available=[...records,...artifactEvidence(artifacts,cold)].map(fullCoverage);
   if(!requiredCoverage.every(c=>covers(available,c)))return;
   const tools=sourceTools(state,source);
@@ -132,6 +132,9 @@ export function installPromptFork(state:AppSnapshot,workspace:Workspace,source:S
   workspace.inheritanceStatus={sourceSessionId:source.id,eligible:!notesDiverge&&destinationRouteMatches&&forkEligibility(fork,memory,state,selected,cold),reused:false,
     ...(fork?{fingerprint:fork.fingerprint}:{}),reason:notesDiverge?'已选择不继承来源会话笔记，将重新装配上下文':!fork?'来源没有兼容的已提交提示词快照':!destinationRouteMatches?'新会话默认模型路由与来源任务不同':!forkEligibility(fork,memory,state,selected,cold)?force?'来源快照依赖不完整，按可用历史装配':'所选任务顺序或内容不等于来源当前上下文':undefined};
   if(!workspace.inheritanceStatus.eligible||!fork)return false;
+  workspace.canvasSeen=structuredClone(original.canvasSeen??{});
+  workspace.lastSeenGraphRev=original.lastSeenGraphRev??state.graphRevision;
+  workspace.seenSourceVersions=structuredClone(original.seenSourceVersions??{});
   workspace.promptFork=fork;
   workspace.readRetention=structuredClone(original.readRetention??state.contextRetention??{version:1,revision:0,receipts:{}});
   workspace.frozenReads=structuredClone(original.frozenReads??[]);

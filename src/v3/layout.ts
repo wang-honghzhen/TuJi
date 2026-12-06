@@ -1,7 +1,6 @@
 import { nodeGeometry } from './nodeGeometry';
 import { canvasDirectory } from './canvas';
 import type {
-  CanvasDirectory,
   CanvasRecord,
   ConnectionSide,
   GraphEdge,
@@ -94,9 +93,6 @@ export interface RenderOptions extends EdgeVisibilityOptions {
   ignoreCollapse?: boolean;
   previousLod?: ReadonlySet<string>;
   focusIds?: ReadonlySet<string>;
-  /** In 3D, these branches stay open when their descendants occupy another
-   * plane or are selected. Explicitly folded groups still follow canvas state. */
-  spatialDetailAncestors?: ReadonlySet<string>;
   visibleIds?: ReadonlySet<string>;
   /** Geometry readers never pay for paths and labels. The UI delegates precise routing to a worker. */
   skipEdges?: boolean;
@@ -142,9 +138,9 @@ export function overlaps(a: Rect, b: Rect, gap = 0): boolean {
   );
 }
 
-function childrenOf(record: GraphRecord, canvas?: CanvasRecord): string[] {
+function childrenOf(record: GraphRecord): string[] {
   // The arrays are membership lists; iteration order has no product meaning.
-  return [...record.childNodeIds, ...record.childDocumentIds].filter((id) => !canvas?.excludedDocumentIds?.includes(id)).sort();
+  return [...record.childNodeIds, ...record.childDocumentIds].sort();
 }
 
 export function fallbackPlacementAt(index: number): Placement {
@@ -159,39 +155,17 @@ function placement(id: string, siblings: string[], positions: Record<string, Pla
   return positions[id] ?? fallbackPlacementAt(Math.max(0, siblings.indexOf(id)));
 }
 
-/** The 3D camera supplies the square root of projected area per world unit.
- * Keep very long groups open if they still span a substantial part of the view. */
-function spatialGroupThreshold(full: Rect, state: GraphState, dir?: CanvasDirectory, doc?: GraphRecord) {
-  if (!dir?.childIds.length && !doc?.childNodeIds.length && !doc?.childDocumentIds.length) return undefined;
-  const directNodes = doc ? doc.childNodeIds.length : dir!.childIds.reduce((count, id) => count + Number(!!state.nodes[id]), 0);
-  const span = Math.sqrt(full.width * full.height);
-  const bySize = Math.min(210 / span, 360 / Math.max(full.width, full.height));
-  // A single broad, densely populated leaf can fill the view even when each
-  // member has less than a readable thumbnail's worth of screen space.
-  const byDensity = 44 * Math.sqrt(directNodes) / span;
-  const fold = Math.min(.28, Math.max(bySize, byDensity));
-  return { fold, unfold: fold * 1.25 };
-}
-
 /** Display detail changes never change reserved geometry or child origins. */
 function displayRegionBounds(full: Rect, id: string, canvas: CanvasRecord | undefined,
-  options: RenderOptions, lod: Set<string>, stableZoom?: ZoomRange, spatial?: ReturnType<typeof spatialGroupThreshold>): Rect {
+  options: RenderOptions, lod: Set<string>, stableZoom?: ZoomRange): Rect {
   if (options.ignoreCollapse || !canvas || options.focusIds?.has(id)) return full;
   if (canvas.collapsed[id]) return collapsedRect;
-  if (options.spatialDetailAncestors && (!spatial || options.spatialDetailAncestors.has(id))) return full;
   const wasFolded = options.previousLod?.has(id) ?? false;
-  // 2D folds only tiny regions. 3D also considers the members' projected density.
-  const foldAt = spatial?.fold ?? Math.max(56 / full.width, 30 / full.height);
-  const unfoldAt = spatial?.unfold ?? Math.max(72 / full.width, 40 / full.height);
+  const foldAt = Math.max(56 / full.width, 30 / full.height);
+  const unfoldAt = Math.max(72 / full.width, 40 / full.height);
   if (options.zoom < (wasFolded ? unfoldAt : foldAt)) {
     lod.add(id);
     if (stableZoom) stableZoom.max = Math.min(stableZoom.max, unfoldAt);
-    if (spatial) {
-      // Preserve the group's center while opening corridors between adjacent summaries.
-      const width = Math.min(full.width * .74, full.height * 2.4);
-      const height = Math.min(full.height * .66, width * .62);
-      return { x: full.x + (full.width - width) / 2, y: full.y + (full.height - height) / 2, width, height };
-    }
     return collapsedRect;
   }
   if (stableZoom) stableZoom.min = Math.max(stableZoom.min, foldAt);
@@ -202,8 +176,7 @@ export function measureDocument(state: GraphState, documentId: string, canvas?: 
   options: RenderOptions = { zoom: 1 }, _visited = new Set<string>(), lod = new Set<string>(),
   geometry = getNaturalGeometry(state)): Rect {
   const doc = state.documents[documentId], full = doc ? geometry.document(documentId) : empty;
-  const spatial = options.spatialDetailAncestors && spatialGroupThreshold(full, state, undefined, doc);
-  return displayRegionBounds(full, documentId, canvas, options, lod, undefined, spatial);
+  return displayRegionBounds(full, documentId, canvas, options, lod);
 }
 
 function measureDirectory(state: GraphState, canvas: CanvasRecord, directoryId: string,
@@ -212,8 +185,7 @@ function measureDirectory(state: GraphState, canvas: CanvasRecord, directoryId: 
   const measured = geometry ?? getNaturalGeometry(state.canvases.includes(canvas) ? state : { ...state });
   const dir = canvasDirectory(canvas, directoryId), full = dir ? measured.directory(canvas, directoryId) : empty;
   if (directoryId === canvas.canvasId) return full;
-  const spatial = options.spatialDetailAncestors && spatialGroupThreshold(full, state, dir);
-  return displayRegionBounds(full, directoryId, canvas, options, lod, undefined, spatial);
+  return displayRegionBounds(full, directoryId, canvas, options, lod);
 }
 
 function center(rect: Rect): Point {
@@ -258,7 +230,6 @@ export function buildRenderModel(
   const { members, parents } = membership;
   const visited = new Set<string>();
   const visit = (id: string, parentId: string, anchor: Point, depth: number) => {
-    if (canvas.excludedDocumentIds?.includes(id)) return;
     if (options.visibleIds && !options.visibleIds.has(id)) return;
     if (visited.has(id)) return;
     visited.add(id);
@@ -268,9 +239,8 @@ export function buildRenderModel(
     if (!dir && !doc && !node) return;
     const kind: RenderBlock['kind'] = dir ? 'directory' : doc ? 'document' : 'node';
     const full = options.projection?.frames.get(id) ?? (dir ? geometry!.directory(canvas, id) : doc ? geometry!.document(id) : nodeGeometry(node!));
-    const spatial = options.spatialDetailAncestors && spatialGroupThreshold(full, state, dir, doc);
     const local = !options.projection && (dir || doc) && id !== canvas.canvasId
-      ? displayRegionBounds(full, id, canvas, options, lod, stableZoom, spatial) : full;
+      ? displayRegionBounds(full, id, canvas, options, lod, stableZoom) : full;
     const manualCollapse = Boolean(canvas.collapsed[id]) && !options.focusIds?.has(id);
     const folded = options.projection ? options.projection.compactGroups.has(id)
       : kind !== 'node' && !options.ignoreCollapse && (manualCollapse || lod.has(id));
@@ -285,12 +255,11 @@ export function buildRenderModel(
       depth,
       collapsed: folded,
       ...(options.projection && kind !== 'node' && { headerHeight: PLANAR_HEADER_HEIGHT }),
-      ...(spatial && lod.has(id) && { spatialSummary: { expandedRect: translate(full, anchor), unfoldScale: spatial.unfold } }),
     };
     blocks.push(block);
     byId.set(id, block);
     if (folded || node) return;
-    const childIds = dir ? dir.childIds.filter((child) => !canvas.excludedDocumentIds?.includes(child)).sort() : doc ? childrenOf(doc, canvas) : [];
+    const childIds = dir ? [...dir.childIds].sort() : doc ? childrenOf(doc) : [];
     const positions = dir ? canvas.placements : doc?.placements ?? {};
     const contentOrigin = regionContentOrigin(block);
     for (const childId of childIds) {
@@ -509,7 +478,7 @@ export function getFocusVisibleIds(
 export function getCanvasDocumentIds(state: GraphState, canvas: CanvasRecord): Set<string> {
   const result = new Set<string>();
   const visit = (id: string) => {
-    if (result.has(id) || !state.documents[id] || canvas.excludedDocumentIds?.includes(id)) return;
+    if (result.has(id) || !state.documents[id]) return;
     result.add(id);
     state.documents[id].childDocumentIds.forEach(visit);
   };

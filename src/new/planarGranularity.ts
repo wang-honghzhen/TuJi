@@ -205,7 +205,7 @@ function measurePlanarFrames(graph: GraphState, canvas: CanvasRecord, parents: R
     }
     const root = id === rootId, doc = graph.documents[id];
     const children = canvasDirectory(canvas, id)?.childIds ?? (doc ? [...doc.childNodeIds, ...doc.childDocumentIds] : []);
-    const order = root ? children : children.filter(child => !canvas.excludedDocumentIds?.includes(child)).sort();
+    const order = root ? children : [...children].sort();
     const placements = doc?.placements ?? canvas.placements;
     let left = 0, top = 0, right = 0, bottom = 0;
     const siblings = [];

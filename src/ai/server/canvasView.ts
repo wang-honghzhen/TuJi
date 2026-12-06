@@ -1,6 +1,5 @@
 import type { GraphState } from '@/v3/types';
 import { getCanvasPaths, type GraphPath } from '@/v3/paths';
-import { getSpatialLevels } from '@/v3/spatialLevels';
 import { canvasOf, graphEntityLookup } from './graph';
 import { hash } from './repository';
 type Row = GraphPath & { children: string[]; readable: boolean; version?: string; content: string; spatial?: { layer: number; offset: number } };
@@ -27,12 +26,9 @@ export function canvasIndex(graph: GraphState, canvasId: string, allowed: Set<st
     pathsById.get(id)?.segments.forEach(segment => included.add(segment.id));
   }
   const rows = new Map<string, Row>();
-  const levels = canvas.spatialLayerOffsets && getSpatialLevels(graph, canvas);
   for (const row of paths) if (included.has(row.id)) {
     const value = entity(row.id) as { content?: string; description?: string; metadata?: { description?: string } };
-    const layer = levels?.get(row.id) ?? 0, offset = canvas.spatialLayerOffsets?.[row.id] ?? 0;
     rows.set(row.id, { ...row, readable: allowed.has(row.id), children: [], version: allowed.has(row.id) ? hash(value) : undefined,
-      ...(allowed.has(row.id) && row.kind !== 'node' && (layer || offset) ? { spatial: { layer, offset } } : {}),
       content: allowed.has(row.id) ? value.content ?? value.metadata?.description ?? value.description ?? '' : '' });
   }
   for (const row of rows.values()) if (row.parentId) rows.get(row.parentId)?.children.push(row.id);

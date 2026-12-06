@@ -1,15 +1,21 @@
-import type { AppSnapshot, Task, SourceRef } from '../domain';
-import type { ContextStage, Observation, PromptEntry } from '../contextState';
+import type { AppSnapshot, Task, ToolCallRecord } from '../domain';
+import type { ContextStage, PromptEntry } from '../contextState';
 import { notebookWorkspace, notePayload, sameNoteContent } from '../notebook';
-import { visibleWriteCalls } from './writeAcknowledgements';
-import { sourceChanges, type SourceChange } from './sourceFreshness';
-import { renderNoticeFacts } from './contextUpdates';
 import { allRetainedCalls, isReceipted, originResultId } from './readVisibility';
 import { pageOrigin, returnedReadPages } from './readPageEvidence';
-import { captureNotebookCheck } from './notebookChecks';
-import { visibleCanvasEvidence } from './contextFreshness';
-import { canvasAvailability } from './unavailableCanvasReads';
-import { submittedSourceResolution } from './submittedSourceResolution';
+
+function visibleNoteWrites(stage: ContextStage, calls: ToolCallRecord[]): ToolCallRecord[] {
+  const byId = new Map(calls.map(c => [c.id, c]));
+  const delivered = new Set(stage.entries.flatMap(e => {
+    const requested = new Set(e.messages.flatMap(m => m.toolCalls?.map(c => c.id) ?? []));
+    const results = new Set(e.messages.filter(m => m.role === 'tool').map(m => m.toolCallId));
+    return e.coverage.flatMap(coverage => {
+      const call = byId.get(coverage.recordId);
+      return call && requested.has(call.providerCallId) && results.has(call.providerCallId) ? [call.id] : [];
+    });
+  }));
+  return calls.filter(c => c.noteWriteAcknowledgement && c.status === 'completed' && delivered.has(c.id)).sort((a,b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+}
 
 /** Identity survives partial reads; completeness is a separate, prompt-local fact. */
 export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextStage){
@@ -42,7 +48,7 @@ export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextSta
     }catch{/* Only structured notebook bodies prove a full version. */}
   }
   const calls=allRetainedCalls(state),visible=new Set(stage.entries.flatMap(e=>e.readCallIds??[]));
-  for(const call of visibleWriteCalls(stage,calls)){
+  for(const call of visibleNoteWrites(stage,calls)){
     const ack=call.noteWriteAcknowledgement;if(ack?.notebookId===notebook.id)add(ack.noteId,ack.version,true,call.id);
   }
   const groups=new Map<string,{id:string;version:number;total:number;pages:Set<number>}>();
@@ -91,52 +97,4 @@ export function appendNoteUpdates(state:AppSnapshot,task:Task,stage:ContextStage
       messages:[{role:'user',content:JSON.stringify({work_note:notePayload(note)})}]});
     stage.noteVersions[note.id]=note.version;
   }
-}
-
-export interface NoteNoticeFact {key:string;id:string;kind:string;state:unknown;deleted?:boolean;archived?:boolean;unread?:boolean;callIds:string[];changes?:SourceChange[]}
-export function noteNoticeLabels(fact:NoteNoticeFact,encode:(id:string)=>string){
-  if(fact.changes?.length)return {kind:'笔记依据变动',labels:fact.changes.map(change=>`${encode(fact.id)}←${encode(change.source.id)}${change.state==='unavailable'?'·不可用':''}`),detail:'核对来源'};
-  return {kind:'笔记变动',labels:[`${encode(fact.id)}·${fact.archived?'已归档':fact.deleted?'已删除':fact.unread?'未读':'正文'}`],
-    detail:fact.archived?'已归档，仍可用workspace_read_work_note或context_search_history查阅':fact.deleted?'旧内容仅供历史参考':'workspace_read_work_note重读'};
-}
-function resolveNoteNotices(state:AppSnapshot,task:Task,stage:ContextStage,observations?:Observation[],
-  availability=canvasAvailability(state,task,stage)){
-  const notebook=notebookWorkspace(state,state.sessions.find(s=>s.id===task.sessionId));
-  const facts:NoteNoticeFact[]=[];
-  if(!notebook)return {facts,sources:[] as SourceRef[],closure:[] as SourceRef[]};
-  const visible=visibleNoteEvidence(state,task,stage);
-  stage.noteVersions=Object.fromEntries([...visible].filter(([,v])=>v.complete.size).map(([id,v])=>[id,Math.max(...v.complete)]));
-  // Archived work notes are historical evidence — never emit them as `tracking: 'current'`
-  // in the submitted closure, or they would falsely trigger `SOURCE_CHANGED` on unrelated writes!
-  const archivedIds = new Set((notebook.archivedWorkNotes ?? []).map(n => n.id));
-  const sources:SourceRef[]=[...visible].map(([id,evidence])=>({kind:'note',id,
-    version:Math.max(...(evidence.complete.size?evidence.complete:evidence.versions)),
-    tracking:archivedIds.has(id)?'historical':'current'}));
-  const resolution=submittedSourceResolution(state,task,observations??(sources.length?visibleCanvasEvidence(state,task,stage):[]),()=>visible);
-  for(const note of notebook.workNotes){
-    const known=stage.noteVersions[note.id];
-    const versions=[...visible.get(note.id)?.versions??[]].sort((a,b)=>a-b),callIds=[...visible.get(note.id)?.callIds??[]].sort();
-    if(known!==note.version)facts.push({key:`note:${note.id}`,id:note.id,kind:'笔记变动',state:[versions,note.version],callIds,unread:!versions.length});
-    const shown=known===note.version?[note]:(notebook.noteVersions??[]).filter(n=>n.id===note.id&&versions.includes(n.version));
-    const citations=shown.flatMap(n=>n.sourceRefs);
-    const changes=citations.length?sourceChanges(state,task,resolution.freeze(citations),false).filter(change=>!availability.settleSource(change)):[];
-    if(changes.length)facts.push({key:`note-source:${note.id}`,id:note.id,kind:'笔记依据变动',state:[versions,changes],callIds,changes});
-  }
-  for(const [id,value] of visible)if(!notebook.workNotes.some(n=>n.id===id)){
-    const isArchived = Boolean(notebook.archivedWorkNotes?.some(n => n.id === id));
-    facts.push({key:`note:${id}`,id,kind:'笔记变动',
-      state:[[...value.versions].sort((a,b)=>a-b),isArchived?'archived':'deleted'],
-      ...(isArchived?{archived:true}:{deleted:true}),
-      callIds:[...value.callIds].sort()});
-  }
-  return {facts,sources,closure:resolution.freeze(sources)};
-}
-export function noteNoticeFacts(state:AppSnapshot,task:Task,stage:ContextStage,observations?:Observation[],
-  availability?:ReturnType<typeof canvasAvailability>){
-  return resolveNoteNotices(state,task,stage,observations,availability).facts;
-}
-export function noteVersionNotices(state:AppSnapshot,task:Task,stage:ContextStage,encode:(id:string)=>string,observations?:Observation[],
-  availability?:ReturnType<typeof canvasAvailability>){
-  const {facts,sources,closure}=resolveNoteNotices(state,task,stage,observations,availability);
-  return {lines:renderNoticeFacts(facts.map(f=>noteNoticeLabels(f,encode))),facts,sources,closure,check:captureNotebookCheck(state,task)};
 }

@@ -10,8 +10,7 @@ import { COLLAPSED_HEIGHT, COLLAPSED_WIDTH, RECORD_HEADER_HEIGHT, RECORD_PADDING
 const folded: Rect = { x: 0, y: 0, width: COLLAPSED_WIDTH, height: COLLAPSED_HEIGHT };
 const children = (state: GraphState, canvas: CanvasRecord, id: string) =>
   (canvasDirectory(canvas, id)?.childIds ?? (state.documents[id] ?
-    [...state.documents[id].childNodeIds, ...state.documents[id].childDocumentIds] : []))
-    .filter(child => !canvas.excludedDocumentIds?.includes(child));
+    [...state.documents[id].childNodeIds, ...state.documents[id].childDocumentIds] : []));
 
 /** A canonical move or reparent invalidates a previous view adjustment. */
 export function presentationPlacement(canvas: CanvasRecord, id: string, parentId: string, base: Placement): Placement {

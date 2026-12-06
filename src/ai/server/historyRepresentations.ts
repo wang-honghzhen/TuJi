@@ -211,7 +211,7 @@ export function receipt(call:ToolCallRecord) {
     error:value.message??value.error,...(value.details?{details:value.details}:{}),archiveEntry:call.id,readWith:'context_restore_records',bodyOmitted:true,...(publicContent?{publicContent}:{}),
     sources:call.resultSources,...(call.name==='workspace_update_work_notes'?{noteId:value.noteId,version:value.version}:{}),
     ...(call.name==='graph_propose_changes'?{temporary:value.temporary,affectedRefs:value.affectedRefs}:{}),
-    ...(call.name==='graph_apply_changes'?{affectedRefs:value.affectedRefs,userReview:value.userReview}: {})};
+    ...(['graph_edit','graph_apply_changes'].includes(call.name)?{affectedRefs:value.affectedRefs,userReview:value.userReview}: {})};
 }
 export function historicalCallBody(call:ToolCallRecord) {
   return {function:call.name,callId:call.id,operationId:call.operationId,status:call.status,
@@ -319,7 +319,7 @@ export function copySelectedSummaries(archive:SummarySnapshot[],records:Evidence
 
 export function snapshotEvidence(messages:ChatMessage[],calls:ToolCallRecord[],progress:import('../contextState').ProgressEvent[],notes:import('../domain').Note[]=[],fallbackTaskId='',state?:Pick<AppSnapshot,'changes'|'canvasReviewStates'>,taskNotices:import('./taskNotices').TaskNotice[]=[]):Evidence[]{
   const result:Evidence[]=[];
-  const changeIds=new Set(calls.filter(c=>c.name==='graph_apply_changes').flatMap(c=>{try{return [JSON.parse(c.result??'{}').changeSetId];}catch{return [];}}));
+  const changeIds=new Set(calls.filter(c=>['graph_edit','graph_apply_changes'].includes(c.name)).flatMap(c=>{try{return [JSON.parse(c.result??'{}').changeSetId];}catch{return [];}}));
   if(state)for(const d of allReviewDecisions(state).filter(d=>d.action==='revert'&&d.changes.some(c=>changeIds.has(c.changeSetId)))){
     const text=reviewDecisionText(d);result.push({id:d.id,taskId:d.changes[0]?.taskId??fallbackTaskId,version:digest(text),text,sources:[],user:false,order:Date.parse(d.createdAt),createdAt:d.createdAt});
   }

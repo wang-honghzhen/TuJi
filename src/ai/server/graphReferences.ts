@@ -115,13 +115,13 @@ export function sessionGraphReferences(state: AppSnapshot, sessionId: string, cr
 }
 
 /** The copy continues the visible object's handle, only on the canvas that was replaced. */
-export function rebindCanvasReferences(state: AppSnapshot, canvasId: string, mapping: Record<string, string>) {
+export function rebindCanvasReferences(state: AppSnapshot, canvasId: string, mapping: Record<string, string>, preferCopy=false) {
   const table = canvasGraphReferences(state, canvasId); if (!table || !state.graph) return 0;
   const members = canvasMemberIds(state.graph, canvasId), previous: Record<string, string> = {};
   for (const [alias, oldId] of Object.entries(table.aliases)) {
     const fresh = mapping[oldId];
     // If an original is still visible elsewhere here, the two objects must get distinct handles.
-    if (!fresh || members.has(oldId) || !members.has(fresh)) continue;
+    if (!fresh || fresh===oldId || !preferCopy&&members.has(oldId) || !members.has(fresh)) continue;
     requireValue(!Object.values(table.aliases).includes(fresh), '副本短引用已经分配，请重新操作', 'REFERENCE_CONFLICT');
     previous[oldId] = alias; table.aliases[alias] = fresh;
   }
@@ -250,11 +250,11 @@ export function graphReferenceCodec(
 }
 
 type Translate = (id: string, hint?: string, missing?: boolean) => string;
-const scalarRefs = new Set(['subgraphRef', 'rootRefId', 'membershipFor', 'refId', 'edgeId', 'nodeId', 'parentId', 'sourceNodeId', 'targetNodeId',
+const scalarRefs = new Set(['newSubgraphRef','under','fromSubgraph','toSubgraph','targetId','subgraphRef', 'rootRefId', 'membershipFor', 'refId', 'edgeId', 'nodeId', 'parentId', 'sourceNodeId', 'targetNodeId',
   // Ids the model hands back to a function: attachments, summaries, work notes, receipts, change sets.
   'taskMessageId', 'messageId', 'chunkId', 'artifactId', 'sourceId', 'summaryId', 'noteId', 'pointerId', 'treeId', 'scopeId', 'blockId', 'changeSetId', 'operationId',
   'sourceRefId', 'targetRefId', 'sessionId', 'sourceSessionId', 'taskRef', 'currentTask', 'recordId', 'callId', 'originResultId', 'archiveEntry', 'archiveRef', 'taskId', 'originTaskId', 'stepId', 'toolCallId', 'scope']);
-const arrayRefs = new Set(['addMemberIds','removeMemberIds','addSubjectIds','removeSubjectIds', 'dependencyRefs', 'memberIds', 'subjectIds', 'targets', 'missingIds', 'refs', 'requestedRefs', 'displayedRefs', 'notDisplayedRefs', 'remainingRefs', 'selectedRefs', 'selectedIds', 'targetRefs', 'targetIds', 'explicitReadRefs', 'affectedRefs', 'childIds', 'childNodeIds', 'childDocumentIds', 'ids', 'recordIds', 'summaryIds', 'displayedSummaries', 'remainingSummaries', 'alreadyDisplayed', 'changeSetIds', 'operationIds', 'relatedOperationIds', 'callIds', 'taskIds', 'stepIds', 'toolCallIds', 'children', 'sourceTasks', 'boundaries', 'failedRefs', 'chunkIds', 'artifactIds', 'sourceIds', 'sessionRefs', 'archiveNoteIds', 'noteIds', 'archivedNoteIds']);
+const arrayRefs = new Set(['unavailable','wrapIds','addMemberIds','removeMemberIds','addSubjectIds','removeSubjectIds', 'dependencyRefs', 'memberIds', 'subjectIds', 'targets', 'missingIds', 'refs', 'requestedRefs', 'displayedRefs', 'notDisplayedRefs', 'remainingRefs', 'selectedRefs', 'selectedIds', 'targetRefs', 'targetIds', 'explicitReadRefs', 'affectedRefs', 'childIds', 'childNodeIds', 'childDocumentIds', 'ids', 'recordIds', 'summaryIds', 'displayedSummaries', 'remainingSummaries', 'alreadyDisplayed', 'changeSetIds', 'operationIds', 'relatedOperationIds', 'callIds', 'taskIds', 'stepIds', 'toolCallIds', 'children', 'sourceTasks', 'boundaries', 'failedRefs', 'chunkIds', 'artifactIds', 'sourceIds', 'sessionRefs', 'archiveNoteIds', 'noteIds', 'archivedNoteIds']);
 export const isReferenceField=(key:string,array=false)=>array?arrayRefs.has(key):key==='id'||scalarRefs.has(key);
 const searchArgumentFields = new Set(['query','scope','refId','segments','match','recursive','designTypes','output','limit','budget','sessionRefs','kinds','hasAttachments','folderPath','sortBy','protect','sourceIds','artifactIds','taskId','startPage','endPage','sectionId','regex']);
 /** The same key carries an enum in search requests/selection and an object ID in result data. */
@@ -287,10 +287,10 @@ export function translateGraphPayload(value: unknown, translate: Translate, miss
   const source = graphKinds.includes(kind);
   // A rendered chat message carries its own id; it belongs to the same series as other messages.
   const message = typeof value.role === 'string';
-  const hint = source || identityKinds.includes(kind) ? kind : message ? 'message'
+  const hint = kind==='subgraph'?'document':source || identityKinds.includes(kind) ? kind : message ? 'message'
     : kind === 'nodes' ? 'node' : kind === 'documents' ? 'document' : kind === 'edges' ? 'edge' : undefined;
   for (const [key, item] of Object.entries(value)) {
-    if (key === 'opaqueRows') { result[key] = item; continue; }
+    if (key === 'opaqueRows' || (key==='targets'&&value.op==='batchReplace')) { result[key] = item; continue; }
     if(key==='scope'&&isProtocolScope(value,item)){
       result[key]=item;continue;
     }
@@ -298,7 +298,7 @@ export function translateGraphPayload(value: unknown, translate: Translate, miss
     if (key === 'id' && value.kind === 'canvases') continue;
     // Any id that already carries a reference is shown as that reference — wherever it appears,
     // so a reference description never repeats its raw identity. A bare id never allocates one.
-    if (typeof item === 'string' && (scalarRefs.has(key) || key === 'id')) result[key] = translate(item, fieldHints[key]??(key==='blockId'?'tool_call':hint), key === 'id' ? false : missingSources);
+    if (typeof item === 'string' && (scalarRefs.has(key) || key === 'id')) result[key] = translate(item, (key==='sourceId'&&('op' in value||'targetId' in value||value.check==='shortest_path')||key==='targetId'?'node':fieldHints[key])??(key==='blockId'?'tool_call':hint), key === 'id' ? false : missingSources);
     else if (Array.isArray(item) && arrayRefs.has(key)) result[key] = item.map(ref => typeof ref === 'string' ? translate(ref, fieldHints[key], missingSources) : translateGraphPayload(ref, translate, missingSources));
     else if (key === 'temporaryRefs' && object(item)) result[key] = Object.fromEntries(Object.entries(item).map(([temp, ref]) => [temp, typeof ref === 'string' ? translate(ref, undefined, missingSources) : ref]));
     else result[key] = translateGraphPayload(item, translate, missingSources);

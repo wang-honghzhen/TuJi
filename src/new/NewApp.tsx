@@ -26,11 +26,9 @@ import { CanvasCreateDialog } from './components/CanvasCreateDialog';
 import { NameDialog } from './components/NameDialog';
 import { modeOf } from '@/v3/design';
 import { GraphActionDialog } from './components/GraphActionDialog';
-import { GraphTreeTransferDialog } from './components/GraphTreeTransferDialog';
 import { LayoutOrganizeDialog } from './components/LayoutOrganizeDialog';
 import type { CanvasFocusRequest, GraphActionRequest, GraphMutation, GraphMutationResult } from './graphActions';
-import { ownershipNotice, type StructureCommand, type StructureConflict } from '@/v3/structure';
-import { getRootDocumentIds } from '@/v3/documentTrees';
+import { ownershipNotice } from '@/v3/structure';
 import { useNewUiStore, useSidebarInsets } from './newUiStore';
 import { getCanvasDocumentIds } from '@/v3/layout';
 import type { Point, GraphState } from '@/v3/types';
@@ -53,7 +51,7 @@ const EMPTY_TARGETS: string[] = [];
  *  cannot be read at all, and the first start must still succeed: report what was skipped
  *  and start from an empty canvas. Browser storage is only read here, never rewritten. */
 function browserGraph() {
-  try { return { graph: bootstrap(), skipped: '' }; }
+  try { return { graph: bootstrap('migration'), skipped: '' }; }
   catch (cause) { return { graph: emptyGraph(), skipped: cause instanceof Error ? cause.message : '浏览器记录无法读取' }; }
 }
 let migration: Promise<{ skipped: string }> | undefined;
@@ -131,7 +129,6 @@ export default function NewApp() {
   const [actionRequest, setActionRequest] = useState<GraphActionRequest | null>(null);
   const [organizeRegionId, setOrganizeRegionId] = useState<string | null>(null);
   const [layoutPreviewGraph, setLayoutPreviewGraph] = useState<GraphState | null>(null);
-  const [pendingTransfer, setPendingTransfer] = useState<{ command: StructureCommand; conflicts: StructureConflict[]; revision: string } | null>(null);
   const [focusRequest, setFocusRequest] = useState<CanvasFocusRequest | null>(null), [notice, setNotice] = useState('');
   const focusSequence = useRef(0);
   const isLeftSidebarOpen = useNewUiStore(s => s.isLeftSidebarOpen), isRightSidebarOpen = useNewUiStore(s => s.isRightSidebarOpen);
@@ -153,7 +150,7 @@ export default function NewApp() {
     }
   }, [graphState, activeCanvasId]);
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 5500); return () => clearTimeout(timer); }, [notice]);
-  useEffect(() => { setActionRequest(null); setPendingTransfer(null); setFocusRequest(null); setOrganizeRegionId(null); setLayoutPreviewGraph(null); }, [activeCanvasId]);
+  useEffect(() => { setActionRequest(null); setFocusRequest(null); setOrganizeRegionId(null); setLayoutPreviewGraph(null); }, [activeCanvasId]);
   useEffect(() => {
     if (view !== 'canvas' || !composer.current) { setComposerBottomInset(0); return; }
     const element = composer.current;
@@ -165,7 +162,6 @@ export default function NewApp() {
 
   const visibleDocuments = useMemo(() => graphState && canvas ? getCanvasDocumentIds(graphState, canvas) : new Set<string>(), [graphState?.documents, canvas]);
   const documents = useMemo(() => graphState && canvas ? listDocumentMeta(graphState).filter(doc => modeOf(graphState.documents[doc.documentId]) === modeOf(canvas)) : [], [graphState?.documents, graphState?.edges, canvas?.canvasId, canvas?.mode]);
-  const rootDocumentIds = useMemo(() => new Set(graphState ? getRootDocumentIds(graphState) : []), [graphState?.documents]);
   const canvases = useMemo(() => graphState ? graphState.canvases.filter(c => !c.isDraft).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [], [graphState?.canvases]);
   const navigate = (id: string, forceSelect = false) => { useAiStore.getState().setView('canvas'); setFocusRequest({ id, forceSelect, sequence: ++focusSequence.current }); };
   const executeGraph = (command: object, canvasId = activeCanvasId, expectedFields?: Array<{ refId: string; field: string; value: string }>): Promise<GraphMutationResult & { cleanedEdges?: number; graphRevision: number }> => {
@@ -184,11 +180,7 @@ export default function NewApp() {
       if (result.id) navigate(result.id, true); if (result.cleanedEdges) setNotice(`已清理 ${result.cleanedEdges} 条失效边`);
       return result;
     } catch (cause) {
-      const failure = cause as Error & { details?: { conflicts?: StructureConflict[]; revision?: string } };
-      if (command.type !== 'createEdge' && command.type !== 'updateDesignNode' && failure.details?.conflicts && failure.details.revision) {
-        setPendingTransfer({ command, conflicts: failure.details.conflicts, revision: failure.details.revision }); return { ok: false, pending: true };
-      }
-      return { ok: false, error: failure.message || '结构保存失败' };
+      return { ok: false, error: cause instanceof Error ? cause.message : '结构保存失败' };
     }
   };
   const saveDirect = async (command: object) => {
@@ -227,7 +219,7 @@ export default function NewApp() {
     if (target === activeCanvasId) { void commitCanvasEntry(target,sessionId).catch(cause=>setNotice(String(cause))); return; }
     requestNavigation(() => commitCanvasEntry(target,sessionId));
   };
-  const openAction = (request: GraphActionRequest) => { setPendingTransfer(null); setActionRequest(request); };
+  const openAction = (request: GraphActionRequest) => { setActionRequest(request); };
   const moveDirectoryItems = (ids: string[], parentId: string) => {
     if (!graphState || !canvas) return;
     try {
@@ -329,7 +321,7 @@ export default function NewApp() {
       onRenameCanvas={target => setRename({ kind: 'canvas', id: target.canvasId, original: target.canvasName })}
       onOpenCanvas={id => openCanvas(id, true)} onCreateCanvas={() => { void createNewCanvas(); }} directoryPanel={directoryPanel} reviewPanel={reviewPanel}
       onSettings={() => { useNewUiStore.getState().setPreviewCanvasId(null); useAiStore.getState().setSettingsOpen(true); }} /></div>
-    <div className={`absolute inset-y-0 right-0 z-30`}><NewRightSidebar documents={documents} rootDocumentIds={rootDocumentIds}
+    <div className={`absolute inset-y-0 right-0 z-30`}><NewRightSidebar documents={documents}
       onRenameDocument={target => setRename({ kind: 'document', id: target.documentId, original: target.documentName })}
       activeDocumentIds={visibleDocuments}
       onAddDocument={add} onCreateDocument={() => setNaming('document')} directoryPanel={directoryPanel} reviewPanel={reviewPanel} canvasId={canvas.canvasId}
@@ -363,12 +355,6 @@ export default function NewApp() {
       }} />}
     {actionRequest && <GraphActionDialog key={`${activeCanvasId}:${actionRequest.type}:${actionRequest.id ?? ''}:${actionRequest.ids?.join(',') ?? ''}`}
       request={actionRequest} state={graphState} canvas={canvas} onSubmit={mutate} onClose={() => setActionRequest(null)} />}
-    {pendingTransfer && <GraphTreeTransferDialog key={pendingTransfer.revision} conflicts={pendingTransfer.conflicts} state={graphState}
-      targetId={pendingTransfer.command.type === 'registerDocument' ? pendingTransfer.command.id :
-        'parentId' in pendingTransfer.command ? pendingTransfer.command.parentId : undefined}
-      onCancel={() => { setPendingTransfer(null); setActionRequest(null); }}
-      onResolve={async choices => { const result = await mutate({ ...pendingTransfer.command, resolution: { revision: pendingTransfer.revision, choices } });
-        if (result.ok) { setPendingTransfer(null); setActionRequest(null); } return result; }} />}
     {organizeRegionId && <LayoutOrganizeDialog state={graphState} canvas={canvas} graphRevision={graphRevision} initialRegionId={organizeRegionId}
       onInspect={id => setFocusRequest({ id, sequence: ++focusSequence.current })}
       onPreview={setLayoutPreviewGraph} onClose={() => { setOrganizeRegionId(null); setLayoutPreviewGraph(null); }} />}

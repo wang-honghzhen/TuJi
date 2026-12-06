@@ -64,14 +64,8 @@ export function validateDesign(state: GraphState): void {
     const mode = canvasMode(doc.mode);
     doc.childNodeIds.forEach(id => checkNode(id, mode));
     for (const id of doc.childDocumentIds) if (state.documents[id] && modeOf(state.documents[id]) !== mode) throw new Error('探索与设计图文档不能互相引入');
-    if (mode === 'design' && doc.kind === 'document') {
-      let parent = parents.get(doc.documentId); const seen = new Set<string>();
-      while (parent && !seen.has(parent)) {
-        seen.add(parent);
-        if (state.documents[parent].kind === 'document') throw new Error('设计图文档不能嵌套；请将图文档放在画布目录中');
-        parent = parents.get(parent);
-      }
-    }
+    if (doc.kind === 'document' && parents.has(doc.documentId))
+      throw new Error('图文档不能嵌套；请将图文档放在画布顶层或画布局部普通子图中');
   }
   for (const canvas of state.canvases) {
     const mode = canvasMode(canvas.mode);

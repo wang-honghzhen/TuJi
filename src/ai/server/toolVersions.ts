@@ -2,10 +2,6 @@ import type { AppSnapshot, ContextManifest, SourceRef, Task, ToolCallRecord } fr
 import { visibleNoteEvidence } from './noteFreshness';
 import { requireValue } from './errors';
 import { withoutToolVersions } from './toolVersionProtocol';
-import { graphFieldVersion } from './graphReadTables';
-import { translateGraphPayload } from './graphReferences';
-import { canvasKey } from './canvasReadEvidence';
-import { isNavigationScope } from './graphQueries';
 
 /** Persisted on the submitted manifest, never added to messages or tools. */
 export interface ToolVersionBindings {
@@ -38,18 +34,6 @@ export function captureToolVersions(state:AppSnapshot,task:Task,manifest:Context
   const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
   const progressSpans=new Map<string,Array<{start:number;end:number}>>();
   const archiveProgressFragments=new Map<string,{recordIds:string[];totalLength:number;parts:Map<number,string>}>();
-  const bodyReadKeys=new Map<string,Set<string>>();
-  const navigationPages=new Map<string,Map<string,string>>();
-  for(const observation of manifest.canvasChecks??[]){
-    const {canvasPage,graphQuery}=observation;
-    if(!canvasPage||observation.evidenceUnknown||observation.canvasId!==task.canvasId
-      ||graphQuery?.tool!=='graph_search'||!isNavigationScope(graphQuery.arguments.scope))continue;
-    const fields=new Map<string,string>();
-    for(const {refId,field,start,version} of observation.canvasFacts??[])
-      if(start===undefined&&(field==='name'||field==='path'))fields.set(toolReadKey('graph_read_object_field',{refId,field}),version);
-    navigationPages.set(JSON.stringify([canvasPage.pointerId,canvasPage.page]),fields);
-  }
-  const navigationFields=new Map<string,string>();
   const sourceKeys=new Set<string>(),recordIds=new Set(manifest.items.flatMap(i=>i.derivedFrom));
     const addSource=(raw:unknown)=>{
     if(!object(raw)||!kinds.has(String(raw.kind))||typeof raw.id!=='string'||!validVersion(raw.version))return;
@@ -61,62 +45,12 @@ export function captureToolVersions(state:AppSnapshot,task:Task,manifest:Context
       ...(raw.tracking==='current'||raw.tracking==='historical'?{tracking:raw.tracking}:{})} as SourceRef;
     const key=JSON.stringify(source);if(!sourceKeys.has(key)){sourceKeys.add(key);versions.sources.push(source);}
   };
-  const rememberRead=(name:string,args:Record<string,unknown>)=>{
-    const version=args.expectedVersion??args.expectedRelationVersion;
-    if(typeof args.refId==='string'&&typeof version==='string'){
-      const id=decode(args.refId),key=toolReadKey(name,{...args,refId:id});versions.reads[key]=version;
-      if(name==='graph_read_node_content'&&args.field===undefined){
-        const keys=bodyReadKeys.get(id)??new Set<string>();keys.add(key);bodyReadKeys.set(id,keys);
-      }
-    }
-  };
-  const visit=(value:unknown,readSources=new Map<string,string>(),activePointerId?:string):void=>{
-    if(Array.isArray(value)){value.forEach(item=>visit(item,readSources,activePointerId));return;}
+  const visit=(value:unknown,activePointerId?:string):void=>{
+    if(Array.isArray(value)){value.forEach(item=>visit(item,activePointerId));return;}
     if(!object(value))return;
-    const pointerId=typeof value.pointerId==='string'?decode(value.pointerId):activePointerId;
+    const pointerId=typeof value.pointerId==="string"?decode(value.pointerId):activePointerId;
     if(Array.isArray(value.sources))value.sources.forEach(addSource);
     if(Array.isArray(value.sourceRefs))value.sourceRefs.forEach(addSource);
-    if(['ok','partial'].includes(String(value.status))&&object(value.data)&&Array.isArray(value.sources)){
-      readSources=new Map();
-      for(const source of value.sources)if(object(source)&&['node','document'].includes(String(source.kind))&&typeof source.id==='string'&&typeof source.version==='string'){
-        const id=decode(source.id);readSources.set(id,source.version);
-      }
-      if(value.data.kind==='graph_search'&&value.data.output==='cards'&&typeof value.pointerId==='string'&&Array.isArray(value.data.items)){
-        const observed=navigationPages.get(JSON.stringify([decode(value.pointerId),value.page]));
-        if(observed)for(const card of value.data.items){
-          if(!object(card)||typeof card.refId!=='string')continue;
-          const refId=decode(card.refId);
-          for(const field of ['name','path'] as const){
-            if(card[field]===undefined||card[`${field}ReadWith`])continue;
-            const data=translateGraphPayload(card[field],decode);
-            const key=toolReadKey('graph_read_object_field',{refId,field});
-            if(observed.get(key)===canvasKey(data))navigationFields.set(key,graphFieldVersion(refId,field,data));
-          }
-        }
-      }
-    }
-    if(typeof value.refId==='string'){
-      const id=decode(value.refId),version=readSources.get(id);
-      if(version && typeof value.content==='string' && (value.field===undefined||value.field==='content')){
-        const text=value.content,start=typeof value.start==='number'?value.start:0,total=typeof value.contentLength==='number'?value.contentLength:text.length;
-        for(const key of bodyReadKeys.get(id)??[]){
-          const [, , , from,to]=JSON.parse(key);
-          if(from===null && start===0&&text.length===total)versions.reads[key]=graphFieldVersion(id,'content',text);
-          else if(typeof from==='number'&&typeof to==='number'&&from>=start&&to<=start+text.length)
-            versions.reads[key]=canvasKey([total,text.slice(from-start,to-start)]);
-        }
-      }
-      // Complete replacement fields supersede an older truncated-field entry.
-      // Hash the delivered value, never an unobserved live database field.
-      if(version)for(const field of ['name','path','design']){
-        const key=toolReadKey('graph_read_object_field',{refId:id,field});
-        if(versions.reads[key]&&value[field]!==undefined&&!value[`${field}ReadWith`])
-          versions.reads[key]=graphFieldVersion(id,field,translateGraphPayload(value[field],decode));
-      }
-    }
-    if(typeof value.tool==='string'&&object(value.arguments))rememberRead(value.tool,value.arguments);
-    if(typeof value.refId==='string'&&object(value.relations)&&typeof value.relations.version==='string')
-      rememberRead('graph_read_node_edges',{refId:value.refId,expectedRelationVersion:value.relations.version});
     // Separate index-only source metadata (catalog, outline cache, inspection) from body-granting citations!
     if (value.grantsBodyCitation === false || value.representation === 'index' || value.representation === 'index_only'
       || value.kind === 'attachment_catalog' || value.kind === 'source_inspection') {
@@ -178,13 +112,6 @@ export function captureToolVersions(state:AppSnapshot,task:Task,manifest:Context
         addSource({ kind: 'artifact', id: value.artifactId, version: value.version, ...(vk ? { versionKey: vk } : {}), start: value.start, end: value.end, ...(Number.isSafeInteger(value.page) ? { page: value.page } : {}) });
       }
     }
-    // A conflict receipt offers a new read target, not evidence that its body
-    // was read. Bind that recovery entry without advancing write dependencies.
-    if(value.status==='error'&&value.code==='VERSION_CONFLICT'&&object(value.details)&&Array.isArray(value.details.conflicts))
-      for(const conflict of value.details.conflicts)if(object(conflict)&&typeof conflict.refId==='string'){
-        const version=conflict.currentRelationVersion??(conflict.dependency==='incident_edges'?conflict.currentVersion:undefined);
-        if(typeof version==='string')rememberRead('graph_read_node_edges',{refId:conflict.refId,expectedRelationVersion:version});
-      }
     // Recover a large checkpoint by its immutable host record and exact spans.
     // Literal text is compared, never interpreted as a version declaration.
     if(typeof value.recordId==='string'&&typeof value.content==='string'&&typeof value.start==='number'&&typeof value.end==='number'){
@@ -223,7 +150,7 @@ export function captureToolVersions(state:AppSnapshot,task:Task,manifest:Context
         versions.handoff = Math.max(versions.handoff ?? 0, progress.version);
     }
     // Never inspect opaque table rows or free-form user prose for host evidence declarations.
-    for(const [key,item] of Object.entries(value))if(!['arguments','text','content','summary','newContent','newSummary','opaqueRows'].includes(key))visit(item,readSources,pointerId);
+    for(const [key,item] of Object.entries(value))if(!['arguments','text','content','summary','newContent','newSummary','opaqueRows'].includes(key))visit(item,pointerId);
   };
   const stage=manifest.stageDraft;
   if(stage){
@@ -296,7 +223,6 @@ export function captureToolVersions(state:AppSnapshot,task:Task,manifest:Context
   for(const [id,version] of Object.entries(versions.notes))addSource({kind:'note',id,version});
   // A confirmed current navigation field can refresh its old entry regardless of
   // the order of cached messages. It cannot open a body reader or cite a node.
-  for(const [key,version] of navigationFields)if(versions.reads[key])versions.reads[key]=version;
   return versions;
 }
 
@@ -314,6 +240,7 @@ export function bindToolVersions(state:AppSnapshot,task:Task,call:ToolCallRecord
   // Older queued calls retain their original explicit preconditions. They must
   // never be silently rebound to whatever is latest when the process restarts.
   if(!captured)return input;
+  if(call.name.startsWith("graph_"))return input;
   const args=withoutToolVersions(call.name,input);
   const sourceIdArg = typeof args.sourceId === 'string' ? args.sourceId : typeof args.artifactId === 'string' ? args.artifactId : undefined;
   if(['workspace_read_artifact','workspace_view_artifact','workspace_search_artifacts','workspace_read_source','workspace_view_source','workspace_inspect_source','workspace_search_sources','workspace_query_table'].includes(call.name)&&sourceIdArg){
@@ -375,24 +302,6 @@ export function bindToolVersions(state:AppSnapshot,task:Task,call:ToolCallRecord
       expectedArchiveVersions[targetId]=ver;
     }
     args.expectedArchiveVersions=expectedArchiveVersions;
-  }
-  if(args.current!==true&&['graph_read_node_content','graph_read_directory_content','graph_read_object_field'].includes(call.name)){
-    const exact=captured.reads[toolReadKey(call.name,args)];
-    let version:string|undefined=exact;
-    if(!version&&call.name==='graph_read_node_content'&&(args.start!==undefined||args.end!==undefined)){
-      version=captured.reads[toolReadKey(call.name,{refId:args.refId})];
-      version??=captured.sources.filter(s=>s.kind==='node'&&s.id===args.refId).at(-1)?.version as string|undefined;
-      requireValue(typeof version==='string','该正文范围缺少已知版本；需要当前范围时可另开快照。','VERSION_BINDING_REQUIRED',
-        {executed:false,nextAction:'read_current_range',readWith:{tool:call.name,arguments:{...args,current:true}}});
-    }
-    if(version)args.expectedVersion=version;
-  }
-  if(call.name==='graph_read_node_edges'&&args.current!==true){
-    const bind=(row:Record<string,unknown>)=>{
-      const version=captured.reads[toolReadKey(call.name,row)];return {...row,...(version?{expectedRelationVersion:version}:{})};
-    };
-    if(Array.isArray(args.requests))args.requests=args.requests.map(row=>bind(row as Record<string,unknown>));
-    else Object.assign(args,bind(args));
   }
   if(Array.isArray(args.sourceRefs))args.sourceRefs=args.sourceRefs.map(raw=>{
     const ref=raw as SourceRef;

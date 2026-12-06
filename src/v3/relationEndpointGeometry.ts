@@ -67,7 +67,6 @@ export function relationEndpointGeometry(state: GraphState, canvas: CanvasRecord
       const children = canvasDirectory(canvas, id)?.childIds ?? (state.documents[id]
         ? [...state.documents[id].childNodeIds, ...state.documents[id].childDocumentIds] : []);
       for (const child of children) {
-        if (view && canvas.excludedDocumentIds?.includes(child)) continue;
         const base = (state.documents[id]?.placements ?? canvas.placements)[child]; if (!base) continue;
         const placement = view ? presentationPlacement(canvas, child, id, base) : base;
         visit(child, { x: point.x + RECORD_PADDING + placement.x, y: point.y + RECORD_HEADER_HEIGHT + RECORD_PADDING + placement.y });

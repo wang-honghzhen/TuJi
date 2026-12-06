@@ -62,14 +62,14 @@ export function getCanvasMembership(state: GraphState, canvas: CanvasRecord): Ca
   const cached = membershipCache.get(state)?.get(canvas);
   if (cached) return cached;
   const hierarchy = getHierarchyIndex(state); retainHierarchyIndex(state, hierarchy);
-  const membershipKey = JSON.stringify([canvas.canvasId, canvas.excludedDocumentIds]);
+  const membershipKey = canvas.canvasId;
   const attached = state.canvases.includes(canvas);
   const shared = attached && membershipByHierarchy.get(hierarchy)?.get(membershipKey);
   if (shared) return shared;
   const members = new Set<string>();
   const parents = new Map<string, string>();
   const walkDoc = (id: string, parent: string, visited: Set<string>) => {
-    if (!state.documents[id] || visited.has(id) || canvas.excludedDocumentIds?.includes(id)) return;
+    if (!state.documents[id] || visited.has(id)) return;
     visited.add(id);
     members.add(id);
     parents.set(id, parent);

@@ -13,8 +13,8 @@ export const DESIGN_MODE_INSTRUCTIONS = [
   CANVAS_EDITING_INSTRUCTIONS,
   '【设计画布记录】',
   '方案(proposal)：正文记录设计及必要说明，无pros/cons字段。组合(combination)：memberIds列成员方案，pros/cons按需评价组合，可省略，不凑优缺点。流程(flow)：正文写完整流程，subjectIds关联所述方案或组合。通用(general)：记录目标、约束、依据、待确认项及取舍结论。目录按内容组织，不强制按类型分。',
-  '用createNode.design创建。updateDesignNode的designPatch仅改指定字段，省略保留，数组完整替换，空串或空数组清空；与design完整替换互斥，切换类型用design并保留未改内容。局部修改前完整读取目标名称、正文和设计字段，分段须同版本且全部交付；有效完整读取可复用，缺字段或版本冲突时补读，无需重读无关成员正文。designListPatch用addMemberIds/removeMemberIds或addSubjectIds/removeSubjectIds增删列表，与design/designPatch互斥，保留其他字段。graph_read_design_references查询当前画布组合成员或流程引用的正反方向，普通边不能替代。组合连线只由memberIds维护；subjectIds不是组合成员或普通边。',
-  '画布模式固定；只允许同模式图文档，设计图文档不可嵌套，可在画布局部目录间移动展示入口。',
+  'graph_edit 的 createNode / updateNode 支持设计字段。用 design 替换类型与字段，designPatch 修改指定字段，designListPatch 增删组合成员或流程引用。graph_relations 的 kind 可选 design_member 或 design_subject。',
+  '画布模式固定，只允许同模式图文档。',
 ].join('\n');
 
 /** Compatibility name; both callers use the same current protocol rules. */

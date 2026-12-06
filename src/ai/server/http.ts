@@ -7,7 +7,6 @@ import type { CanvasSource } from '../sources';
 import { Application } from './application';
 import { ApiConfiguration } from './apiConfiguration';
 import { Repository, type RepositoryUpdate } from './repository';
-import { StructureConfirmationRequired } from '@/v3/structure';
 
 export { Application, Repository };
 
@@ -326,10 +325,6 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Local
         if (response.headersSent) {
           try { response.end(); } catch { /* ignore */ }
           return;
-        }
-        if (error instanceof StructureConfirmationRequired) {
-          json(response, 409, { error: error.message, code: 'STRUCTURE_CONFIRMATION_REQUIRED',
-            details: { conflicts: error.conflicts, revision: error.revision } }); return;
         }
         const value = error as { message?: string; status?: number; code?: string; details?: unknown };
         const expected = typeof value.status === 'number' && value.status >= 400 && value.status < 600;

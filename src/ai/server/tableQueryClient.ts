@@ -1,3 +1,4 @@
+import type { CanvasRegexInput, CanvasRegexMatch } from './tableQueryWorker';
 import { fork } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -29,7 +30,7 @@ function resolveTableQueryWorker(): string | undefined {
 }
 
 function runInSandboxChild<T>(
-  payload: TableQueryWorkerInput | RegexSearchWorkerInput,
+  payload: TableQueryWorkerInput | RegexSearchWorkerInput | CanvasRegexInput,
   timeoutMs: number,
   timeoutMessage: string,
   timeoutCode: string,
@@ -133,4 +134,10 @@ export async function runIsolatedRegexSearch(
     options.signal,
   );
   return resp.matches;
+}
+
+export async function canvasRegex(input:Omit<CanvasRegexInput,'mode'>,signal?:AbortSignal) {
+  const result=await runInSandboxChild<{ok:true;matches:CanvasRegexMatch[]}>(
+    {mode:'canvas_regex',...input},1800,'正则检索超时，请缩小范围或简化表达式','REGEX_TIMEOUT',signal);
+  return result.matches;
 }

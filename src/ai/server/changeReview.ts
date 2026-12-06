@@ -4,7 +4,6 @@ import type { GraphState } from '@/v3/types';
 import { buildRenderModel } from '@/v3/layout';
 import { normalizeStructureSelection } from '@/v3/structure';
 import { getCanvasPaths } from '@/v3/paths';
-import { setSubgraphLayer } from '@/v3/spatialLevels';
 import { normalizedGraph, graphDiff, memberIds } from './graph';
 import { hash, id, now } from './repository';
 import { requireValue } from './errors';
@@ -33,10 +32,8 @@ export function reviewPatchDeltas(patches:GraphPatch[]): ReviewDelta[] {
     const walk = (a: unknown, b: unknown, path: string[]) => {
       if (same(a, b) || ignored.has(path.at(-1) ?? '')) return;
       const base = { collection: patch.collection, id: patch.id, path };
-      if (path.length === 1 && path[0] === 'spatialLayerOffsets') {
-        const old = object(a) ? a : {}, next = object(b) ? b : {};
-        for (const ref of new Set([...Object.keys(old), ...Object.keys(next)])) walk(old[ref], next[ref], [...path, ref]);
-      } else if (path.includes('placements') || path.includes('presentationPlacements')) {
+      if (patch.collection === 'canvases' && path[0] === 'spatialLayerOffsets') return;
+      if (path.includes('placements') || path.includes('presentationPlacements')) {
         if (path.at(-1) === 'placements' || path.at(-1) === 'presentationPlacements') {
           for (const key of new Set([...Object.keys(object(a) ? a : {}), ...Object.keys(object(b) ? b : {})]))
             walk(object(a) ? a[key] : undefined, object(b) ? b[key] : undefined, [...path, key]);
@@ -44,7 +41,7 @@ export function reviewPatchDeltas(patches:GraphPatch[]): ReviewDelta[] {
       } else if (memberships.has(path.at(-1) ?? '') && (a === undefined || Array.isArray(a)) && (b === undefined || Array.isArray(b))) {
         const old = (a ?? []) as string[], next = (b ?? []) as string[];
         for (const member of new Set([...old, ...next])) if (old.includes(member) !== next.includes(member))
-          result.push({ ...base, member, before: old.includes(member), after: next.includes(member), beforeIndex: old.indexOf(member) });
+          result.push({ ...base, member, before: old.includes(member), after: next.includes(member), beforeIndex: old.indexOf(member), ...(a===undefined?{beforeAbsent:true}:{}) });
       } else if (object(a) && object(b)) {
         for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) walk(a[key], b[key], [...path, key]);
       } else result.push({ ...base, before: a, after: b });
@@ -106,9 +103,16 @@ export function captureReviewUnits(before: GraphState, after: GraphState, canvas
       return object(edge) ? [edge.sourceNodeId, edge.targetNodeId].filter((v): v is string => typeof v === 'string') : [];
     })])], provides, removes, deltas, ghosts, dependencies: [], state: 'pending' };
   const fields: Record<string, string> = { name: '名称', content: '正文', edgeContent: '关系说明', directed: '关系方向', relationKind: '依赖类型', sourceNodeId: '起点', targetNodeId: '终点' };
-  if (kind === 'updateNodeText' || kind === 'updateSubgraphText') base.label += ` · ${fields[String(command.field)] ?? '内容'}`;
+  if (kind === 'updateNodeText' || kind === 'updateSubgraphText' || kind === 'updateDocumentText') base.label += ` · ${fields[String(command.field)] ?? '内容'}`;
   if (kind === 'patchNodeContent') base.label += ' · 正文';
-  if (kind === 'setSubgraphLayer') base.label = `调整「${name}」的空间层差至 ${command.offset}`;
+  if (kind === 'registerDocument') base.label = `转为图文档 ${name}`;
+  if (kind === 'convertDocumentToLocalSubgraph') base.label = `转为普通子图 ${name}`;
+  if (kind === 'removeDocument') base.label = `移出画布 ${name}`;
+  if (kind === 'duplicate') {
+    const src = typeof command.id === 'string' ? command.id : '';
+    const copyName = String(command.name ?? before.nodes[src]?.name ?? before.documents[src]?.name ?? canvas.directories[src]?.name ?? name);
+    base.label = `复制 ${copyName}`;
+  }
   if (['move', 'moveCanvasItems', 'reparentContent'].includes(kind) && refs.length > 1) {
     const selected = normalizeStructureSelection(before, canvas, refs);
     const owners = new Map<string, string>();
@@ -200,13 +204,9 @@ export function reviewAffectedWorkspaces(state: AppSnapshot, changes: ChangeSet[
     if (session && origins.has(session.canvasId)) { affected.add(workspace.id); continue; }
     const tasks = state.tasks.filter(t => t.workspaceId === workspace.id);
     const snapshots = state.snapshots.filter(s => workspace.snapshotIds.includes(s.id) && !s.revoked);
-    const observations = [...workspace.observations ?? [], ...tasks.flatMap(t => t.responseReadHashes?.observations ?? [])];
-    const read = observations.some(o => [...o.refs, ...Object.keys(o.objects ?? {}), ...o.completeDirectories].some(ref => refs.has(ref)))
-      || workspace.canvasView?.knownRefs.some(ref => refs.has(ref))
-      || tasks.some(t => Object.keys(t.nodeReadEvidence ?? {}).some(ref => refs.has(ref))
-        || Object.keys({ ...t.readHashes, ...t.responseReadHashes?.hashes }).some(key => [...refs].some(ref => key.includes(`:${ref}`))));
+    const read = Object.keys(workspace.canvasSeen??{}).some(id=>refs.has(id))||tasks.some(t=>Object.keys(t.stepBaseSeen??{}).some(id=>refs.has(id)));
     const inherited = snapshots.some(s => s.operations.some(c => changeIds.has(c.id)) || s.toolCalls?.some(c => {
-      if (c.name !== 'graph_apply_changes') return false;
+      if (!['graph_edit','graph_apply_changes'].includes(c.name)) return false;
       try { return changeIds.has(JSON.parse(c.result ?? '{}').changeSetId); } catch { return false; }
     }));
     if (read || inherited) affected.add(workspace.id);
@@ -313,19 +313,18 @@ function write(graph: GraphState, d: ReviewDelta, value: unknown): void {
 }
 function inverse(graph: GraphState, unit: ReviewUnit): void {
   for (const delta of [...unit.deltas].reverse()) {
+    if (delta.collection === 'canvases' && delta.path[0] === 'spatialLayerOffsets') continue;
     const current = at(record(graph, delta), delta.path);
     if (delta.member !== undefined) {
       const list = Array.isArray(current) ? current as string[] : [];
       requireValue(list.includes(delta.member) === delta.after, '目录或成员关系已有后续修改', 'REVIEW_CONFLICT');
       const next = list.filter(x => x !== delta.member);
       if (delta.before) next.splice(Math.max(0, Math.min(delta.beforeIndex ?? next.length, next.length)), 0, delta.member);
-      write(graph, delta, next);
+      write(graph, delta, !next.length&&delta.beforeAbsent?undefined:next);
     } else {
       if (delta.layout && !comparable(delta, current, delta.after)) continue;
       requireValue(comparable(delta, current, delta.after), `${unit.label}已有后续修改`, 'REVIEW_CONFLICT');
-      if (delta.collection === 'canvases' && delta.path[0] === 'spatialLayerOffsets' && unit.deltas.length === 1) {
-        graph.canvases = setSubgraphLayer({ ...graph }, delta.id, delta.path[1], Number(delta.before ?? 0)).canvases;
-      } else write(graph, delta, delta.before);
+      write(graph, delta, delta.before);
     }
   }
 }

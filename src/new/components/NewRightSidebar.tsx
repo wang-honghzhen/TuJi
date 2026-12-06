@@ -18,7 +18,6 @@ interface NewRightSidebarProps {
   documents: DocumentMeta[];
   /** 当前正在画布上渲染的文档 id（可能多个） */
   activeDocumentIds: ReadonlySet<string>;
-  rootDocumentIds: ReadonlySet<string>;
   /** 点击：在画布上加入 / 移出该文档 */
   onAddDocument: (documentId: string) => void;
   onCreateDocument: () => void;
@@ -46,7 +45,6 @@ interface NewRightSidebarProps {
 export function NewRightSidebar({
   documents,
   activeDocumentIds,
-  rootDocumentIds,
   onAddDocument,
   onCreateDocument,
   onRenameDocument,
@@ -83,9 +81,9 @@ export function NewRightSidebar({
     if (selected.size > 120 * 1024 * 1024) throw new Error('图文档文件不能超过 120 MiB');
     let bundle: unknown;
     try { bundle = JSON.parse(await selected.text()); } catch { throw new Error('文件不是有效的 JSON 图文档，请重新选择'); }
-    const result = await useAiStore.getState().command<{ name: string; mode: CanvasMode; documentCount: number }>('document.import', { package: bundle });
+    const result = await useAiStore.getState().command<{ name: string; mode: CanvasMode; downgradedNestedCount: number }>('document.import', { package: bundle });
     const current = useAiStore.getState().snapshot?.graph?.canvases.find(canvas => canvas.canvasId === canvasId);
-    setNotice(`已将“${result.name}”作为独立副本导入图文档库${result.documentCount > 1 ? `（含 ${result.documentCount} 个图文档）` : ''}。`
+    setNotice(`已将“${result.name}”作为独立副本导入图文档库${result.downgradedNestedCount > 0 ? `（其中 ${result.downgradedNestedCount} 个旧版嵌套图文档已转为普通子图）` : ''}。`
       + (current && modeOf(current) !== result.mode ? `请切换到${MODE_LABELS[result.mode]}画布查看和使用。` : '可从列表加入画布。'));
   });
 
@@ -210,7 +208,6 @@ export function NewRightSidebar({
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-1.5">
                           <GraphNameLabel id={doc.documentId} name={doc.documentName} kind="document" className="flex-1 text-[13px] font-medium truncate"><SearchHighlight text={doc.documentName} query={query} /></GraphNameLabel>
-                          {rootDocumentIds.has(doc.documentId) && <span data-tree-root={doc.documentId} title={`${doc.documentName}目录树`} className="shrink-0 rounded border border-amber-400/25 px-1 py-0.5 text-[9px] text-amber-200">目录树根</span>}
                           {/* 在画布上的加一个状态点 */}
                           {isOnCanvas && (
                             <span

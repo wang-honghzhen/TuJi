@@ -139,16 +139,14 @@ export function GraphActionDialog({ request, state, canvas, onSubmit, onClose }:
           { id: 'snapshot', title: '以子图形式引入', description: '复制为独立普通子图；包括内部文档、节点和内部关系，后续修改不影响源图文档。' }] as const).map((item) =>
           <label key={item.id} className="flex gap-2 rounded border border-slate-700 p-3 leading-5"><input type="radio" name="import-mode" data-import-mode={item.id} checked={importMode === item.id} onChange={() => setImportMode(item.id)} /><span>{item.title}<span className="block text-slate-400">{item.description}</span></span></label>)}
       </div>}
-      {request.type === 'registerDocument' && <p className="leading-6 text-slate-300">将“<GraphNameLabel id={request.id!} name={canvasDirectory(canvas, request.id!)?.name ?? state.documents[request.id!]?.name ?? request.id!} />”注册为图文档，保留内容和位置，并加入右侧图文档列表。{modeOf(canvas) === 'design' ? '设计图文档不可嵌套；请选择画布目录下且不包含其他图文档的子图。' : '图文档路径下的子图仍留在原目录树；画布局部子图成为新的目录树根。若内部引用需要跨树迁移，将额外询问处理方案。'}{canvas.nodeReferenceIds?.some((id) => paths.some((row) => row.id === id && row.segments.some((segment) => segment.id === request.id))) && <span className="block mt-2 text-amber-200">此子图包含共享节点引用。注册会将这些节点的原始归属转移到新图文档，原目录不再拥有它们，已有画布节点引用保留。</span>}</p>}
+      {request.type === 'registerDocument' && <p className="leading-6 text-slate-300">将“<GraphNameLabel id={request.id!} name={canvasDirectory(canvas, request.id!)?.name ?? state.documents[request.id!]?.name ?? request.id!} />”注册为图文档，保留内容和位置，并加入右侧图文档列表。仅可注册画布局部且不含图文档的普通子图。{canvas.nodeReferenceIds?.some((id) => paths.some((row) => row.id === id && row.segments.some((segment) => segment.id === request.id))) && <span className="block mt-2 text-amber-200">此子图包含共享节点引用。注册会将这些节点的原始归属转移到新图文档，原目录不再拥有它们，已有画布节点引用保留。</span>}</p>}
       {request.type === 'deleteDocument' && <p className="leading-6 text-slate-300">将此图文档移出当前画布。原图文档及其他画布中的引用保留，可从右侧图文档列表重新引入。</p>}
       {request.type === 'replaceDocument' && <div className="space-y-3 leading-6 text-slate-300">
         <p>将此图文档的完整内容和内部关系复制为独立普通目录，替换当前画布中的入口。原图文档和其他画布保留，后续修改互不影响。</p>
         <p>当前内容的会话短代指尽量延续；仍在画布其他位置显示的原对象保留代指，其副本另行编号。历史记录保留原版本，正在运行的会话会暂停，继续时重新核对内容。</p>
-        {paths.find(row => row.id === request.id)?.parentId && !canvasDirectory(canvas, paths.find(row => row.id === request.id)!.parentId!) &&
-          <p className="text-amber-200">此图文档嵌套在共享目录中；替换后原分支在当前画布隐藏，独立副本放到画布根目录，尽量保留画布位置。</p>}
       </div>}
       {request.type === 'deleteSubgraph' && <div className="space-y-2">
-        <div className="text-amber-200 leading-5">{state.documents[request.id!] ? '删除原始子图会同步影响所有引用画布。嵌套的完整图文档仅解除该分支关系，保留原文档数据。失效关系边会自动清理。' : '移除当前画布局部子图。连带删除其局部节点、子图；其中图文档入口仅移出本画布，保留原数据。失效关系边会自动清理。'}</div>
+        <div className="text-amber-200 leading-5">{state.documents[request.id!] ? '删除原始子图会同步影响所有引用画布。失效关系边会自动清理。' : '移除当前画布局部子图。连带删除其局部节点、子图；其中图文档入口仅移出本画布，保留原数据。失效关系边会自动清理。'}</div>
         {(['cascade', 'promote'] as const).map((item) => <label key={item} className="flex gap-2 rounded border border-slate-700 px-3 py-2 leading-5"><input type="radio" name="delete-mode" data-delete-mode={item} checked={mode === item} onChange={() => setMode(item)} />{item === 'cascade' ? '连带删除子图及其所有节点、子图' : '仅移除当前子图，孩子保留并提升到父级'}</label>)}
       </div>}
       {request.type === 'deleteNode' && <div className="text-amber-200 leading-5">删除“<GraphNameLabel id={request.id!} name={state.nodes[request.id!]?.name ?? request.id!} />”及连接它的关系边。图文档内节点的删除会同步影响所有引用画布。</div>}

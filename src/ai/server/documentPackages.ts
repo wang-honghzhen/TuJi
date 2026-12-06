@@ -78,7 +78,7 @@ function edge(value: unknown): GraphEdge {
     ...(data.relationKind === 'dependency' ? { relationKind: data.relationKind } : {}),
     ...(data.routeStyle === undefined ? {} : { routeStyle: data.routeStyle }), ...(data.membershipFor === undefined ? {} : { membershipFor: identity(data.membershipFor) }) };
 }
-function packageGraph(value: unknown): { bundle: DocumentPackage; graph: GraphState } {
+function packageGraph(value: unknown): { bundle: DocumentPackage; graph: GraphState; downgradedNestedCount: number } {
   const data = row(value, '图文档文件');
   requireValue(data.format === 'qixue-document' && data.version === 1, '只支持图文档文件；旧版整库或画布备份不能导入', 'INVALID_DOCUMENT_PACKAGE');
   requireValue(Object.keys(data).every(key => ['format', 'version', 'exportedAt', 'rootDocumentId', 'layoutVersion', 'documents', 'nodes', 'edges'].includes(key)), '文件包含图文档之外的数据');
@@ -107,7 +107,10 @@ function packageGraph(value: unknown): { bundle: DocumentPackage; graph: GraphSt
   for (const n of bundle.nodes) if (n.design) n.design = remapDesign(n.design, keep);
   for (const doc of bundle.documents) for (const p of Object.values(doc.placements)) if (p.overlapAllowances)
     p.overlapAllowances = p.overlapAllowances.filter(a => a.parentId === doc.documentId && [...doc.childNodeIds, ...doc.childDocumentIds].includes(a.otherId));
-  validateStructure(graph); validateRegionLayout(graph); return { bundle, graph };
+  const nested = bundle.documents.filter(doc => doc.documentId !== bundle.rootDocumentId && doc.kind === 'document');
+  for (const doc of nested) doc.kind = 'subgraph';
+  validateStructure(graph); validateRegionLayout(graph);
+  return { bundle, graph, downgradedNestedCount: nested.length };
 }
 
 export function exportDocumentPackage(graph: GraphState, rootDocumentId: string): DocumentPackage {
@@ -126,7 +129,7 @@ export function exportDocumentPackage(graph: GraphState, rootDocumentId: string)
 }
 
 export function importDocumentPackage(current: GraphState, value: unknown) {
-  const { bundle, graph } = packageGraph(value);
+  const { bundle, graph, downgradedNestedCount } = packageGraph(value);
   // Exclude source IDs too, so importing into an empty library still creates a copy.
   const sourceIds = new Set(graphIdentities(graph)), allocate = graphIdAllocator(current);
   const renamed = Object.fromEntries([...sourceIds].map(id => {
@@ -142,6 +145,6 @@ export function importDocumentPackage(current: GraphState, value: unknown) {
   const next = { ...current, documents: { ...current.documents, ...Object.fromEntries(documents.map(d => [d.documentId, d])) },
     nodes: { ...current.nodes, ...Object.fromEntries(nodes.map(n => [n.nodeId, n])) }, edges: [...current.edges, ...edges] };
   validateStructure(next);
-  return { graph: next, documentId: renamed[bundle.rootDocumentId], name: graph.documents[bundle.rootDocumentId].name,
+  return { graph: next, downgradedNestedCount, documentId: renamed[bundle.rootDocumentId], name: graph.documents[bundle.rootDocumentId].name,
     mode: modeOf(graph.documents[bundle.rootDocumentId]), documentCount: documents.filter(d => d.kind === 'document').length };
 }

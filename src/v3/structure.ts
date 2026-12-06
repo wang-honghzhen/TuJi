@@ -2,24 +2,16 @@ import { canvasDirectories, canvasDirectory, canvasDirectoryEntries } from './ca
 import { graphIdAllocator } from './ids';
 import { buildRenderModel, findFreeDocumentPlacement } from './layout';
 import { commitStructure, deleteEdge, prepareDocumentAddition, pruneInvalidEdges, removeDocument } from './storage';
-import { documentParents, getDocumentTree, structureRevision, type DocumentTree } from './documentTrees';
+import { documentParents, isSubtreeSharedOutsideCanvas, subtreeIds } from './documentTrees';
 import { copyAsSubgraph } from './snapshots';
 import type { CanvasRecord, GraphRecord, GraphState, Placement, Point } from './types';
 import { RECORD_HEADER_HEIGHT, RECORD_PADDING } from './types';
 import { getCanvasPaths, type GraphPath } from './paths';
 import { reconcileCanvasReferences } from './canvasProjection';
-import { designData, modeOf } from './design';
+import { designData, modeOf, remapDesign } from './design';
 import type { DesignNodeData } from './types';
 
-export type TransferChoice = 'cut' | 'copy-target' | 'copy-source';
-export interface StructureResolution { revision: string; choices: Record<string, TransferChoice> }
-export interface StructureConflict { id: string; name: string; sourceTree: string; targetTree: string; sourceParent: string; outsideCanvas: boolean }
-export class StructureConfirmationRequired extends Error {
-  constructor(public conflicts: StructureConflict[], public revision: string) {
-    super('非根图文档分支将跨目录树移动，请选择剪切或独立复制方案');
-  }
-}
-export type StructureCommand = (
+export type StructureCommand =
   | { type: 'createNode'; parentId: string; name: string; content: string; design?: DesignNodeData; point?: Point }
   | { type: 'createSubgraph'; parentId: string; name: string; content: string; ids?: string[]; point?: Point }
   | { type: 'move' | 'moveCanvasItems' | 'reparentContent'; ids: string[]; parentId: string }
@@ -30,8 +22,10 @@ export type StructureCommand = (
   | { type: 'replaceDocument'; id: string }
   | { type: 'registerDocument'; id: string }
   | { type: 'importDocument'; id: string; mode: 'reference' | 'snapshot'; point?: Point }
-  | { type: 'cleanupEdges' }) & { resolution?: StructureResolution };
-export interface StructureResult { state: GraphState; id?: string; cleanedEdges: number; identityMap?: Record<string, string> }
+  | { type: 'convertDocumentToLocalSubgraph'; id: string }
+  | { type: 'duplicate'; id: string; parentId: string; name?: string }
+  | { type: 'cleanupEdges' };
+export interface StructureResult { state: GraphState; id?: string; cleanedEdges: number; identityMap?: Record<string, string>; identityMapsByCanvas?: Record<string, Record<string, string>>; detachedCopy?: boolean }
 export type PathOption = GraphPath;
 
 export function getStructurePaths(state: GraphState, canvas: CanvasRecord): PathOption[] {
@@ -56,7 +50,7 @@ export function getMoveTargets(state: GraphState, canvas: CanvasRecord, ids: str
   const carriedRecords = new Set<string>();
   const hasDocument = (id: string): boolean => state.documents[id]?.kind === 'document' ||
     (canvasDirectory(canvas, id)?.childIds ?? state.documents[id]?.childDocumentIds ?? []).some(hasDocument);
-  const carriesDocument = modeOf(canvas) === 'design' && ids.some(hasDocument);
+  const carriesDocument = ids.some(hasDocument);
   const collect = (id: string) => {
     if (state.documents[id]) { carriedRecords.add(id); return; }
     canvasDirectory(canvas, id)?.childIds.forEach(collect);
@@ -93,8 +87,6 @@ export function ownershipNotice(state: GraphState, canvas: CanvasRecord, ids: st
 export function applyStructureCommand(state: GraphState, canvasId: string, command: StructureCommand, protectedIds?: ReadonlySet<string>): StructureResult {
   const source = state.canvases.find((item) => item.canvasId === canvasId); if (!source) throw new Error('画布不存在');
   if (command.type === 'importDocument' && state.documents[command.id] && modeOf(source) !== modeOf(state.documents[command.id])) throw new Error('探索与设计图文档不能互相引入');
-  const revision = structureRevision(state);
-  if (command.resolution && command.resolution.revision !== revision) throw new Error('目录结构已变化，请重新发起操作并确认');
   if (command.type === 'deleteEdge') return { state: deleteEdge(state, command.id), cleanedEdges: 0 };
   if (command.type === 'importDocument' && command.mode === 'reference') {
     return { state: commitStructure(prepareDocumentAddition(state, canvasId, command.id, command.point), state), id: command.id, cleanedEdges: 0 };
@@ -111,28 +103,11 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
   const now = new Date().toISOString();
   const pathRows = getStructurePaths(state, source);
   const parents = new Map(pathRows.map((item) => [item.id, item.parentId]));
-  const originalParents = documentParents(state); const conflicts = new Map<string, StructureConflict>();
+
   const getChildren = (id: string) => canvasDirectory(canvas, id)?.childIds ??
     (next.documents[id] ? [...next.documents[id].childDocumentIds, ...next.documents[id].childNodeIds] : []);
   const touch = (record: GraphRecord) => { record.rev++; record.metadata.updatedAt = now; };
-  const containsDocument = (id: string): boolean => state.documents[id]?.kind === 'document' ||
-    Boolean(state.documents[id]?.childDocumentIds.some(containsDocument));
-  const transfer = (id: string, targetTree?: DocumentTree): string => {
-    const originalParent = originalParents.get(id);
-    if (!targetTree || !originalParent || !containsDocument(id)) return id;
-    const sourceTree = getDocumentTree(state, id);
-    if (sourceTree.rootId === id || sourceTree.rootId === targetTree.rootId) return id;
-    conflicts.set(id, { id, name: state.documents[id].name, sourceTree: sourceTree.name, targetTree: targetTree.name,
-      sourceParent: state.documents[originalParent].name, outsideCanvas: !pathRows.some((row) => row.id === originalParent) });
-    const choice = command.resolution?.choices[id];
-    if (choice && !['cut', 'copy-target', 'copy-source'].includes(choice)) throw new Error('无效的目录树处理方案');
-    if (choice === 'copy-target') return copyAsSubgraph(next, canvas, id);
-    if (choice === 'copy-source') {
-      const copyId = copyAsSubgraph(next, canvas, id); const parent = next.documents[originalParent];
-      parent.childDocumentIds.push(copyId); parent.placements[copyId] = { ...(parent.placements[id] ?? { x: 0, y: 0, source: 'auto' }) }; touch(parent);
-    }
-    return id;
-  };
+  const containsDocument = (id: string) => [...subtreeIds(next, canvas, id)].some(child => next.documents[child]?.kind === 'document');
   const detachEverywhere = (id: string) => {
     for (const record of Object.values(next.documents)) {
       if (!record.childNodeIds.includes(id) && !record.childDocumentIds.includes(id)) continue;
@@ -172,7 +147,7 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
       canvasDirectory(canvas, parentId).childIds.push(id); canvas.placements[id] = placement;
     }
   };
-  const convert = (id: string, toCanvas: boolean, targetTree?: DocumentTree) => {
+  const convert = (id: string, toCanvas: boolean) => {
     if (next.nodes[id]) return;
     const record = next.documents[id]; const directory = canvasDirectory(canvas, id);
     if (toCanvas && record?.kind === 'subgraph') {
@@ -186,7 +161,7 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
       children.forEach((child) => convert(child, true));
     } else if (!toCanvas && directory) {
       const originals = [...directory.childIds];
-      const children = originals.map((child) => next.documents[child] ? transfer(child, targetTree) : child);
+      const children = originals;
       const placements = Object.fromEntries(originals.map((child, index) => [children[index], canvas.placements[child] ?? { x: 0, y: 0, source: 'auto' }]));
       // A promoted node can be a reference here. Registration/moving into a
       // document transfers its actual ownership once while retaining other views.
@@ -206,21 +181,15 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
         childNodeIds: children.filter((child) => Boolean(next.nodes[child])), childDocumentIds: children.filter((child) => !next.nodes[child]),
         placements, rev: 1,
         metadata: { createdAt: now, updatedAt: now, version: '3.0', description: directory.description } };
-      delete canvas.directories[id]; originals.forEach((child) => { delete canvas.placements[child]; }); children.forEach((child) => convert(child, false, targetTree));
+      delete canvas.directories[id]; originals.forEach((child) => { delete canvas.placements[child]; }); children.forEach((child) => convert(child, false));
     }
   };
   const relocate = (id: string, parentId: string, anchor: Point) => {
+    if (next.documents[parentId] && containsDocument(id)) throw new Error('图文档不能嵌套');
     // Moving an existing canvas entry is a view operation, even when the entry
     // is a promoted shared node or an original ordinary subgraph.
     if (canvasDirectory(canvas, parentId) && canvasDirectory(source, parents.get(id) ?? '')) {
       detachCanvasReference(id); attach(id, parentId, anchor); return;
-    }
-    const parentTree = next.documents[parentId] ? getDocumentTree(next, parentId) : undefined;
-    const targetTree = parentTree && next.documents[parentTree.rootId]?.kind === 'document' ? parentTree : undefined;
-    const movedId = transfer(id, targetTree);
-    if (movedId !== id) {
-      const pos = findFreeDocumentPlacement(next, canvas, parentId, movedId); const base = origin(parentId);
-      attach(movedId, parentId, { x: base.x + pos.x, y: base.y + pos.y }); return;
     }
     if (next.documents[id]?.kind === 'document') {
       // Canvas entries are references. Reparenting the original document must
@@ -228,10 +197,11 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
       if (next.documents[parentId] || state.documents[parents.get(id) ?? '']) detachDocumentParent(id);
       detachCanvasReference(id);
     } else detachEverywhere(id);
-    convert(id, Boolean(canvasDirectory(canvas, parentId)), targetTree); attach(id, parentId, anchor);
+    convert(id, Boolean(canvasDirectory(canvas, parentId))); attach(id, parentId, anchor);
   };
   const move = (ids: string[], parentId: string) => {
     checkParent(parentId);
+    if (next.documents[parentId] && ids.some(containsDocument)) throw new Error('图文档不能嵌套');
     if (!getMoveTargets(state, source, ids).some((item) => item.id === parentId)) throw new Error('不能移入自身或后代');
     for (const id of normalizeStructureSelection(state, source, ids)) {
       const anchor = world.get(id); if (!anchor) throw new Error('移动对象不存在');
@@ -253,7 +223,29 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
     for (const item of next.canvases) { delete item.directories[id]; delete item.placements[id]; delete item.collapsed[id]; }
   };
   let createdId: string | undefined;
-  if (command.type === 'importDocument') {
+  let identityMapsByCanvas: StructureResult['identityMapsByCanvas'];
+  if (command.type === 'convertDocumentToLocalSubgraph') {
+    if (state.documents[command.id]?.kind !== 'document' || !parents.has(command.id)) throw new Error('图文档不在当前画布');
+    if (isSubtreeSharedOutsideCanvas(state, canvasId, command.id)) {
+      const copy = replaceDocumentWithDirectory(state, source, command.id);
+      return { state: copy.state, id: copy.id, detachedCopy: true, cleanedEdges: 0 };
+    }
+    next.documents[command.id].kind = 'subgraph';
+    convert(command.id, true);
+    createdId = command.id;
+  } else if (command.type === 'duplicate') {
+    checkParent(command.parentId);
+    if (!parents.has(command.id)) throw new Error('复制对象不在当前画布');
+    const target = next.documents[command.parentId] ? undefined : canvas;
+    createdId = copyAsSubgraph(next, canvas, command.id, target);
+    if (command.name !== undefined) {
+      const name = command.name.trim();
+      if (!name) throw new Error('名称不能为空');
+      const value = next.nodes[createdId] ?? next.documents[createdId] ?? canvas.directories[createdId];
+      value.name = name;
+    }
+    attach(createdId, command.parentId, origin(command.parentId));
+  } else if (command.type === 'importDocument') {
     if (state.documents[command.id]?.kind !== 'document') throw new Error('图文档不存在');
     createdId = copyAsSubgraph(next, canvas, command.id, canvas);
     // Measure the whole copied branch, including folded content, before assigning space.
@@ -261,12 +253,8 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
     canvasDirectory(canvas, canvas.canvasId).childIds.push(createdId); canvas.placements[createdId] = position;
   } else if (command.type === 'registerDocument') {
     if (!pathRows.some((row) => row.id === command.id && row.kind === 'subgraph')) throw new Error('只能将普通子图注册为图文档');
-    if (canvasDirectory(canvas, command.id)) {
-      const tree = { rootId: command.id, name: `${canvasDirectory(canvas, command.id).name}目录树` };
-      const position = canvas.placements[command.id];
-      convert(command.id, false, tree);
-      if (position) canvas.placements[command.id] = position;
-    }
+    if (next.documents[command.id] || containsDocument(command.id)) throw new Error('图文档不能嵌套');
+    convert(command.id, false);
     next.documents[command.id].kind = 'document'; touch(next.documents[command.id]); createdId = command.id;
   } else if (command.type === 'createNode' || command.type === 'createSubgraph') {
     checkParent(command.parentId); if (!command.name.trim()) throw new Error('名称不能为空');
@@ -280,6 +268,7 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
       attach(createdId, command.parentId, freeAnchor(command.parentId, command.point));
     } else {
       const ids = normalizeStructureSelection(state, source, command.ids ?? []);
+      if (next.documents[command.parentId] && ids.some(containsDocument)) throw new Error('图文档不能嵌套');
       if (!getMoveTargets(state, source, ids).some((item) => item.id === command.parentId)) throw new Error('不能在选中对象内部创建分组');
       const anchors = ids.map((id) => world.get(id)!);
       const anchor = anchors.length ? { x: Math.min(...anchors.map((point) => point.x)) - RECORD_PADDING,
@@ -330,44 +319,22 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
     } else remove(command.id, true);
   } else if (command.type === 'deleteDocument') {
     if (!pathRows.some((row) => row.id === command.id && row.kind === 'document')) throw new Error('图文档不在当前画布');
-    const displayParent = parents.get(command.id)!;
-    // Migrate identities once. Other canvases retain references, never duplicate originals.
-    const originalParent = originalParents.get(command.id);
-    const destination = originalParent ?? displayParent;
+    identityMapsByCanvas = dissolveDocument(next, state, source, command.id);
+    const parentId = parents.get(command.id)!;
+    const directory = canvasDirectory(canvas, parentId);
     const children = [...getChildren(command.id)];
-    const docAnchor = world.get(command.id)!;
-    const childAnchors = new Map(children.map((child) => { const pos = state.documents[command.id].placements[child] ?? { x: 0, y: 0 };
-      return [child, world.get(child) ?? { x: docAnchor.x + RECORD_PADDING + pos.x, y: docAnchor.y + RECORD_HEADER_HEIGHT + RECORD_PADDING + pos.y }]; }));
-    const entryLocations = next.canvases.flatMap((item) => canvasDirectoryEntries(item).filter(([, directory]) => directory.childIds.includes(command.id))
-      .map(([directoryId]) => ({ canvas: item, directoryId, base: { ...(item.placements[command.id] ?? { x: 0, y: 0, source: 'auto' as const }) } })));
+    const base = canvas.placements[command.id] ?? { x: 0, y: 0 };
+    directory.childIds = directory.childIds.flatMap(id => id === command.id ? children : [id]);
     for (const child of children) {
-      if (originalParent) {
-        const base = next.documents[originalParent].placements[command.id] ?? { x: 0, y: 0, source: 'auto' as const };
-        const local = next.documents[command.id].placements[child] ?? { x: 0, y: 0, source: 'auto' as const };
-        if (next.nodes[child]) detachEverywhere(child); else detachDocumentParent(child);
-        const parent = next.documents[originalParent];
-        (next.nodes[child] ? parent.childNodeIds : parent.childDocumentIds).push(child);
-        parent.placements[child] = { x: base.x + RECORD_PADDING + local.x, y: base.y + RECORD_HEADER_HEIGHT + RECORD_PADDING + local.y, source: 'auto' }; touch(parent);
-      } else {
-        if (next.nodes[child]) detachEverywhere(child); else detachDocumentParent(child);
-        attach(child, destination, childAnchors.get(child)!);
-      }
-    }
-    for (const entry of entryLocations) {
-      const other = entry.canvas; const directory = canvasDirectory(other, entry.directoryId);
-      directory.childIds = [...new Set(directory.childIds.flatMap((id) => id === command.id ? children : [id]))];
-      children.forEach((child) => { const pos = state.documents[command.id].placements[child] ?? { x: 0, y: 0 };
-        other.placements[child] = { x: entry.base.x + RECORD_PADDING + pos.x, y: entry.base.y + RECORD_HEADER_HEIGHT + RECORD_PADDING + pos.y, source: 'auto' };
-        if (next.nodes[child] && (originalParent || other.canvasId !== canvasId)) other.nodeReferenceIds = [...new Set([...(other.nodeReferenceIds ?? []), child])]; });
+      canvas.placements[child] = promotedPlacement(base, next.documents[command.id].placements[child]);
+      convert(child, true);
     }
     remove(command.id, false);
   }
-  if (conflicts.size && [...conflicts.keys()].some((id) => !command.resolution?.choices[id])) throw new StructureConfirmationRequired([...conflicts.values()], revision);
   canvas.updatedAt = now;
-  // Excluded branches do not make a separate visible entry redundant.
+  // Keep independent legacy node references visible once on each canvas.
   next.canvases = next.canvases.map(item => reconcileCanvasReferences(next, item));
   for (const item of next.canvases) {
-    if (item.excludedDocumentIds) item.excludedDocumentIds = item.excludedDocumentIds.filter((id) => Boolean(next.documents[id]));
     if (item.nodeReferenceIds) {
       const localIds = new Set(canvasDirectories(item).flatMap((directory) => directory.childIds));
       item.nodeReferenceIds = item.nodeReferenceIds.filter((id) => localIds.has(id) && Boolean(next.nodes[id]));
@@ -380,7 +347,16 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
   const placed = (command.type === 'createNode' || command.type === 'createSubgraph') && command.point;
   const frame = placed ? { canvasId, ancestors: new Set(pathRows.find(row => row.id === command.parentId)?.segments.map(segment => segment.id)) }
     : undefined;
-  return { state: commitStructure(cleaned, state, placed ? protectedIds : undefined, frame), id: createdId, cleanedEdges: next.edges.length - cleaned.edges.length };
+  const committed = commitStructure(cleaned, state, placed ? protectedIds : undefined, frame);
+  if(identityMapsByCanvas)for(const mapping of Object.values(identityMapsByCanvas)){
+    // Reconciliation creates membership edges after node IDs have been copied.
+    const membership=new Map(committed.edges.filter(e=>e.membershipFor).map(e=>[JSON.stringify([e.sourceNodeId,e.targetNodeId]),e.edgeId]));
+    for(const edge of state.edges)if(edge.membershipFor&&(mapping[edge.sourceNodeId]||mapping[edge.targetNodeId])){
+      const fresh=membership.get(JSON.stringify([mapping[edge.sourceNodeId]??edge.sourceNodeId,mapping[edge.targetNodeId]??edge.targetNodeId]));
+      if(fresh)mapping[edge.edgeId]=fresh;
+    }
+  }
+  return { state: committed, id: createdId, identityMapsByCanvas, cleanedEdges: next.edges.length - cleaned.edges.length };
 }
 
 /** Detach only this canvas's projection and replace it with an independent local branch. */
@@ -391,23 +367,80 @@ function replaceDocumentWithDirectory(state: GraphState, source: CanvasRecord, d
   const mapping = new Map<string, string>();
   const fresh = copyAsSubgraph(next, canvas, documentId, canvas, mapping);
   const localParent = row.parentId && canvasDirectory(canvas, row.parentId);
-  if (localParent) {
-    localParent.childIds = localParent.childIds.map(id => id === documentId ? fresh : id);
-    canvas.placements[fresh] = { ...(source.placements[documentId] ?? { x: 0, y: 0, source: 'auto' as const }) };
-  } else {
-    // A canvas-local folder cannot belong to a shared document. Keep the source tree
-    // untouched, hide its nested projection here, and place the copy at the canvas root.
-    canvas.excludedDocumentIds = [...new Set([...(canvas.excludedDocumentIds ?? []), documentId])];
-    canvas.childIds.push(fresh);
-    const anchor = buildRenderModel(state, source, { zoom: 1, ignoreCollapse: true, skipEdges: true }).blocks.find(b => b.id === documentId)?.anchor;
-    canvas.placements[fresh] = { x: anchor?.x ?? 0, y: anchor?.y ?? 0, source: 'auto' };
-  }
+  if (!localParent) throw new Error('图文档挂载目录无效');
+  localParent.childIds = localParent.childIds.map(id => id === documentId ? fresh : id);
+  canvas.placements[fresh] = { ...(source.placements[documentId] ?? { x: 0, y: 0, source: 'auto' as const }) };
   for (const [oldId, newId] of mapping) {
     if (source.collapsed[oldId]) canvas.collapsed[newId] = true;
-    const offset = source.spatialLayerOffsets?.[oldId];
-    if (offset) (canvas.spatialLayerOffsets ??= {})[newId] = offset;
   }
   delete canvas.placements[documentId]; delete canvas.collapsed[documentId];
   canvas.updatedAt = new Date().toISOString();
   return { state: commitStructure(next, state), id: fresh, identityMap: Object.fromEntries(mapping), cleanedEdges: 0 };
+}
+
+
+function promotedPlacement(base: Point, p: Placement = { x: 0, y: 0, source: 'auto' }): Placement {
+  const dx = base.x + RECORD_PADDING, dy = base.y + RECORD_HEADER_HEIGHT + RECORD_PADDING;
+  return { ...p, x: dx + p.x, y: dy + p.y, overlapAllowances: undefined,
+    ...(p.manualAnchor ? { manualAnchor: { x: dx + p.manualAnchor.x, y: dy + p.manualAnchor.y } } : {}) };
+}
+
+/** Copy each other projection before its canonical owner is dissolved, including old partial mounts. */
+function dissolveDocument(next: GraphState, before: GraphState, source: CanvasRecord, documentId: string) {
+  const subtree = subtreeIds(before, source, documentId);
+  const visible = new Set(getCanvasPaths(before, source).map(row => row.id));
+  const maps: Record<string, Record<string, string>> = {};
+  const reconnected = new Set<string>();
+  for (const oldCanvas of before.canvases) {
+    if (oldCanvas.canvasId === source.canvasId) continue;
+    const entries = canvasDirectoryEntries(oldCanvas).flatMap(([parentId, dir]) =>
+      dir.childIds.filter(id => subtree.has(id)).map(id => ({ parentId, id })));
+    if (!entries.length) continue;
+    const canvas = next.canvases.find(c => c.canvasId === oldCanvas.canvasId)!;
+    const members = new Set(getCanvasPaths(before, oldCanvas).map(row => row.id));
+    const mapping = new Map<string, string>();
+    for (const { parentId, id } of entries) {
+      const copied = new Map<string, string>();
+      const fresh = copyAsSubgraph(next, oldCanvas, id, canvas, copied);
+      for (const pair of copied) mapping.set(...pair);
+      const parent = canvasDirectory(canvas, parentId);
+      const p = oldCanvas.placements[id] ?? { x: 0, y: 0, source: 'auto' as const };
+      const children = id === documentId ? canvas.directories[fresh].childIds : [fresh];
+      parent.childIds = parent.childIds.flatMap(child => child === id ? children : [child]);
+      delete canvas.placements[id];
+      if (id === documentId) {
+        for (const child of children) canvas.placements[child] = promotedPlacement(p, canvas.placements[child]);
+        delete canvas.directories[fresh]; mapping.delete(id);
+      } else canvas.placements[fresh] = { ...p };
+    }
+    const remap = Object.fromEntries(mapping);
+    for (const [old, fresh] of mapping) {
+      if (oldCanvas.collapsed[old]) canvas.collapsed[fresh] = true;
+      const original = before.nodes[old];
+      if (original?.design) next.nodes[fresh].design = remapDesign(original.design, remap, true);
+    }
+    // External references on privately owned nodes follow this canvas's copies.
+    for (const dir of canvasDirectories(oldCanvas)) for (const id of dir.childIds) {
+      if (!mapping.has(id) && !oldCanvas.nodeReferenceIds?.includes(id) && next.nodes[id]?.design
+        && !isSubtreeSharedOutsideCanvas(before, oldCanvas.canvasId, id))
+        next.nodes[id].design = remapDesign(next.nodes[id].design, remap, true);
+    }
+    const allocate = graphIdAllocator(next);
+    for (const old of before.edges) {
+      if (old.removed || old.membershipFor || mapping.has(old.edgeId)) continue;
+      const a = mapping.get(old.sourceNodeId), b = mapping.get(old.targetNodeId);
+      if ((!a && !b) || !members.has(old.sourceNodeId) || !members.has(old.targetNodeId)) continue;
+      const keepOriginal = visible.has(old.sourceNodeId) && visible.has(old.targetNodeId);
+      const clone = (a && b) || keepOriginal || reconnected.has(old.edgeId);
+      const edgeId = clone ? allocate() : old.edgeId;
+      const edge = { ...old, edgeId, sourceNodeId: a ?? old.sourceNodeId, targetNodeId: b ?? old.targetNodeId };
+      if (clone) next.edges.push(edge);
+      else { next.edges[next.edges.findIndex(e => e.edgeId === old.edgeId)] = edge; reconnected.add(old.edgeId); }
+      mapping.set(old.edgeId, edgeId);
+    }
+    canvas.nodeReferenceIds = canvas.nodeReferenceIds?.filter(id => !mapping.has(id));
+    canvas.updatedAt = new Date().toISOString();
+    maps[canvas.canvasId] = Object.fromEntries(mapping);
+  }
+  return maps;
 }

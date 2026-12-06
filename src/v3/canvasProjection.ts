@@ -2,10 +2,10 @@ import { canvasDirectories, canvasDirectoryEntries } from './canvas';
 import type { CanvasRecord, GraphState } from './types';
 
 export interface DocumentProjection { records: Set<string>; nodes: Set<string> }
-export function documentProjection(state: GraphState, id: string, excluded: ReadonlySet<string>): DocumentProjection {
+export function documentProjection(state: GraphState, id: string): DocumentProjection {
   const records = new Set<string>(); const nodes = new Set<string>(); const visiting = new Set<string>();
   const visit = (key: string) => {
-    if (excluded.has(key) || !state.documents[key]) return;
+    if (!state.documents[key]) return;
     if (visiting.has(key)) throw new Error('图文档目录不能成环');
     if (records.has(key)) return;
     visiting.add(key); records.add(key);
@@ -17,11 +17,10 @@ export function documentProjection(state: GraphState, id: string, excluded: Read
 
 /** Only mounts actually displayed through a reachable path count as duplicates. */
 export function reconcileCanvasReferences(state: GraphState, canvas: CanvasRecord): CanvasRecord {
-  const excluded = new Set(canvas.excludedDocumentIds ?? []);
-  const entries = canvasDirectories(canvas).flatMap(d => d.childIds).filter(id => state.documents[id] && !excluded.has(id));
+  const entries = canvasDirectories(canvas).flatMap(d => d.childIds).filter(id => state.documents[id]);
   const nestedRecords = new Set<string>(); const nestedNodes = new Set<string>();
   for (const id of entries) {
-    const projection = documentProjection(state, id, excluded);
+    const projection = documentProjection(state, id);
     projection.records.forEach(child => { if (child !== id) nestedRecords.add(child); });
     projection.nodes.forEach(child => nestedNodes.add(child));
   }
@@ -41,25 +40,21 @@ export function reconcileCanvasReferences(state: GraphState, canvas: CanvasRecor
   return { ...canvas, childIds: roots, directories, placements, nodeReferenceIds: canvas.nodeReferenceIds?.filter(id => !removed.has(id)) };
 }
 
-export interface DocumentImportPlan { canvas: CanvasRecord; restore: boolean; mergedNodeIds: string[] }
+export interface DocumentImportPlan { canvas: CanvasRecord; mergedNodeIds: string[] }
 /** Reference imports and restoration share the same preflight. Document-entry
  * conflicts are refused; redundant node *references* can safely be absorbed. */
 export function planDocumentImport(state: GraphState, canvas: CanvasRecord, id: string): DocumentImportPlan {
   if (state.documents[id]?.kind !== 'document') throw new Error('图文档不存在');
-  const currentExcluded = new Set(canvas.excludedDocumentIds ?? []);
-  const nextExcluded = new Set(currentExcluded); nextExcluded.delete(id);
   const entries = canvasDirectories(canvas).flatMap(d => d.childIds).filter(child => Boolean(state.documents[child]));
   const existingRecords = new Set<string>(); const existingNodes = new Set<string>();
-  let restore = false;
   for (const entry of entries) {
-    const projection = documentProjection(state, entry, currentExcluded);
+    const projection = documentProjection(state, entry);
     projection.records.forEach(child => existingRecords.add(child)); projection.nodes.forEach(child => existingNodes.add(child));
-    if (currentExcluded.has(id) && documentProjection(state, entry, nextExcluded).records.has(id)) restore = true;
   }
   if (existingRecords.has(id)) throw new Error(`《${state.documents[id].name}》已在当前画布中（包括通过父级显示），无需再次引入`);
-  const incoming = documentProjection(state, id, nextExcluded);
+  const incoming = documentProjection(state, id);
   const conflict = [...incoming.records].find(child => existingRecords.has(child));
-  if (conflict) throw new Error(`无法${restore ? '恢复' : '以图文档形式引入'}《${state.documents[id].name}》：《${state.documents[conflict].name}》已在当前画布中，属于它的后代。请先移出该后代，或改为以独立子图形式引入。`);
+  if (conflict) throw new Error(`无法以图文档形式引入《${state.documents[id].name}》：《${state.documents[conflict].name}》已在当前画布中，属于它的后代。请先移出该后代，或改为以独立子图形式引入。`);
   const localNodes = new Set(canvasDirectories(canvas).flatMap(d => d.childIds).filter(child => Boolean(state.nodes[child])));
   const refs = new Set(canvas.nodeReferenceIds ?? []); const mergedNodeIds: string[] = [];
   for (const node of incoming.nodes) {
@@ -68,9 +63,9 @@ export function planDocumentImport(state: GraphState, canvas: CanvasRecord, id: 
   }
   const merged = new Set(mergedNodeIds); const placements = { ...canvas.placements };
   merged.forEach(node => { delete placements[node]; });
-  return { restore, mergedNodeIds, canvas: { ...canvas,
+  return { mergedNodeIds, canvas: { ...canvas,
     childIds: canvas.childIds.filter(child => !merged.has(child)),
-    excludedDocumentIds: [...nextExcluded], placements,
+    placements,
     directories: Object.fromEntries(Object.entries(canvas.directories).map(([key, directory]) =>
       [key, mergedNodeIds.length ? { ...directory, childIds: directory.childIds.filter(child => !merged.has(child)) } : directory])),
     nodeReferenceIds: canvas.nodeReferenceIds?.filter(node => !merged.has(node)) } };

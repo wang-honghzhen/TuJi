@@ -745,7 +745,7 @@ export class SessionService {
         sourceSessionId: temporaryMode!=='minimal' ? payload.sourceSessionId??orderedTasks[0]?.sessionId : undefined } } : {}) };
     ensureSessionCanvasRef(state, session);
     touchTemporary(session);
-    const workspace: Workspace = { id: session.workspaceId, sessionId: session.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] };
+    const workspace: Workspace = { canvasSeen:{},lastSeenGraphRev:state.graphRevision, id: session.workspaceId, sessionId: session.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] };
     workspace.readRetention={version:1,revision:0,receipts:{}};
     const source = preview.parents.length===1 ? state.sessions.find(s => s.id === preview.parents[0].sourceSessionId) : undefined;
     // Temporary sessions keep their own isolated session reference table so `tmp:*` never mutates parent counters.
@@ -831,7 +831,7 @@ export class SessionService {
       }
       const artifacts=[...workspace.artifactIds];
       for(const key of Object.keys(workspace))if(!['id','sessionId'].includes(key))delete (workspace as unknown as Record<string,unknown>)[key];
-      Object.assign(workspace,{workNotes:[],pinnedNotes:[],snapshotIds:[],artifactIds:artifacts});
+      Object.assign(workspace,{workNotes:[],pinnedNotes:[],snapshotIds:[],artifactIds:artifacts,canvasSeen:{},lastSeenGraphRev:state.graphRevision});
       for(const material of preview.parents){
         const snapshot={...copy(material),id:id('snapshot:'),createdAt:now()};state.snapshots.push(snapshot);workspace.snapshotIds.push(snapshot.id);
         for (const art of snapshot.artifacts ?? []) {

@@ -14,7 +14,7 @@ export interface ReviewDecision {
 }
 export interface ReviewDelta {
   collection: GraphPatch['collection']; id: string; path: string[];
-  before?: unknown; after?: unknown; member?: string; beforeIndex?: number; layout?: boolean;
+  before?: unknown; after?: unknown; member?: string; beforeAbsent?: boolean; beforeIndex?: number; layout?: boolean;
 }
 export interface ReviewGhost { id: string; canvasId?: string; kind: 'node' | 'region' | 'edge'; name: string;
   x: number; y: number; width: number; height: number; targetX?: number; targetY?: number }

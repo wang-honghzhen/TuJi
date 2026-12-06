@@ -2,7 +2,7 @@ import type { AppSnapshot, ToolCallRecord } from '../domain';
 import { allReviewChanges, allReviewDecisions, rollbackReview } from '../changeReview';
 
 // Authored note text is task material: only a task summary may shorten it.
-export const RECEIPTABLE_WRITES = new Set(['graph_propose_changes','graph_apply_changes','workspace_delete_work_notes']);
+export const RECEIPTABLE_WRITES = new Set(['graph_edit','graph_propose_changes','graph_apply_changes','workspace_delete_work_notes']);
 export function writeReceiptEntry(state: AppSnapshot, call: ToolCallRecord) {
   if (!RECEIPTABLE_WRITES.has(call.name)||call.result===undefined) return;
   try {
@@ -18,7 +18,7 @@ export function writeReceiptEntry(state: AppSnapshot, call: ToolCallRecord) {
     const decisionIds=userReview?.decisionIds??[];
     const callId=call.originResultId??call.id;
     let proposalReason:string|undefined;
-    if(call.name==='graph_propose_changes'){
+    if(call.name==='graph_edit'||call.name==='graph_propose_changes'){
       try{const rawArgs=JSON.parse(call.arguments) as {reason?:unknown};
         if(typeof rawArgs?.reason==='string'&&rawArgs.reason.trim())proposalReason=rawArgs.reason.trim().slice(0,200);
       }catch{/* Malformed arguments never block write receipting. */}

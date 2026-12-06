@@ -141,6 +141,7 @@ export const toolLabels: Record<string, string> = {
   workspace_read_source: '读取资料正文', workspace_view_source: '查看资料图像', workspace_query_table: '查询表格数据',
   context_read_task_attachments:'读取任务附件清单', workspace_read_artifact:'读取附件正文', workspace_view_artifact:'查看附件图像', workspace_search_artifacts: '检索附件', workspace_read_work_note: '读取会话笔记', workspace_update_work_notes: '更新会话笔记', workspace_archive_work_notes: '归档会话笔记', workspace_update_handoff: '追加任务笔记',
   ui_present: '发送进展', ui_focus: '定位对象', interaction_ask: '询问用户',
+  graph_list:'查看画布目录', graph_relations:'查询关系', graph_analyze:'分析画布', graph_edit:'修改画布',
   graph_read: '读取图内容', graph_read_directory: '读取画布目录', graph_read_subgraph: '读取子图内容',
   graph_read_node_content: '读取节点正文', graph_read_directory_content: '读取子图说明', graph_read_object_field: '读取对象字段',
   graph_neighbors: '读取邻接关系', graph_search: '检索图内容', graph_search_node_content: '检索节点正文',
@@ -152,7 +153,7 @@ export function AiToolView({ call, context }: { call: ToolCallRecord; context: T
   call = context ? { ...call, result: reviewedCallResult(context, call) } : call;
   let changeId: string | undefined;
   if (call.name === 'graph_apply_changes') { try { changeId = JSON.parse(call.arguments).changeSetId; } catch { /* Keep malformed requests visible. */ } }
-  const change = changeId ? context?.changes.find(change => change.id === changeId) : undefined;
+  const change = context?.changes.find(change => change.id === changeId || call.name==='graph_edit' && change.operationId === call.operationId);
   let resultStatus: string | undefined;
   let webMessage: string | undefined;
   const links = new Map<string, string>();

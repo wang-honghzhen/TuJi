@@ -3,8 +3,10 @@ import { renderArtifactImages, imageAssetData } from './artifactImages';
 import { DEFAULT_PERSONALIZATION,isCanvasBackgroundId,normalizePersonalizationSettings,type PersonalizationSettings } from '@/shared/canvasBackgrounds';
 import { DEFAULT_SOUND_SETTINGS } from '@/shared/soundSettings';
 import { migrateProposalEvaluations, modeOf } from '@/v3/design';
+import { flattenNestedDocuments, needsDocumentMigration } from '@/v3/documentTrees';
+import { DRAFT_ID, emptyCanvas } from '@/v3/storage';
 import type { GraphState } from '@/v3/types';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, promises as fs } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
@@ -84,19 +86,8 @@ export class Application {
     this.backgroundAssets = new BackgroundAssets(this.artifactDirectory);
     this.userNoteImages = new UserNoteImages(this.artifactDirectory);
     this.parseManager = new ParseManager(repo, this.artifactDirectory, options.ocr);
-    this.runtime = new Runtime(repo);
+    this.runtime = new Runtime(repo, undefined, undefined, undefined, false);
     this.sessions = new SessionService(repo, (state, session) => this.runtime.assembleCreatedSession(state, session));
-    const compactedGraph = this.planCompactStoredGraph();
-    if (this.needsSessionRootRepair() || compactedGraph) {
-      repo.transaction(() => {
-        reconcileSessionRoots(repo);
-        if (compactedGraph) {
-          this.repo.state.graph = compactedGraph;
-          this.repo.state.graphRevision++;
-          this.repo.event('system', 'graph.compacted', { graphRevision: this.repo.state.graphRevision });
-        }
-      });
-    }
     this.initialized = this.initialize();
   }
   private needsSessionRootRepair(): boolean {
@@ -121,7 +112,44 @@ export class Application {
     const compacted = migrated === base ? base : normalizedGraph(migrated);
     return compacted === graph ? null : compacted;
   }
+  private async backupGraph(graph: GraphState, prefix: string) {
+    const backup = { format: 'qixue-graph-migration-v2', createdAt: now(), graph, checksum: hash({ graph }) };
+    const dir = path.join(this.artifactDirectory, 'migration');
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, prefix + backup.checksum + '.json');
+    let saved: string;
+    try {
+      saved = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const pending = path.join(dir, randomUUID() + '.tmp');
+      try {
+        await fs.writeFile(pending, JSON.stringify(backup), { flag: 'wx' });
+        // Publish the complete backup on the same volume. Concurrent writers use the same content hash.
+        try { await fs.rename(pending, file); }
+        catch (cause) {
+          if (!['EEXIST', 'EPERM'].includes((cause as NodeJS.ErrnoException).code ?? '')) throw cause;
+        }
+        saved = await fs.readFile(file, 'utf8');
+      } finally { await fs.rm(pending, { force: true }); }
+    }
+    const stored = JSON.parse(saved);
+    requireValue(stored.checksum === backup.checksum && hash({ graph: stored.graph }) === backup.checksum, '迁移备份校验失败');
+    return { ...backup, createdAt: stored.createdAt };
+  }
   private async initialize() {
+    const raw = this.repo.state.graph;
+    const flatten = !!raw && needsDocumentMigration(raw);
+    if (flatten) await this.backupGraph(raw!, 'flatten-docs-');
+    const compactedGraph = flatten ? normalizedGraph(flattenNestedDocuments(raw!)) : this.planCompactStoredGraph();
+    if (this.needsSessionRootRepair() || compactedGraph) this.repo.transaction(state => {
+      if (compactedGraph) {
+        state.graph = compactedGraph; state.graphRevision++;
+        this.repo.event('system', flatten ? 'graph.documents_flattened' : 'graph.compacted', { graphRevision: state.graphRevision });
+      }
+      reconcileSessionRoots(this.repo);
+    });
+    this.runtime.recover();
     const [, , saved] = await Promise.all([
       fs.mkdir(this.artifactDirectory, { recursive: true }),
       this.backgroundAssets.cleanup(normalizePersonalizationSettings(this.repo.state.personalizationSettings).customBackgroundAssetId),
@@ -1509,14 +1537,15 @@ export class Application {
   private async migrate(payload: Record<string, unknown>) {
     requireValue(!this.repo.state.graph, '现有图数据已迁移，不能用旧 localStorage 覆盖', 'ALREADY_MIGRATED');
     requireValue(object(payload.graph), '迁移图数据无效');
-    const graph = normalizedGraph(structuredClone(payload.graph) as unknown as GraphState);
-    const material = { graph };
-    const backup = { format: 'qixue-graph-migration-v2', createdAt: now(), ...material, checksum: hash(material) };
-    await fs.mkdir(path.join(this.artifactDirectory, 'migration'), { recursive: true });
-    const file = path.join(this.artifactDirectory, 'migration', `${backup.checksum}.json`);
-    await fs.writeFile(file, JSON.stringify(backup), { flag: 'wx' }).catch(async error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; const saved = JSON.parse(await fs.readFile(file, 'utf8')); requireValue(hash({ graph: saved.graph }) === backup.checksum, '已有迁移备份校验失败'); });
+    const raw = structuredClone(payload.graph) as unknown as GraphState;
+    requireValue(object(raw.nodes) && object(raw.documents) && Array.isArray(raw.canvases) && Array.isArray(raw.edges), '迁移图结构无效');
+    const backup = await this.backupGraph(raw, '');
+    const migrated = flattenNestedDocuments(raw);
+    const graph = normalizedGraph(migrated.canvases.some(c => c.canvasId === DRAFT_ID) ? migrated
+      : { ...migrated, canvases: [...migrated.canvases, emptyCanvas(DRAFT_ID, '临时画布', true)] });
     this.repo.transaction(state => { requireValue(!state.graph, '图数据已经迁移', 'ALREADY_MIGRATED'); state.graph = graph; state.graphRevision++;
       reconcileSessionRoots(this.repo);
+      if (migrated !== raw) this.repo.event('system', 'graph.documents_flattened', { graphRevision: state.graphRevision });
       this.repo.event('system', 'graph.migrated', { checksum: backup.checksum, graphRevision: state.graphRevision }); });
     return { ok: true, graphRevision: this.repo.state.graphRevision, backup };
   }

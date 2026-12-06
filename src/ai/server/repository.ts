@@ -1,5 +1,4 @@
-import { updateDirectoryVersions } from './directGraph';
-import { bindSubgraphVersions } from './subgraphVersions';
+import { recordCanvasChanges } from './canvasFreshness';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_SOUND_SETTINGS } from '@/shared/soundSettings';
 import { DEFAULT_PERSONALIZATION, normalizePersonalizationSettings } from '@/shared/canvasBackgrounds';
@@ -78,7 +77,7 @@ export function publicRecord(collection: string, record: unknown): unknown {
   if (collection === 'workspaces') {
     const {
       promptFork: _pf, readRetention: _rr, minimalWebReads: _mw, frozenReads: _fr, observations: _obs,
-      contextStage, ...rest
+      canvasSeen: _cs, seenSourceVersions: _sv, lastSeenGraphRev: _gr, contextStage, ...rest
     } = record as Record<string, unknown>;
     const copy = structuredClone(rest);
     if (contextStage && typeof contextStage === 'object') {
@@ -88,7 +87,7 @@ export function publicRecord(collection: string, record: unknown): unknown {
     return copy;
   }
   if (collection === 'tasks') {
-    const { responseReadHashes: _rrh, readHashes: _rh, nodeReadEvidence: _nre, checkpoint, ...rest } = record as Record<string, unknown>;
+    const { stepBaseSeen: _sb, responseReadHashes: _rrh, readHashes: _rh, nodeReadEvidence: _nre, checkpoint, ...rest } = record as Record<string, unknown>;
     const copy = structuredClone(rest);
     if (checkpoint && typeof checkpoint === 'object') {
       const { protocol: _p, ...cpRest } = checkpoint as Record<string, unknown>;
@@ -147,7 +146,7 @@ export class Repository {
     this.state = emptyState();
     for (const row of this.db.prepare('SELECT key,body FROM metadata').all()) {
       const key = String(row.key); this.stored.set(`meta:${key}`, String(row.body));
-      if (['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'directoryVersions', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'].includes(key)) (this.state as unknown as Record<string, unknown>)[key] = JSON.parse(String(row.body));
+      if (['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'canvasChangelog', 'oldestChangelogRev', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'].includes(key)) (this.state as unknown as Record<string, unknown>)[key] = JSON.parse(String(row.body));
     }
     this.state.schemaVersion = 4;
     this.state.personalizationSettings = normalizePersonalizationSettings(this.state.personalizationSettings);
@@ -162,7 +161,6 @@ export class Repository {
       (this.state[kind] as unknown[]).push(JSON.parse(String(row.body)));
       this.stored.set(`${kind}:${String(row.id)}`, String(row.body));
     }
-    bindSubgraphVersions(this.state.graph, this.state.directoryVersions);
     if(!this.stored.has('meta:canvasVersionProtocol')&&(this.state.tasks.length||this.state.messages.length||this.state.snapshots.length||this.state.workspaces.some(w=>w.contextStage||w.summaries?.length)))delete this.state.canvasVersionProtocol;
     // Only profiles saved before presets existed migrate. Later user choices survive restart.
     if (this.state.provider.contextPresetTokens === undefined) {
@@ -192,7 +190,6 @@ export class Repository {
       return nested;
     }
     const before = structuredClone(this.state);
-    bindSubgraphVersions(before.graph, before.directoryVersions);
     const priorStored = new Map(this.stored);
     const written = new Map<string, { collection: typeof collections[number]; id: string; record?: unknown }>();
     const meta = new Map<string, unknown>();
@@ -207,10 +204,18 @@ export class Repository {
       if (result && (typeof result === 'object' || typeof result === 'function') && typeof (result as unknown as PromiseLike<unknown>).then === 'function') {
         throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
       }
-      updateDirectoryVersions(before,this.state);
+      if(before.graphRevision!==this.state.graphRevision) {
+        const events=this.state.events.filter(e=>e.globalSeq>before.lastSeq);
+        const committed=events.find(e=>e.type==='changes.committed');
+        const actor=events.some(e=>e.type==='graph.document_replaced')?'system':
+          events.some(e=>e.type.includes('revert')||e.payload.action==='revert')?'review_revert':
+          committed?'ai':events.some(e=>e.type==='graph.user_committed')?'user':'system';
+        const layoutOnly=events.some(e=>e.type==='layout.committed'||e.type==='graph.user_committed'&&['moveBlock','toggleCollapse'].includes(String(e.payload.commandType)));
+        if(!layoutOnly)recordCanvasChanges(this.state,before.graph,actor,this.state.tasks.find(t=>t.id===committed?.taskId));
+      }
       capturePresentation(before,this.state);
       const putMeta = this.db.prepare('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
-      for (const key of ['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'directoryVersions', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'] as const) {
+      for (const key of ['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'canvasChangelog', 'oldestChangelogRev', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'] as const) {
         const body = JSON.stringify(this.state[key] ?? (key === 'soundSettings' ? DEFAULT_SOUND_SETTINGS : null));
         if (body !== this.stored.get(`meta:${key}`)) { putMeta.run(key, body); this.stored.set(`meta:${key}`, body); meta.set(key, this.state[key]); }
       }
@@ -244,7 +249,7 @@ export class Repository {
     } catch (cause) {
       if (!committed) {
         try { this.db.exec('ROLLBACK'); } catch { /* BEGIN may have failed. */ }
-        this.state = before; bindSubgraphVersions(this.state.graph, this.state.directoryVersions);
+        this.state = before;
         this.stored = priorStored; this.coldMutated = false; this.inTransaction = false;
         throw cause;
       }
@@ -259,7 +264,7 @@ export class Repository {
           id: r.id,
           ...(r.record === undefined ? {} : { record: publicRecord(r.collection, r.record) }),
         }));
-      const detachedMeta = structuredClone(Object.fromEntries(meta));
+      const detachedMeta = structuredClone(Object.fromEntries([...meta].filter(([k])=>k!=='canvasChangelog'&&k!=='oldestChangelogRev')));
       if (publicRecords.length || meta.size || coldChanged) this.publicRevision++;
       const update: RepositoryUpdate = {
         lastSeq: this.state.lastSeq,
@@ -285,7 +290,7 @@ export class Repository {
   publicSnapshot(includeArtifactBodies = false): AppSnapshot {
     // Project heavy server-only fields out BEFORE cloning so startup never clones
     // megabytes of contextManifests, frozenReads, observations, or read hashes.
-    const { contextManifests: _cm, workspaces, tasks, artifacts, snapshots, ...rest } = this.state;
+    const { canvasChangelog: _cl, oldestChangelogRev: _oc, contextManifests: _cm, workspaces, tasks, artifacts, snapshots, ...rest } = this.state;
     const state = {
       ...structuredClone(rest),
       publicRevision: this.publicRevision,

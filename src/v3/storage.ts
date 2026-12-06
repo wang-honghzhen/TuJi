@@ -2,7 +2,7 @@ import { nodeGeometry } from './nodeGeometry';
 import { canvasDirectories, canvasDirectory, canvasDirectoryIds } from './canvas';
 import { graphIdAllocator, validateGraphIdentities } from './ids';
 import type { DocumentMeta } from '@/types/document';
-import { findFreeDocumentPlacement, getCanvasDocumentIds } from './layout';
+import { findFreeDocumentPlacement } from './layout';
 import type { CanvasRecord, EdgeRouteStyle, GraphEdge, GraphRecord, GraphState, Point } from './types';
 import { inheritRegionGeometry, invalidateRegionGeometry, isRegionPreview, normalizeRegionLayout, previewBlockMove,
   REGION_LAYOUT_VERSION, retainRegionGeometry, validateRegionLayout, type PlacementFrame } from './regionLayout';
@@ -11,7 +11,6 @@ import { invalidateHierarchyIndex, retainHierarchyIndex } from './hierarchyIndex
 import { migrateProposalEvaluations, modeOf, reconcileDesign, remapDesign, validateDesign } from './design';
 import type { CanvasMode } from './types';
 import { avoidExpandedRegion, prunePresentationPlacements } from './presentationLayout';
-import { pruneSpatialLayers } from './spatialLevels';
 
 const NODES_KEY = 'qixue_nodes';
 const CANVASES_KEY = 'qixue_canvases';
@@ -80,7 +79,7 @@ export function commitStructure(next: GraphState, previous?: GraphState, protect
     invalidateHierarchyIndex(next); if (!drag) invalidateRegionGeometry(next); published.delete(next);
     validateStructure(next);
     next = normalizeRegionLayout(next, previous, protectedIds, frame);
-    next = pruneSpatialLayers(prunePresentationPlacements(next));
+    next = prunePresentationPlacements(next);
     validateRegionLayout(next, protectedIds);
   }
   const baseline = previous && published.has(previous) ? previous : undefined;
@@ -185,7 +184,6 @@ export function validateStructure(state: GraphState): void {
     const seen = new Set<string>();
     const displayedNodes = new Set([...local.keys()].filter((id) => Boolean(state.nodes[id])));
     const visitDoc = (id: string) => {
-      if (canvas.excludedDocumentIds?.includes(id)) return;
       if (seen.has(id)) throw new Error(`画布 ${canvas.canvasId} 重复渲染文档 ${id}`);
       seen.add(id);
       for (const nodeId of state.documents[id]?.childNodeIds ?? []) {
@@ -217,10 +215,14 @@ export function emptyGraph(): GraphState {
   return { layoutVersion: REGION_LAYOUT_VERSION, documents: {}, nodes: {}, canvases: [emptyCanvas(DRAFT_ID, '临时画布', true)], edges: [] };
 }
 
-/** First start and every later start share one path: the stored graph, or a fresh empty canvas. */
-export function bootstrap(): GraphState {
+/** Desktop migration backs up the browser records before applying current structure rules. */
+export function bootstrap(mode: 'local' | 'migration' = 'local'): GraphState {
   finishStructureWrite();
-  const stored = readState(), state = migrateProposalEvaluations(stored);
+  const stored = readState();
+  if (mode === 'migration') {
+    return stored.canvases.length || Object.keys(stored.documents).length || Object.keys(stored.nodes).length || stored.edges.length ? stored : emptyGraph();
+  }
+  const state = migrateProposalEvaluations(stored);
   validateStructure(state);
   if (!state.canvases.some((canvas) => canvas.canvasId === DRAFT_ID)) {
     state.canvases.push(emptyCanvas(DRAFT_ID, '临时画布', true));
@@ -234,7 +236,7 @@ export function bootstrap(): GraphState {
 }
 
 function upgradeRegionLayout(state: GraphState): GraphState {
-  const next = pruneSpatialLayers(normalizeRegionLayout(state));
+  const next = normalizeRegionLayout(state);
   if (next === state) return publish(state);
   if (state.layoutVersion !== REGION_LAYOUT_VERSION && !localStorage.getItem(LAYOUT_BACKUP_KEY)) write(LAYOUT_BACKUP_KEY, state);
   return commitStructure(next);
@@ -270,10 +272,8 @@ export function cloneCanvas(state: GraphState, id: string, name: string): GraphS
   const collapsed = Object.fromEntries(Object.keys(source.collapsed).map((key) => [renamed[key] ?? key, true])) as Record<string, true>;
   const presentationPlacements = source.presentationPlacements && Object.fromEntries(Object.entries(source.presentationPlacements)
     .map(([key, value]) => [renamed[key] ?? key, { ...value, parentId: renamed[value.parentId] ?? value.parentId }]));
-  const spatialLayerOffsets = source.spatialLayerOffsets && Object.fromEntries(Object.entries(source.spatialLayerOffsets)
-    .map(([key, offset]) => [renamed[key] ?? key, offset]));
   const canvas: CanvasRecord = { ...source, canvasId: copyId, canvasName: name, childIds: source.childIds.map(id => renamed[id] ?? id), directories, placements, collapsed,
-    ...(presentationPlacements ? { presentationPlacements } : {}), ...(spatialLayerOffsets ? { spatialLayerOffsets } : {}), isDraft: false, updatedAt: new Date().toISOString() };
+    ...(presentationPlacements ? { presentationPlacements } : {}), isDraft: false, updatedAt: new Date().toISOString() };
   const canvases = [...state.canvases, canvas];
   const nodes = { ...state.nodes, ...Object.fromEntries(localNodes.map((nodeId) => [renamed[nodeId], { ...state.nodes[nodeId], nodeId: renamed[nodeId], design: remapDesign(state.nodes[nodeId].design, renamed, true) }])) };
   const copiedEdges = state.edges.filter((edge) => !edge.removed && !edge.membershipFor && (renamed[edge.sourceNodeId] || renamed[edge.targetNodeId])).map((edge) => ({
@@ -296,11 +296,11 @@ export function prepareDocumentAddition(state: GraphState, canvasId: string, id:
   const plan = planDocumentImport(state, canvas, id);
   const base = plan.canvas;
   const directoryId = canvas.canvasId;
-  const position = plan.restore ? undefined : findFreeDocumentPlacement(state, base, directoryId, id, preferredWorld);
+  const position = findFreeDocumentPlacement(state, base, directoryId, id, preferredWorld);
   const updated: CanvasRecord = {
     ...base,
-    childIds: position ? [...base.childIds, id] : base.childIds,
-    placements: position ? { ...base.placements, [id]: position } : base.placements,
+    childIds: [...base.childIds, id],
+    placements: { ...base.placements, [id]: position },
     updatedAt: new Date().toISOString(),
   };
   const next = { ...state, canvases: state.canvases.map((c) => c.canvasId === canvasId ? updated : c) };
@@ -311,13 +311,13 @@ export function removeDocument(state: GraphState, canvasId: string, id: string):
   const canvas = state.canvases.find((c) => c.canvasId === canvasId);
   if (!canvas) return state;
   const parentId = canvasDirectoryIds(canvas).find((dirId) => canvasDirectory(canvas, dirId).childIds.includes(id));
-  if (!state.documents[id] || !getCanvasDocumentIds(state, canvas).has(id)) return state;
+  if (!parentId || state.documents[id]?.kind !== 'document') return state;
   const directories = parentId && parentId !== canvasId ? { ...canvas.directories, [parentId]: { ...canvasDirectory(canvas, parentId), childIds: canvasDirectory(canvas, parentId).childIds.filter((childId) => childId !== id) } } : canvas.directories;
   const childIds = parentId === canvasId ? canvas.childIds.filter(child => child !== id) : canvas.childIds;
   const placements = { ...canvas.placements }; delete placements[id];
   const collapsed = { ...canvas.collapsed }; delete collapsed[id];
   const updated = { ...canvas, childIds, directories, placements, collapsed,
-    excludedDocumentIds: parentId ? canvas.excludedDocumentIds : [...new Set([...(canvas.excludedDocumentIds ?? []), id])], updatedAt: new Date().toISOString() };
+    updatedAt: new Date().toISOString() };
   return commitStructure({ ...state, canvases: state.canvases.map((item) => item.canvasId === canvasId ? updated : item) });
 }
 export function moveBlock(state: GraphState, canvasId: string, id: string, parentId: string, point: Point,

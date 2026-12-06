@@ -6,7 +6,7 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
  * unknown business fields, arguments, or failure details. Durable receipts stay intact. */
 export function promptReceipt(name: string, value: unknown): unknown {
   if (!object(value)) return value;
-  if(['graph_propose_changes','graph_apply_changes'].includes(name)) {
+  if(['graph_edit','graph_propose_changes','graph_apply_changes'].includes(name)) {
     const {affectedCanvasIds:_canvasIds,userReview:review,...result}=value;
     const userReview=rollbackReview(review);
     return {...result,...(userReview?{userReview}:{})};

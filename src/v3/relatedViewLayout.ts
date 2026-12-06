@@ -40,8 +40,7 @@ export function layoutRelatedView(input: GraphState, options: RelationshipLayout
     if (performance.now() >= deadline) { stats.exhausted = true; break; }
     if (canvas.collapsed[region.id] || !visible(region.id)) continue;
     const doc = region.canvasId ? undefined : state.documents[region.id];
-    const ids = (doc ? [...doc.childNodeIds, ...doc.childDocumentIds] : canvasDirectory(canvas, region.id)?.childIds ?? [])
-      .filter(id => !canvas!.excludedDocumentIds?.includes(id));
+    const ids = (doc ? [...doc.childNodeIds, ...doc.childDocumentIds] : canvasDirectory(canvas, region.id)?.childIds ?? []);
     const base = doc?.placements ?? canvas.placements;
     const positions = Object.fromEntries(ids.filter(id => base[id]).map(id => [id, presentationPlacement(canvas!, id, region.id, base[id])]));
     const geometry = presentationGeometry(state, canvas, getNaturalGeometry(state));

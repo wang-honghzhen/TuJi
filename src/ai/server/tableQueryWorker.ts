@@ -17,6 +17,26 @@ export interface RegexSearchWorkerInput {
   limit: number;
 }
 
+export interface CanvasRegexInput {
+  mode:'canvas_regex'; pattern:string; flags:string; exact?:boolean; all:boolean;
+  fields:string[]; maxMatches:number;
+}
+export interface CanvasRegexMatch { index:number; start:number; end:number; groups:(string|null)[] }
+export function matchCanvasFields(input:CanvasRegexInput):CanvasRegexMatch[] {
+  let expression:RegExp;
+  try { expression=new RegExp(input.exact?'^(?:'+input.pattern+')$':input.pattern,input.flags+'gu'); }
+  catch { throw Object.assign(new Error('正则表达式无效'),{code:'INVALID_REGEX'}); }
+  const matches:CanvasRegexMatch[]=[];
+  for(const [index,value] of input.fields.entries()) {
+    for(const hit of value.matchAll(expression)) {
+      matches.push({index,start:hit.index!,end:hit.index!+hit[0].length,groups:input.all?hit.slice(1,100).map(x=>x??null):[]});
+      if(matches.length>=input.maxMatches)return matches;
+      if(!input.all)break;
+    }
+  }
+  return matches;
+}
+
 export interface RegexSearchWorkerMatch {
   artifactId: string;
   version: number;
@@ -282,9 +302,11 @@ export function executeRegexSearch(input: RegexSearchWorkerInput): RegexSearchWo
 
 // Subprocess IPC entry point when forked as `table-query-worker.cjs`.
 if (typeof process.send === 'function' && process.env.QIXUE_TABLE_QUERY_CHILD === '1') {
-  process.on('message', (msg: TableQueryWorkerInput | RegexSearchWorkerInput) => {
+  process.on('message', (msg: TableQueryWorkerInput | RegexSearchWorkerInput | CanvasRegexInput) => {
     try {
-      if (msg.mode === 'regex_search') {
+      if(msg.mode==='canvas_regex'){
+        process.send!({ok:true,matches:matchCanvasFields(msg)},()=>process.exit(0));
+      }else if (msg.mode === 'regex_search') {
         const matches = executeRegexSearch(msg);
         process.send!({ ok: true, matches } satisfies RegexSearchWorkerResponse, () => process.exit(0));
       } else {

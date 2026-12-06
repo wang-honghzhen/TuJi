@@ -132,11 +132,10 @@ function makeGeometry(state: GraphState, solve?: Solver, seed?: RegionGeometry, 
       const key = `${canvas.canvasId}/${id}`;
       if (visiting.has(key)) throw new Error('画布目录成环，无法计算区域');
       visiting.add(key);
-      const ids = canvasDirectory(canvas, id).childIds.filter(child => !canvas.excludedDocumentIds?.includes(child) &&
-        (state.nodes[child] || state.documents[child] || canvasDirectory(canvas, child))).sort();
+      const ids = canvasDirectory(canvas, id).childIds.filter(child => (state.nodes[child] || state.documents[child] || canvasDirectory(canvas, child))).sort();
       const sizes = new Map(ids.map(child => [child, state.nodes[child] ? nodeGeometry(state.nodes[child]) : state.documents[child] ? doc(child) : dir(canvas, child)]));
       const old = previous?.canvases.find(c => c.canvasId === canvas.canvasId);
-      const oldIds = canvasDirectory(old, id)?.childIds.filter(child => !old?.excludedDocumentIds?.includes(child));
+      const oldIds = canvasDirectory(old, id)?.childIds;
       if (seed?.directories.get(canvas.canvasId)?.has(id) && reusable(ids, canvas.placements, oldIds, old?.placements, sizes,
         child => previous?.nodes[child] ? nodeGeometry(previous.nodes[child]) : previous?.documents[child] ? seed.document(child) : old && canvasDirectory(old, child) ? seed.directory(old, child) : undefined)) {
         const size = seed.directory(old!, id); measured.set(id, size); visiting.delete(key); return size;
@@ -189,8 +188,7 @@ function changedRegions(state: GraphState, previous: GraphState): DirtyRegions {
     for (const id of new Set([...canvasDirectoryIds(canvas), ...(old ? canvasDirectoryIds(old) : [])])) {
       const nextDir = canvasDirectory(canvas, id), oldDir = canvasDirectory(old, id);
       if (!nextDir) continue;
-      if (!oldDir || key(nextDir.childIds, canvas.placements) !== key(oldDir.childIds, old!.placements) ||
-        JSON.stringify(canvas.excludedDocumentIds) !== JSON.stringify(old!.excludedDocumentIds)) { local(canvas.canvasId, id); local(canvas.canvasId, id, a); }
+      if (!oldDir || key(nextDir.childIds, canvas.placements) !== key(oldDir.childIds, old!.placements)) { local(canvas.canvasId, id); local(canvas.canvasId, id, a); }
     }
   }
   for (const id of new Set([...Object.keys(state.nodes), ...Object.keys(previous.nodes)])) {
@@ -460,7 +458,7 @@ function recordDragOverlaps(state: GraphState, previous: GraphState, dirty: Dirt
   }
   for (const [canvasId, regions] of dirty.directories) {
     const canvas = state.canvases.find(item => item.canvasId === canvasId)!, oldCanvas = previous.canvases.find(item => item.canvasId === canvasId);
-    for (const id of regions) record(canvasDirectory(canvas, id).childIds.filter(child => !canvas.excludedDocumentIds?.includes(child)),
+    for (const id of regions) record(canvasDirectory(canvas, id).childIds,
       canvas.placements, oldCanvas?.placements ?? {}, id, canvas, oldCanvas);
   }
   if (next !== state) inheritRegionGeometry(state, next);
@@ -492,6 +490,6 @@ function validateRegions(state: GraphState, dirty?: DirtyRegions, protectedIds?:
     const record = state.documents[id]; check([...record.childNodeIds, ...record.childDocumentIds], record.placements, false, id);
   }
   for (const canvas of state.canvases) for (const id of dirty ? dirty.directories.get(canvas.canvasId) ?? [] : canvasDirectoryIds(canvas)) {
-    check(canvasDirectory(canvas, id).childIds.filter(child => !canvas.excludedDocumentIds?.includes(child)), canvas.placements, id === canvas.canvasId, id, canvas);
+    check(canvasDirectory(canvas, id).childIds, canvas.placements, id === canvas.canvasId, id, canvas);
   }
 }

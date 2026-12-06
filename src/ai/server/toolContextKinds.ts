@@ -6,7 +6,7 @@ export const TOOL_CONTEXT_KINDS: Readonly<Record<string, ToolContextKind>> = Obj
   workspace_read_source: 'read_data', workspace_view_source: 'read_data', workspace_query_table: 'read_data',
   context_search_history: 'read_data',
   web_search: 'read_data', web_fetch: 'read_data',
-  graph_read: 'read_data', graph_read_directory: 'read_data', graph_read_subgraph: 'read_data',
+  graph_list:'read_data',graph_relations:'read_data',graph_analyze:'read_data',graph_read: 'read_data', graph_read_directory: 'read_data', graph_read_subgraph: 'read_data',
   graph_read_node_content: 'read_data', graph_read_directory_content: 'read_data',
   graph_read_dependencies: 'read_data', graph_read_design_references: 'read_data', graph_search_node_content: 'read_data',
   graph_read_object_field: 'read_data', graph_read_node_edges: 'read_data',
@@ -18,15 +18,3 @@ export const TOOL_CONTEXT_KINDS: Readonly<Record<string, ToolContextKind>> = Obj
 });
 export const toolContextKind = (name: string): ToolContextKind => TOOL_CONTEXT_KINDS[name] ?? 'other';
 export const isDataRead = (name: string): boolean => toolContextKind(name) === 'read_data';
-
-/** These capabilities are independent of receipt eligibility and never provider schemas. */
-export const DIRECTORY_REPLAY_TOOLS: Readonly<Record<string, 'directory' | 'directory_page'>> = Object.freeze({
-  graph_read_directory: 'directory', context_read_pages: 'directory_page',
-});
-export const GRAPH_USAGE_TOOLS: Readonly<Record<string, 'read' | 'page' | 'write'>> = Object.freeze({
-  graph_read_dependencies: 'read', graph_read_design_references: 'read', graph_search_node_content: 'read',
-  graph_read: 'read', graph_read_subgraph: 'read', graph_read_node_content: 'read',
-  graph_read_directory_content: 'read', graph_read_object_field: 'read', graph_read_node_edges: 'read',
-  graph_read_external: 'read', graph_neighbors: 'read', graph_search: 'read',
-  context_read_pages: 'page', graph_apply_changes: 'write', graph_read_subgraph_edges:'read', graph_read_between_subgraphs:'read',
-});

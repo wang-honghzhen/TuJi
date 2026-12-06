@@ -25,8 +25,6 @@ export function projectPromptEntriesWithLayout(state: AppSnapshot, task: Task, s
       if(stage.attachmentProtectionCalls?.includes(row.callId as string))row.contentLocation={regions:['references'],state:'protected_attachment_catalog_until_task_end'};
       const member=stage.summaryRegions?.members.find(m=>m.callIds.includes(row.callId as string));
       if(member)row.contentLocation={regions:[...new Set(member.parts.map(p=>p.category))],summaryIds:[...new Set(member.parts.flatMap(p=>p.rootIds??[p.rootId]))]};
-      const views=stage.canvasRefresh?.members.filter(m=>m.callIds.includes(row.callId as string));
-      if(views?.length)row.contentLocation={regions:['canvas'],state:'current_view_near_source_call'};
     }
     if (typeof row.summaryId === 'string' && typeof row.content === 'string') {
       const summary = archive.find(s => s.id === row.summaryId);

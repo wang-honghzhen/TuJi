@@ -332,7 +332,7 @@ function packUnrelatedChildren(
   if (region?.relations.length) return { state, moved: 0 };
   const ids = (doc ? [...doc.childNodeIds, ...doc.childDocumentIds] : directory!.childIds)
     .filter(id => doc ? Boolean(state.nodes[id] || state.documents[id])
-      : Boolean(!canvas.excludedDocumentIds?.includes(id) && (state.nodes[id] || state.documents[id] || canvasDirectory(canvas, id))))
+      : Boolean((state.nodes[id] || state.documents[id] || canvasDirectory(canvas, id))))
     .sort();
   const placements = doc?.placements ?? canvas.placements;
   const geometry = getNaturalGeometry(state);

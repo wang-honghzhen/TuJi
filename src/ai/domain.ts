@@ -58,7 +58,24 @@ export interface AgentGraphReferences { version: 1; aliases: Record<string, stri
    *  m messages, t tool calls, c attachment chunks, p mounted summary pages,
    *  g change sets, o canvas operations. */
   next: { n: number; d: number; e: number; r: number; f: number; w: number; s: number; m: number; t: number; c: number; p: number; g: number; o: number; h: number; k: number } }
-export interface Workspace { id: string; sessionId: string; workNotes: Note[]; archivedWorkNotes?: Note[]; pinnedNotes: Note[]; snapshotIds: string[]; artifactIds: string[];
+export interface CanvasSeenEntry {
+  kind: 'node' | 'subgraph' | 'document' | 'edge'; hash: string; edgeHash?: string;
+  fullBody: boolean; bodyRanges?: Array<[number, number]>; hasMeta?: boolean; hasName?: boolean; hasDesign?: boolean;
+  metaPrefix?: { name?: number; design?: number }; hasMembers?: boolean;
+  memberPrefix?: number; edgePage?: { hash: string; end: number }; lastSeq: number;
+}
+export interface GraphChangeItem {
+  id: string; kind: CanvasSeenEntry['kind']; op: 'create' | 'update' | 'delete' | 'move'; name: string;
+  parentId?: string; endpoints?: [string, string]; canvasIds: string[];
+}
+export interface GraphChangeLogEntry {
+  graphRevision: number; at: string; actor: 'user' | 'ai' | 'review_revert' | 'system';
+  sessionId?: string; taskId?: string; items: GraphChangeItem[];
+}
+export interface Workspace {
+  canvasSeen?: Record<string, CanvasSeenEntry>; lastSeenGraphRev?: number;
+  seenSourceVersions?: { pinnedHash?: string; notes?: Record<string, number>; artifacts?: Record<string, string> };
+  id: string; sessionId: string; workNotes: Note[]; archivedWorkNotes?: Note[]; pinnedNotes: Note[]; snapshotIds: string[]; artifactIds: string[];
   activeSources?: import('./sources').ActiveSourceAnchor[];
   canvasView?: AgentCanvasView;
   sessionContext?: import('./sessionContext').SessionContextState;
@@ -95,7 +112,7 @@ export interface MemorySnapshot { id: string; sourceSessionId: string; sourceTas
   toolCalls?: ToolCallRecord[]; artifacts?: Artifact[] }
 export interface CanvasTargetGroup { groupId: string; targetIds: string[] }
 export interface InputBinding { targetIds: string[]; targetGroups?: CanvasTargetGroup[]; artifactIds: string[]; artifactVersions: Record<string, number>; artifactVersionKeys?: Record<string, string> }
-export interface Task { nodeReadEvidence?: Record<string,import('./server/nodeReadEvidence').NodeReadEvidence>; id: string; sessionId: string; workspaceId: string; canvasId: string; rootUserMessageId: string;
+export interface Task { stepBaseSeen?: Record<string, CanvasSeenEntry>; id: string; sessionId: string; workspaceId: string; canvasId: string; rootUserMessageId: string;
   reviewFirstCommitSeq?: number; reviewWindowClosed?: boolean; notebookBinding?: { id: string; revision: number };
   pauseRequested?: boolean; pauseReturnStatus?: TaskStatus; waitingSince?: number; idleDurationMs?: number;
   presentation?: { owner: string; mode: 'follow'|'review'|'background'; epoch: number; cursor: number;
@@ -145,16 +162,13 @@ export interface ToolCallRecord { id: string; providerCallId: string; taskId: st
   readPageOrigins?:import('./server/readPageEvidence').ReadPageOrigin[];
   canvasOrigins?:import('./server/canvasReadEvidence').CanvasReadDelivery[];
   unavailableRead?: { version: 1; canvasId: string; digest: string };
-  directoryReplay?: import('./server/directoryEvidence').DirectoryReplayRequest;
-  graphUsage?: import('./server/directoryEvidence').GraphUsageEvidence[];
   originResultId?: string; readOriginIds?: string[]; frozenSourceCallId?: string; resultRepresentation?: 'body' | 'receipt';
   readPageRefs?: import('./contextState').ReadPageRef[]; resultReadHashes?: Record<string, string>;
   firstDelivery?: import('./contextState').ReadDelivery;
   summaryOrigins?: Array<{pointerId:string;roots:string[];versions:Record<string,string>;parentId?:string}>;
   partSeq?: number;
-  argumentVersion?: 2;
+  argumentVersion?: 2 | 3;
   status: 'prepared' | 'waiting' | 'completed' | 'rejected'; result?: string; createdAt: string; startedAt?: string; sequence?: number; userResolved?: boolean;
-  nodeReadAdvances?: import('./server/nodeReadEvidence').NodeReadAdvance[];
   presentedAt?: number; resultSources?: SourceRef[];
   graphWriteAcknowledgement?: import('./contextState').GraphWriteAcknowledgement;
   noteWriteAcknowledgement?: { notebookId: string; noteId: string; version: number } }
@@ -211,8 +225,6 @@ export interface ContextManifest { id: string; taskId: string; stepId?: string; 
     temporaryTailChanged?: boolean; toolsUnchanged?: boolean;
     rawRequestTokens?: number; inputEstimateMethod?: 'local' | 'usage-prefix' | 'usage-subset' | 'usage-inflated';
     matchedInputTokens?: number; reportedInputTokens?: number; inputCalibrationAccepted?: boolean;
-    versionNotices?: {tokens:number;threshold:number;target:number;maintenance?:import('./server/noticeMaintenance').NoticeState['maintenance']};
-    canvasRefresh?: import('./server/canvasRefresh').CanvasRefreshState['diagnostics'] & {members:number};
     summaryRegions?: {tokens:number;referenceTokens:number;budget:number;members:number;builds:number;elapsedMs:number;migrated:number;evicted:number;resourceFailure?:string;resourceEvictions?:number};
     maintenance?: {candidateBuilds:number;elapsedMs:number};
     refactor?: import('./contextState').RefactorMetrics };
@@ -253,7 +265,7 @@ export const DEEPSEEK_FLASH_MODEL = 'deepseek-flash';
 export const DEEPSEEK_MODELS = [{ id: DEEPSEEK_FLASH_MODEL, name: 'DeepSeek V4.1 Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }] as const;
 export const DEFAULT_PROVIDER: ProviderConfig = { apiFamily: 'deepseek', protocol: 'chat-completions', baseUrl: 'https://api.deepseek.com', model: DEEPSEEK_FLASH_MODEL,
   contextWindow: 1000000, contextPresetTokens: 500000, maxOutputTokens: 65536, supportsTools: true, timeoutMs: 300000, thinkingEffort: 'high' };
-export interface AppSnapshot { soundSettings?: SoundSettings; schemaVersion: 3 | 4; publicRevision?: number; graph: GraphState | null; graphRevision: number; canvasGraphReferences: Record<string, AgentGraphReferences>; sessionReferences?: Record<string, AgentGraphReferences>; sessions: Session[]; workspaces: Workspace[];
+export interface AppSnapshot { canvasChangelog?: GraphChangeLogEntry[]; oldestChangelogRev?: number; soundSettings?: SoundSettings; schemaVersion: 3 | 4; publicRevision?: number; graph: GraphState | null; graphRevision: number; canvasGraphReferences: Record<string, AgentGraphReferences>; sessionReferences?: Record<string, AgentGraphReferences>; sessions: Session[]; workspaces: Workspace[];
   canvasSources?: import('./sources').CanvasSource[];
   presentationAutoFocus?: Record<string, true>;
   desktopTemporarySequence?: number;

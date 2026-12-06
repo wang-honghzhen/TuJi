@@ -13,12 +13,10 @@ import { rememberReadPage } from './readVisibility';
 import { rememberPageOrigin } from './readPageEvidence';
 import { GRAPH_READ_LIMITS, checkFrozenStorage, resourceLimit } from './graphReadLimits';
 import { sourceChanges } from './sourceFreshness';
-import { assertGraphReadHashes, rememberGraphReadHashes } from './graphReadDependencies';
 import { estimateTokens } from '../tokens';
 import { isDataRead } from './toolContextKinds';
 import { allEvidence } from './historyRepresentations';
 import { viewedContent } from './historyRecordView';
-import { canvasKey } from './canvasReadEvidence';
 import { collectDiscoverableHistoryItems, resolveAuthorizedHistory, type HistoryReadScope } from './historyAuth';
 import { formatCompoundAlias, sessionGraphReferences } from './graphReferences';
 import type { ColdSourceStore } from './coldStore';
@@ -276,10 +274,7 @@ export function taskArchiveRecords(input: AppSnapshot, task: Task, cold?: ColdSo
 function freshness(state: AppSnapshot, task: Task, record: TaskArchiveRecord): 'current' | 'stale' | 'unknown' {
   const call = record.call;
   if (call && !isDataRead(call.name)) return 'unknown'; // A historical write never proves current data.
-  if (call?.resultReadHashes && Object.keys(call.resultReadHashes).length && state.graph) {
-    try { assertGraphReadHashes(state.graph, call.resultReadHashes, '历史读取来源已变化', task.canvasId); return 'current'; }
-    catch { return 'stale'; }
-  }
+  if (call?.resultReadHashes && !call.resultSources?.length) return 'unknown';
   if (!record.sources.length) return 'unknown';
   if (record.sources.some(s => s.version === undefined)) return 'unknown';
   // Explicitly compare artifact sources against the current live canvas version (v1 vs v2 or deleted -> stale!).
@@ -650,20 +645,6 @@ export function directTaskArchiveRead(state: AppSnapshot, task: Task, call: Tool
     if (record.call && isDataRead(record.call.name)) {
       const pages = read.pages.flatMap((data, index) => pageRecordIds(data).includes(recordId) ? [index + 1] : []);
       if (pages.length === 1) deliveredSources.push(...record.sources);
-      const observations = [...new Map([...(record.call.canvasOrigins ?? []).map(o => o.observation),
-        ...state.workspaces.flatMap(w => w.observations ?? []).filter(o => o.callId === record.call!.id)]
-        .filter(o => !o.archiveProof || o.archiveProof.pages.length === 1).map(o => [o.id, o])).values()];
-      for (const original of observations) {
-        const restored = { ...structuredClone(original), id: `observation:${randomUUID()}`, callId: call.id, taskId: task.id,
-          historical: recordFreshness[recordId] !== 'current',
-          archiveProof: { pointerId: read.id, recordId, version: record.version, pages } };
-        (workspace.observations ??= []).push(restored);
-        if (restored.readHashes && pages.length === 1) rememberGraphReadHashes(task, restored.readHashes, restored.historical);
-        const origin = record.call.canvasOrigins?.find(o => o.observation.id === original.id)
-          ?? record.call.canvasOrigins?.find(o => o.pointerId === original.canvasPage?.pointerId && o.page === original.canvasPage.page);
-        if (origin) (call.canvasOrigins ??= []).push({ pointerId: read.id, page,
-          request: structuredClone(origin.request), observation: structuredClone(restored), payloadHash: canvasKey(data) });
-      }
     }
   }
   call.resultSources = [...new Map(deliveredSources.map(s => [JSON.stringify(s), s])).values()];

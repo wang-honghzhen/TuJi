@@ -1,20 +1,19 @@
-import { canvasDirectories, canvasDirectory, canvasDirectoryEntries } from '@/v3/canvas';
+import { canvasDirectories, canvasDirectoryEntries } from '@/v3/canvas';
 import type { CanvasRecord, GraphEdge, GraphState } from '@/v3/types';
 import { canvasMemberIds } from '../canvasScope';
 import { getCanvasMembership } from '@/v3/hierarchyIndex';
-import { pruneSpatialLayers, setSubgraphLayer } from '@/v3/spatialLevels';
 import { graphIdAllocator } from '@/v3/ids';
 import { documentParents, getDocumentTree } from '@/v3/documentTrees';
 import { normalizeRegionLayout, validateRegionLayout } from '@/v3/regionLayout';
 import { recordPlacementIntent } from '@/v3/placementIntent';
-import { applyStructureCommand, StructureConfirmationRequired, type StructureCommand } from '@/v3/structure';
+import { applyStructureCommand, type StructureCommand, type StructureResult } from '@/v3/structure';
 import { planGraphUpdate, commitStructure, createCanvas, cloneCanvas, createDocument, createEdge, emptyCanvas,
   moveBlock, pruneInvalidEdges, reconnectEdge, removeDocument, toggleCollapse, updateEdge, updateNodeText, validateStructure,
   type CreateEdgeInput, type EdgePatch } from '@/v3/storage';
 import type { GraphPatch, Task } from '../domain';
 import { DomainError, requireValue, strings, text } from './errors';
 import { hash, now } from './repository';
-import { AI_STRUCTURE_BOUNDARY_MESSAGE, assertAiStructureBoundary } from './aiStructurePolicy';
+import { AI_STRUCTURE_BOUNDARY_MESSAGE } from './aiStructurePolicy';
 import { appendDesignEvaluation, canvasMode, designData, migrateProposalEvaluations, migrateProposalNode, modeOf } from '@/v3/design';
 import { prunePresentationPlacements } from '@/v3/presentationLayout';
 import type { GraphNodeRecord } from '@/v3/types';
@@ -62,15 +61,6 @@ export function assertAiEdgeCommand(state: GraphState, canvasId: string, command
     if (typeof id === 'string' && !(atCommit && !entity(state, id))) requireValue(members.has(id), edgeScopeMessage, 'OUT_OF_SCOPE');
   }
 }
-export function assertAiCommandRefs(state: GraphState, command: Record<string, unknown>) {
-  const refs = ['id', 'parentId', 'nodeId'].flatMap(key => typeof command[key] === 'string' ? [command[key] as string] : []);
-  if (Array.isArray(command.ids)) refs.push(...command.ids.filter((ref): ref is string => typeof ref === 'string'));
-  for (const key of ['input', 'patch']) {
-    const fields = command[key] as Record<string, unknown> | undefined;
-    if (fields) for (const endpoint of ['sourceNodeId', 'targetNodeId']) if (typeof fields[endpoint] === 'string') refs.push(fields[endpoint] as string);
-  }
-  assertAiObjectRefs(state, refs);
-}
 export function semanticHashes(state: GraphState): Record<string, string> {
   const values: Record<string, string> = {};
   for (const [ref, node] of Object.entries(state.nodes)) values[`nodes:${ref}`] = hash(node);
@@ -80,9 +70,8 @@ export function semanticHashes(state: GraphState): Record<string, string> {
     values[`documents:${ref}:view`] = hash(doc.placements);
   }
   for (const canvas of state.canvases) {
-    values[`canvases:${canvas.canvasId}:structure`] = hash([canvas.childIds, canvas.directories, canvas.excludedDocumentIds, canvas.nodeReferenceIds, canvas.isDraft]);
-    values[`canvases:${canvas.canvasId}:view`] = hash([canvas.placements, canvas.collapsed, canvas.presentationPlacements,
-      ...(canvas.spatialLayerOffsets ? [canvas.spatialLayerOffsets] : [])]);
+    values[`canvases:${canvas.canvasId}:structure`] = hash([canvas.childIds, canvas.directories, canvas.nodeReferenceIds, canvas.isDraft]);
+    values[`canvases:${canvas.canvasId}:view`] = hash([canvas.placements, canvas.collapsed, canvas.presentationPlacements]);
   }
   for (const edge of state.edges) values[`edges:${edge.edgeId}`] = hash(edge);
   return values;
@@ -99,9 +88,9 @@ export function resourcesFor(state: GraphState, canvasId: string, refs: Iterable
   for (const ref of refs) visit(ref); return [...resources].sort();
 }
 
-const structureTypes = new Set(['createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'deleteNode', 'deleteEdge', 'deleteSubgraph', 'deleteDocument', 'replaceDocument', 'registerDocument', 'importDocument', 'cleanupEdges']);
+const structureTypes = new Set(['createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'deleteNode', 'deleteEdge', 'deleteSubgraph', 'deleteDocument', 'replaceDocument', 'registerDocument', 'importDocument', 'convertDocumentToLocalSubgraph', 'duplicate', 'cleanupEdges']);
 export function planMutation(state: GraphState, canvasId: string, raw: Record<string, unknown>,
-  actor: 'user' | 'ai' = 'user', protectedIds?: ReadonlySet<string>): { state: GraphState; id?: string; cleanedEdges: number; identityMap?: Record<string, string> } {
+  actor: 'user' | 'ai' = 'user', protectedIds?: ReadonlySet<string>): StructureResult {
   const command = structuredClone(raw); const kind = text(command.type, '操作类型', 80);
   if (actor === 'ai') assertAiEdgeCommand(state, canvasId, command);
   if (kind === 'renameCanvas' || kind === 'renameDocument') {
@@ -130,13 +119,6 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
   }
   try { return planGraphUpdate(() => {
     let next = state, createdId: string | undefined;
-    if (kind === 'setSubgraphLayer') {
-      const id = text(command.id, '子图');
-      requireValue(getCanvasMembership(state, canvasOf(state, canvasId)).parents.has(id), '只能调整当前画布内已挂载的子图或图文档', 'OUT_OF_SCOPE');
-      if (command.expectedOffset !== undefined) requireValue(command.expectedOffset === (canvasOf(state, canvasId).spatialLayerOffsets?.[id] ?? 0),
-        '子图的层差已变化，请按当前层差重试', 'VERSION_CONFLICT');
-      return { state: setSubgraphLayer(state, canvasId, id, command.offset as number), cleanedEdges: 0 };
-    }
     if (structureTypes.has(kind)) {
       if (['createNode', 'createSubgraph'].includes(kind)) { text(command.parentId, '父对象'); text(command.name, '名称', 1000); text(command.content ?? '', '正文'); command.content ??= ''; }
       if (['move', 'moveCanvasItems', 'reparentContent'].includes(kind)) { strings(command.ids, '移动对象'); text(command.parentId, '父对象'); }
@@ -198,13 +180,13 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
       requireValue(start>=0&&node.content.indexOf(oldText,start+1)<0,'原文片段必须唯一命中，请读取后提供更具体的原文','TEXT_MATCH_CONFLICT');
       next=updateNodeText(state,id,'content',node.content.slice(0,start)+newText+node.content.slice(start+oldText.length));
     }
-    else if (kind === 'updateSubgraphText') {
+    else if (kind === 'updateSubgraphText' || kind === 'updateDocumentText') {
       const id = text(command.id, '子图'), canvas = canvasOf(state, canvasId), field = command.field;
       requireValue(field === 'name' || field === 'content', '子图字段无效');
       requireValue(id !== canvasId && memberIds(state, canvasId).has(id), '子图不属于当前画布', 'OUT_OF_SCOPE');
       const value = text(command.value, field === 'name' ? '名称' : '正文', field === 'name' ? 1000 : undefined);
       const local = canvas.directories[id], document = state.documents[id];
-      requireValue(local || document?.kind === 'subgraph', '只能修改普通子图，不能修改图文档层', 'USER_ONLY_MANAGEMENT');
+      requireValue(kind==='updateDocumentText' ? document?.kind==='document' : local || document?.kind==='subgraph', '目录类型不匹配');
       if (local) next = { ...state, canvases: state.canvases.map(c => c.canvasId === canvasId
         ? { ...c, directories: { ...c.directories, [id]: { ...local, [field === 'name' ? 'name' : 'description']: value } }, updatedAt: now() } : c) };
       else next = { ...state, documents: { ...state.documents, [id]: { ...document, ...(field === 'name' ? { name: value } : {}), rev: document.rev + 1,
@@ -241,9 +223,7 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
     if (kind === 'moveBlock') next = recordPlacementIntent(next, canvasId, String(command.parentId), String(command.id), actor, Date.now());
     return { state: next, id: createdId, cleanedEdges: state.edges.length - next.edges.length };
   }); } catch (cause) {
-    if (cause instanceof StructureConfirmationRequired && actor === 'ai')
-      throw new DomainError(AI_STRUCTURE_BOUNDARY_MESSAGE, 'AI_STRUCTURE_BOUNDARY');
-    if (cause instanceof DomainError || cause instanceof StructureConfirmationRequired) throw cause;
+    if (cause instanceof DomainError) throw cause;
     // Existing v3 commands use plain Error for user-correctable tree rules.
     // Planning is pure, so preserve those messages as a rejected user action.
     if (cause instanceof Error && cause.constructor === Error) throw new DomainError(cause.message, 'STRUCTURE_INVALID', 400);
@@ -252,7 +232,7 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
 }
 /** Keep structure only; backgrounds belong to global personalization settings. */
 const canvasKeys = ['canvasId', 'canvasName', 'updatedAt', 'childIds', 'directories', 'placements', 'collapsed', 'presentationPlacements',
-  'spatialLayerOffsets', 'excludedDocumentIds', 'nodeReferenceIds', 'isDraft', 'mode'];
+  'nodeReferenceIds', 'isDraft', 'mode'];
 export function compactCanvasPresentation(state: GraphState): GraphState {
   let changed = false;
   const canvases = state.canvases.map(canvas => {
@@ -260,7 +240,7 @@ export function compactCanvasPresentation(state: GraphState): GraphState {
     changed = true;
     return Object.fromEntries(Object.entries(canvas).filter(([key]) => canvasKeys.includes(key))) as unknown as CanvasRecord;
   });
-  return pruneSpatialLayers(changed ? { ...state, canvases } : state);
+  return changed ? { ...state, canvases } : state;
 }
 /** An edge stores what it means (who relates to whom, how, and in which style).
  *  Retired fields — the old manual source/target anchors — are dropped here at
@@ -332,45 +312,4 @@ export function patchCanUndo(current: unknown, before: unknown, after: unknown, 
   if (objectValue(before) && objectValue(after) && objectValue(current)) return [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .every(key => patchCanUndo(current[key], before[key], after[key], [...path, key]));
   return hash(current ?? null) === hash(after ?? null);
-}
-export function checkAiEffects(before: GraphState, after: GraphState, canvasId: string, allowed: Set<string>) {
-  requireValue(hash(before.canvases.map(canvas => canvas.canvasId)) === hash(after.canvases.map(canvas => canvas.canvasId)), 'AI不能创建、删除或替换画布和根目录', 'ROOT_READ_ONLY');
-  for (const canvas of before.canvases) {
-    const next = canvasOf(after, canvas.canvasId), root = canvasDirectory(canvas, canvas.canvasId), nextRoot = canvasDirectory(next, next.canvasId);
-    requireValue(nextRoot && modeOf(canvas) === modeOf(next) && canvas.canvasName === next.canvasName && hash({ ...root, childIds: [] }) === hash({ ...nextRoot, childIds: [] }), 'AI不能改名、删除、改变模式或改写画布根目录', 'ROOT_READ_ONLY');
-  }
-  const a = new Set(Object.values(before.documents).filter(doc => doc.kind === 'document').map(doc => doc.documentId));
-  assertAiStructureBoundary(before, after);
-  for (const canvas of before.canvases) {
-    const oldMembers = memberIds(before, canvas.canvasId), newMembers = memberIds(after, canvas.canvasId);
-    for (const ref of a) requireValue(oldMembers.has(ref) === newMembers.has(ref), '图文档引入或移出画布仅由用户执行', 'USER_ONLY_MANAGEMENT');
-  }
-  const oldMembers = memberIds(before, canvasId), newMembers = memberIds(after, canvasId);
-  for (const patch of graphDiff(before, after)) {
-    if (patch.collection === 'edges') {
-      for (const [value, members] of [[patch.before, oldMembers], [patch.after, newMembers]] as const) {
-        if (!value) continue;
-        const edge = value as GraphEdge, endpoints = [edge.sourceNodeId, edge.targetNodeId];
-        const pruned = patch.after === null && endpoints.some(id => oldMembers.has(id) && !entity(after, id));
-        if (pruned) continue;
-        requireValue(endpoints.every(id => members.has(id)), edgeScopeMessage, 'OUT_OF_SCOPE');
-        assertAiObjectRefs(before, endpoints);
-      }
-    }
-    if (patch.collection === 'canvases') {
-      // Other canvases may only change through canonical shared projection updates.
-      requireValue(patch.id === canvasId || hash([(patch.before as CanvasRecord).childIds, (patch.before as CanvasRecord).directories]) === hash([(patch.after as CanvasRecord).childIds, (patch.after as CanvasRecord).directories]), '不能改变其他画布组织', 'OUT_OF_SCOPE');
-      const prev = (patch.before as CanvasRecord).spatialLayerOffsets ?? {}, next = (patch.after as CanvasRecord).spatialLayerOffsets ?? {};
-      for (const ref of new Set([...Object.keys(prev), ...Object.keys(next)])) if (prev[ref] !== next[ref]) {
-        if (patch.id === canvasId)
-          requireValue(allowed.has(ref) || (!oldMembers.has(ref) && newMembers.has(ref)), '不能修改当前范围外的层级', 'OUT_OF_SCOPE');
-        else
-          requireValue(next[ref] === undefined && allowed.has(ref) && !memberIds(after, patch.id).has(ref), '不能修改其他画布的层级', 'OUT_OF_SCOPE');
-      }
-      continue;
-    }
-    if (patch.before === null) requireValue(newMembers.has(patch.id), '新增内容必须留在当前画布', 'OUT_OF_SCOPE');
-    else requireValue(allowed.has(patch.id), '修改超出当前画布范围', 'OUT_OF_SCOPE');
-  }
-  for (const ref of newMembers) if (!oldMembers.has(ref) && entity(before, ref)) requireValue(allowed.has(ref), '不能通过移动引入原范围外的数据', 'OUT_OF_SCOPE');
 }

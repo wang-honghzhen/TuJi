@@ -22,7 +22,7 @@ export function copyAsSubgraph(state: GraphState, sourceCanvas: CanvasRecord, so
       const positions = directory ? sourceCanvas.placements : record.placements;
       const copied = children.map(visit);
       const placements = Object.fromEntries(children.map((child, index) => [copied[index], { ...(positions[child] ?? { x: 0, y: 0, source: 'auto' }) }])) as Record<string, Placement>;
-      const name = directory?.name ?? record.name; const description = directory?.description ?? record.metadata.description;
+      const name = directory?.name ?? record.name; const description = directory?.description ?? record?.metadata.description;
       if (destinationCanvas) {
         destinationCanvas.directories[fresh] = { name, description, childIds: copied };
         Object.assign(destinationCanvas.placements, placements);

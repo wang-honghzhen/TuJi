@@ -1,0 +1,327 @@
+import { createHash } from 'node:crypto';
+import { getCanvasPaths } from '@/v3/paths';
+import type { DesignNodeData, GraphEdge, GraphState } from '@/v3/types';
+import type {
+  AppSnapshot,
+  CanvasSeenEntry,
+  GraphChangeItem,
+  GraphChangeLogEntry,
+  Task,
+  Workspace,
+} from '../domain';
+
+export type CanvasSeen = Record<string, CanvasSeenEntry>;
+export interface CanvasObject {
+  id: string;
+  kind: CanvasSeenEntry['kind'];
+  name: string;
+  content: string;
+  parentId?: string;
+  path: string[];
+  children: string[];
+  edges: string[];
+  hash: string;
+  edgeHash?: string;
+  design?: DesignNodeData;
+  edge?: GraphEdge;
+}
+export const semanticHash = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const edgeFields = (e: GraphEdge) => [
+  e.sourceNodeId,
+  e.targetNodeId,
+  e.directed,
+  e.relationKind ?? null,
+  e.membershipFor ?? null,
+  e.edgeContent,
+  e.routeStyle ?? null,
+];
+const cache = new WeakMap<GraphState, Map<string, Map<string, CanvasObject>>>();
+
+export function canvasObjects(graph: GraphState, canvasId: string): Map<string, CanvasObject> {
+  let canvases = cache.get(graph);
+  if (!canvases) cache.set(graph, (canvases = new Map()));
+  const cached = canvases.get(canvasId);
+  if (cached) return cached;
+  const objects = new Map<string, CanvasObject>();
+  const canvas = graph.canvases.find((c) => c.canvasId === canvasId);
+  if (!canvas) return objects;
+  for (const row of getCanvasPaths(graph, canvas)) {
+    if (row.kind === 'root') continue;
+    const node = graph.nodes[row.id],
+      doc = graph.documents[row.id],
+      dir = canvas.directories[row.id];
+    const name = row.segments.at(-1)!.name,
+      content = node?.content ?? doc?.metadata.description ?? dir?.description ?? '';
+    const children = dir?.childIds ?? (doc ? [...doc.childDocumentIds, ...doc.childNodeIds] : []);
+    const design = node?.design;
+    const data = design ? Object.entries(design).sort(([a], [b]) => a.localeCompare(b)) : null;
+    const hash = semanticHash(
+      node ? [name, content, data, row.parentId] : [row.kind, name, content, row.parentId, [...children].sort()]
+    );
+    objects.set(row.id, {
+      id: row.id,
+      kind: row.kind,
+      name,
+      content,
+      parentId: row.parentId,
+      children,
+      design,
+      path: row.segments.slice(1).map((s) => s.name),
+      edges: [],
+      hash,
+    });
+  }
+  for (const edge of graph.edges) {
+    if (edge.removed) continue;
+    const a = objects.get(edge.sourceNodeId),
+      b = objects.get(edge.targetNodeId);
+    if (!a && !b) continue;
+    a?.edges.push(edge.edgeId);
+    if (b !== a) b?.edges.push(edge.edgeId);
+    objects.set(edge.edgeId, {
+      id: edge.edgeId,
+      kind: 'edge',
+      name: edge.edgeContent,
+      content: edge.edgeContent,
+      hash: semanticHash(edgeFields(edge)),
+      edge,
+      path: [],
+      children: [],
+      edges: [],
+    });
+  }
+  for (const item of objects.values())
+    if (item.kind === 'node')
+      item.edgeHash = semanticHash(item.edges.sort().map((id) => [id, ...edgeFields(objects.get(id)!.edge!)]));
+  canvases.set(canvasId, objects);
+  return objects;
+}
+
+function mergeRanges(ranges: Array<[number, number]>, addition: [number, number]): Array<[number, number]> {
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of [...ranges, addition].sort((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+export function canvasCard(item: CanvasObject) {
+  const name = item.name.slice(0, 240);
+  return {
+    refId: item.id,
+    kind: item.kind,
+    name,
+    ...(name.length < item.name.length ? { nameTruncated: true } : {}),
+  };
+}
+
+export interface Delivery {
+  listSlice?: { field: 'children' | 'edges'; start: number; end: number; length: number };
+  metaSlice?: { field: 'name' | 'design'; start: number; end: number; length: number };
+  name?: boolean;
+  design?: boolean;
+  range?: [number, number];
+  members?: boolean;
+  edges?: boolean;
+  full?: boolean;
+}
+export function observe(seen: CanvasSeen, item: CanvasObject, seq: number, delivery: Delivery = {}) {
+  const old = Object.hasOwn(seen, item.id) ? seen[item.id] : undefined;
+  const row: CanvasSeenEntry =
+    old?.hash === item.hash
+      ? { ...old, lastSeq: seq }
+      : { kind: item.kind, hash: item.hash, lastSeq: seq, fullBody: false };
+  if (delivery.name) row.hasName = true;
+  if (delivery.design) row.hasDesign = true;
+  if (delivery.metaSlice) {
+    const { field, start, end, length } = delivery.metaSlice;
+    const prefix = row.metaPrefix?.[field] ?? 0;
+    if (start <= prefix && end > prefix) {
+      if (end === length) {
+        if (field === 'name') row.hasName = true;
+        else row.hasDesign = true;
+      } else row.metaPrefix = { ...row.metaPrefix, [field]: end };
+    }
+  }
+  if (row.metaPrefix) {
+    row.metaPrefix = { ...row.metaPrefix };
+    if (row.hasName) delete row.metaPrefix.name;
+    if (row.hasDesign) delete row.metaPrefix.design;
+    if (!Object.keys(row.metaPrefix).length) delete row.metaPrefix;
+  }
+  row.hasMeta = row.hasName === true && (!item.design || row.hasDesign === true);
+  if (delivery.range && !row.fullBody) row.bodyRanges = mergeRanges(row.bodyRanges ?? [], delivery.range);
+  if (
+    delivery.full ||
+    (row.hasMeta &&
+      row.bodyRanges?.length === 1 &&
+      row.bodyRanges[0][0] === 0 &&
+      row.bodyRanges[0][1] === item.content.length)
+  ) {
+    row.fullBody = true;
+    delete row.bodyRanges;
+  }
+  if (delivery.listSlice) {
+    const { field, start, end, length } = delivery.listSlice;
+    if (field === 'children') {
+      const prefix = row.memberPrefix ?? 0;
+      if (start <= prefix && !row.hasMembers) {
+        if (end === length) row.hasMembers = true;
+        else if (end > prefix) row.memberPrefix = end;
+      }
+    } else if (item.edgeHash && item.edgeHash !== row.edgeHash) {
+      const prefix = row.edgePage?.hash === item.edgeHash ? row.edgePage.end : 0;
+      if (start <= prefix) {
+        if (end === length) row.edgeHash = item.edgeHash;
+        else if (end > prefix) row.edgePage = { hash: item.edgeHash, end };
+      }
+    }
+  }
+  if (delivery.members) row.hasMembers = true;
+  if (delivery.edges) row.edgeHash = item.edgeHash;
+  if (row.hasMembers) delete row.memberPrefix;
+  if (row.edgeHash === item.edgeHash) delete row.edgePage;
+  Object.defineProperty(seen, item.id, { value: row, enumerable: true, writable: true, configurable: true });
+}
+export function staleSeen(entry: CanvasSeenEntry, live?: CanvasObject) {
+  return entry.hash !== live?.hash || (entry.edgeHash !== undefined && entry.edgeHash !== live?.edgeHash);
+}
+export function trimSeen(seen: CanvasSeen, objects: Map<string, CanvasObject>) {
+  const entries = Object.entries(seen);
+  if (entries.length <= 2000) return;
+  const priority = ([id, entry]: [string, CanvasSeenEntry]) =>
+    staleSeen(entry, objects.get(id)) ? 2 : Number(entry.fullBody);
+  entries.sort((a, b) => priority(a) - priority(b) || a[1].lastSeq - b[1].lastSeq);
+  for (const [id] of entries.slice(0, entries.length - 2000)) delete seen[id];
+}
+
+export function recordCanvasChanges(
+  state: AppSnapshot,
+  before: GraphState | null,
+  actor: GraphChangeLogEntry['actor'],
+  task?: Task
+) {
+  if (!before || !state.graph) return;
+  const after = state.graph,
+    items = new Map<string, GraphChangeItem>();
+  for (const canvasId of new Set([...before.canvases, ...after.canvases].map((c) => c.canvasId))) {
+    const old = canvasObjects(before, canvasId),
+      current = canvasObjects(after, canvasId);
+    for (const id of new Set([...old.keys(), ...current.keys()])) {
+      const a = old.get(id),
+        b = current.get(id);
+      if (a?.hash === b?.hash) continue;
+      const obj = (b ?? a)!;
+      const op = !a ? 'create' : !b ? 'delete' : a.parentId !== b.parentId ? 'move' : 'update';
+      const key = JSON.stringify([id, op, obj.parentId]),
+        prior = items.get(key);
+      if (prior) {
+        prior.canvasIds.push(canvasId);
+        continue;
+      }
+      items.set(key, {
+        id,
+        kind: obj.kind,
+        op,
+        name: obj.name.slice(0, 120),
+        parentId: obj.parentId,
+        ...(obj.edge ? { endpoints: [obj.edge.sourceNodeId, obj.edge.targetNodeId] as [string, string] } : {}),
+        canvasIds: [canvasId],
+      });
+    }
+  }
+  if (!items.size) return;
+  const log = (state.canvasChangelog ??= []);
+  log.push({
+    graphRevision: state.graphRevision,
+    at: new Date().toISOString(),
+    actor,
+    taskId: task?.id,
+    sessionId: task?.sessionId,
+    items: [...items.values()],
+  });
+  if (log.length > 500) state.oldestChangelogRev = log.splice(0, log.length - 500).at(-1)!.graphRevision;
+}
+
+export function canvasNotice(
+  state: AppSnapshot,
+  task: Task,
+  workspace: Workspace,
+  encode: (id: string) => string,
+  compressed = false
+): string {
+  if (!state.graph) return '';
+  const since = workspace.lastSeenGraphRev ?? state.graphRevision;
+  const log = state.canvasChangelog ?? [],
+    overflow = since < (state.oldestChangelogRev ?? 0);
+  if (!compressed && !overflow && (since === state.graphRevision || (log.at(-1)?.graphRevision ?? 0) <= since))
+    return '';
+  const live = canvasObjects(state.graph, task.canvasId),
+    seen = workspace.canvasSeen ?? {};
+  const changes = new Map<
+    string,
+    { op: GraphChangeItem['op']; name: string; revert: boolean; parentId?: string; endpoints?: [string, string] }
+  >();
+  for (const entry of log) {
+    if (entry.graphRevision <= since || (entry.actor === 'ai' && entry.sessionId === task.sessionId)) continue;
+    for (const item of entry.items) {
+      if (!item.canvasIds.includes(task.canvasId) && !Object.hasOwn(seen, item.id)) continue;
+      const previous = changes.get(item.id);
+      if (
+        previous?.op === 'create' &&
+        item.op === 'delete' &&
+        entry.actor !== 'review_revert' &&
+        !previous.revert
+      ) {
+        changes.delete(item.id);
+        continue;
+      }
+      changes.set(item.id, { ...item, revert: entry.actor === 'review_revert' || previous?.revert === true });
+    }
+  }
+  const staleIds =
+    compressed || overflow ? Object.keys(seen).filter((id) => staleSeen(seen[id], live.get(id))) : [];
+  if (overflow && !compressed)
+    for (const id of staleIds) {
+      if (!changes.has(id))
+        changes.set(id, { op: live.has(id) ? 'update' : 'delete', name: live.get(id)?.name ?? '', revert: false });
+    }
+  const compactLine =
+    compressed && staleIds.length
+      ? '[画布状态提醒] 此前读过且已变化：' +
+        staleIds.slice(0, 20).map(encode).join('、') +
+        (staleIds.length > 20 ? '，另有 ' + (staleIds.length - 20) + ' 项' : '') +
+        '。'
+      : '';
+  const rows = [...changes]
+    .filter(([id, item]) => item.revert || !seen[id] || staleSeen(seen[id], live.get(id)))
+    .sort(([a], [b]) => Number(!!seen[b]) - Number(!!seen[a]));
+  if (!rows.length) return compactLine;
+  const shown = rows.slice(0, rows.length > 20 && !overflow ? 15 : 20);
+  const lines = shown.map(([id, item]) => {
+    const label = item.revert
+      ? '用户回退'
+      : { create: '新增', update: '更新', move: '移动', delete: '删除/移出' }[item.op];
+    const parent = item.parentId && live.has(item.parentId) ? ' → ' + encode(item.parentId) : '';
+    const endpoints = item.endpoints ? '（' + item.endpoints.map(encode).join(' → ') + '）' : '';
+    return (
+      '- ' +
+      label +
+      '：' +
+      encode(id) +
+      (item.name ? '（' + item.name.slice(0, 80) + '）' : '') +
+      parent +
+      endpoints +
+      (seen[id] ? ' ※此前读过' : '') +
+      (item.revert ? '（未经新要求勿补回）' : '')
+    );
+  });
+  if (rows.length > shown.length) lines.push('另有 ' + (rows.length - shown.length) + ' 项变更。');
+  return (
+    '[画布状态提醒] 自上次请求以来有以下外部变更：\n' +
+    lines.join('\n') +
+    '\n涉及已过时对象作答或修改前，请先重新读取。' +
+    (compactLine ? '\n' + compactLine : '')
+  );
+}

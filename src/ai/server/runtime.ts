@@ -1,3 +1,6 @@
+import { prepareEdit, staleInline, StaleCanvasTarget, type CanvasEditPlan } from './canvasEdit';
+import { canvasReadNames, readCanvas, type CanvasReadResult } from './canvasTools';
+import { canvasObjects, observe, trimSeen } from './canvasFreshness';
 import { renderArtifactImages, imageAssetData } from './artifactImages';
 import { activeSessionSources, attachmentKey, authorizedAttachments, protectedAttachmentEntries, residentAttachmentTasks, resolveAttachment } from './attachmentCatalog';
 import { ATTACHMENT_TOOLS, attachmentRead, selectedArtifact } from './attachmentReads';
@@ -13,12 +16,12 @@ import type { GraphState } from '@/v3/types';
 import { allReviewChanges,reviewEntries,reviewUnitRefs } from '../changeReview';
 import type { ContextBuildOptions } from '../contextState';
 import { AUTO_CONTEXT } from '../contextState';
-import type { AgentGraphReferences,AppSnapshot,ChangeSet,ChatMessage,ContextManifest,Interaction,ProtocolMessage,SendInput,Session,Task,ToolCallRecord } from '../domain';
+import type { AgentGraphReferences,AppSnapshot,ChangeSet,ChatMessage,ContextManifest,Interaction,SourceRef,ProtocolMessage,SendInput,Session,Task,ToolCallRecord } from '../domain';
 import { DEEPSEEK_MODELS,messageSessionTitle,TERMINAL_TASK_STATUSES } from '../domain';
 import { historyTurns,residentHistoryTurns } from '../history';
 import { effectiveArtifacts,HANDOFF_LIMIT,inputCapacity,selectedMessages,withNoteProvenance } from '../memory';
 import { notebookWorkspace } from '../notebook';
-import type { ReviewAction,ReviewPreview,ReviewResult,ReviewUnit } from '../reviewTypes';
+import type { ReviewAction,ReviewPreview,ReviewResult, } from '../reviewTypes';
 import { selectedProgressPayload, normalizeProgressSelection,registerSessionTask,settleSessionContext } from '../sessionContext';
 import { defaultTaskBudget,exhaustedTaskBudget,RUN_BUDGET_REASONS,taskBudgetPauseReason,type TaskBudgetReason } from '../taskBudget';
 import { isMinimalSession,touchTemporary } from '../temporaryModes';
@@ -27,23 +30,15 @@ import { webAccessEnabled } from '../webAccess';
 import { AI_STRUCTURE_BOUNDARY_MESSAGE } from './aiStructurePolicy';
 import { prepareAutomaticContext,prepareInitialContext } from './automaticCompaction';
 import { buildAutomaticContext } from './automaticContext';
-import { canvasIndex } from './canvasView';
-import { captureReviewUnits,decideReview,planReview,protectReviewWrites,registerReview,reviewAffectedWorkspaces,reviewPatchDeltas,settleReviewLayout } from './changeReview';
+import { decideReview,planReview,protectReviewWrites,registerReview,reviewAffectedWorkspaces,settleReviewLayout } from './changeReview';
 import { compactConversationHistory, needsConversationCompaction } from './conversationHistory';
 import { directContextRead } from './directContextReads';
-import { directGraphRead } from './directGraph';
-import { graphWriteUsage } from './directoryEvidence';
-import { retainedDirectoryObservations } from './directoryObservations';
 import { directReadBudgets,readCapacityReceipt } from './directReadBudget';
 import { CanvasObjectsUnavailable,DomainError,requireValue,strings,text } from './errors';
 import { unavailableReadReceipt } from './unavailableCanvasReads';
 import { planFrozenReads } from './frozenReadCommit';
-import { applyPatches,assertAiCommandRefs,assertAiEdgeCommand,assertAiObjectRefs,canvasOf,checkAiEffects,entity,graphDiff,memberIds,patchCanUndo,patchValue,planMutation,readableIds,resourcesFor,semanticHashes } from './graph';
-import { assertDesignQuery } from './graphQueries';
-import { graphQueryRead } from './graphQueryRead';
-import { changedPlacementRefs, graphLayoutVersion, layoutDependencyKey } from './graphLayoutDependencies';
-import { assertMutationReadEvidence } from './graphMutationEvidence';
-import { acknowledgeDeletedGraphReads,advanceResponseReadHashes,assertGraphReadHashes,textFieldsOnly,rememberGraphReadHashes,scopedGraphReadHashes,type GraphReadHashes } from './graphReadDependencies';
+import { applyPatches,assertAiObjectRefs,canvasOf,entity,graphDiff,memberIds,patchCanUndo,patchValue,planMutation,readableIds,resourcesFor,semanticHashes } from './graph';
+import { changedPlacementRefs,   } from './graphLayoutDependencies';
 import { canvasGraphReferences,emptyGraphReferences,graphReferenceCodec,rebindCanvasReferences,seedAddressableReferences,seedPayloadReferences,sessionGraphReferences,translateGraphPayload } from './graphReferences';
 import { summaryArchive } from './historyRepresentations';
 import { InputTokenEstimator,inputTokenSample,observedInputUpperBound,type InputTokenSample } from './inputTokenEstimator';
@@ -53,7 +48,6 @@ import { getCanvasMembership } from '@/v3/hierarchyIndex';
 import { generationLayoutIds } from './generationLayout';
 import { activePlacementProtection, manualMoveBasis, visibleDragDistance } from './manualLayout';
 import { minimalPreview,runMinimalChat } from './minimalChat';
-import { assertCompleteNodeRead,completeNodeEvidence,prepareNodeReadAdvances } from './nodeReadEvidence';
 import { archiveNotebookEntries,deleteNotebookEntry,mutateNotebook,writableNotebook,writeAiNote } from './notebooks';
 import { findAuthorizedMessage } from './historyAuth';
 import { buildPartIndex } from './partIndex';
@@ -65,22 +59,18 @@ import { markPresented } from './readPresentation';
 import { hash,id,now,Repository,storableManifest } from './repository';
 import { commitRetention,synchronizeRetentionStage } from './retentionCommit';
 import { reconcileSessionRoots } from './sessions';
-import { assertProposalSourceBasis,captureProposalSourceBasis,type ProposalSourceBasis } from './requestSourceEvidence';
-import { bindSubgraphVersions,subgraphKey } from './subgraphVersions';
-import { submittedTextFieldBindings } from './canvasReadEvidence';
+import { captureProposalSourceBasis } from './requestSourceEvidence';
+
 import { claimTaskNotices, commitTaskNoticeBatch, migratePendingTaskNotices, queueNotebookNotices } from './taskNotices';
 import { isDataRead } from './toolContextKinds';
 import { legacyContextToolDefinitions,taskFinishTool,toolDefinitions,validateToolArguments,validateToolCallArguments } from './tools';
 import { withoutToolVersions } from './toolVersionProtocol';
 import { bindToolVersions,captureToolVersions } from './toolVersions';
-import { migrateRetiredCanvasNotices } from './retiredCanvasNotices';
 import { freezeWebRead,WEB_MIN_READ_TOKENS } from './webReads';
 import { callWeb,isWebTool,webRequest } from './webTools';
-import { acknowledgedObservations,graphWriteAcknowledgement } from './writeAcknowledgements';
 
 type ModelCaller = typeof callModel;
 type Waiting = { waiting: true };
-interface ProposalPlan { before: GraphState; planned: GraphState; commands: Record<string, unknown>[]; temporary: Record<string, string>; readHashes: GraphReadHashes; reviewUnits: ReviewUnit[]; sourceBasis: ProposalSourceBasis }
 const isTerminal = (task: Task) => TERMINAL_TASK_STATUSES.includes(task.status);
 const owner = (state: AppSnapshot, task: Task) => state.workspaces.find(w => w.id === task.workspaceId)!;
 const bounded = (value: unknown, fallback: number, max: number) => typeof value === 'number' && Number.isInteger(value) && value >= 0 ? Math.min(max, value) : fallback;
@@ -93,8 +83,8 @@ const scopeConflict = (e: unknown) => e instanceof DomainError && ['RESOURCE_CHA
 const DELTA_COMMIT_MS = 60, DELTA_COMMIT_BYTES = 2048;
 /** Every unfinished state keeps its task and session identity. */
 const BLOCKING_TASK_STATUSES: Task['status'][] = ['queued', 'running', 'waiting_resource', 'waiting_user', 'waiting_retry', 'waiting_reconcile', 'paused'];
-const commandTypes = new Set(['patchNodeContent','createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'deleteNode', 'deleteEdge',
-  'deleteSubgraph', 'createEdge', 'updateNodeText', 'updateSubgraphText', 'updateDesignNode', 'updateEdge', 'reconnectEdge', 'moveBlock', 'setSubgraphLayer']);
+const obsoleteGraphCall=(call:ToolCallRecord)=>call.name.startsWith('graph_')&&(call.argumentVersion!==3||(!canvasReadNames.has(call.name)&&call.name!=='graph_edit'));
+const protocolUpgrade='画布工具协议已升级，请使用当前工具重新读取、规划。';
 
 /** Owns generation independently of React and serializes only short local commits. */
 export class Runtime {
@@ -108,11 +98,11 @@ export class Runtime {
    * execution identity, not response text (which can repeat across steps/tasks). */
   private privateContinuations=new Map<string,{generation:number;route:string;steps:Map<string,Pick<ModelResponse,'responseItems'|'reasoningContent'>>}>();
   private referencePlans = new WeakMap<ContextManifest, { canvas: AgentGraphReferences; session: AgentGraphReferences }>();
-  private manifestReadDependencies = new WeakMap<ContextManifest, GraphReadHashes>();
   private editOccupancies = new Map<string, { field: string; expiresAt: number }>();
   private placementOccupancies = new Map<string, number>();
   private pendingLayoutIntents = new Map<string, { operationId: string; requestHash: string }>();
-  private proposalPlans = new Map<string, ProposalPlan>();
+  private editPlans = new Map<string, CanvasEditPlan>();
+  private canvasReads = new Map<string, CanvasReadResult>();
   private reviewPreviews = new Map<string, { canvasId: string; selectedIds: string[]; groupIds: string[]; action: ReviewAction; signature: string; expiresAt: number }>();
   private reviewRestarts = new Set<string>();
   private layoutPreviews = new Map<string, { canvasId: string; regionId: string; graphRevision: number; before: GraphState; result: RelationshipLayoutResult; affectedCanvasIds: string[]; expiresAt: number }>();
@@ -126,11 +116,12 @@ export class Runtime {
     return estimator;
   }
   constructor(readonly repo: Repository, readonly modelCaller: ModelCaller = callModel, readonly webCaller: typeof callWeb = callWeb,
-    private readonly layoutPlanner: typeof planRelationshipLayout = planRelationshipLayout) {
-    migrateRetiredCanvasNotices(repo);
-    if(repo.state.canvasVersionProtocol?.version!==1)return;
-    const s = repo.state;
-    const needsRecovery =
+    private readonly layoutPlanner: typeof planRelationshipLayout = planRelationshipLayout, recover = true) {
+    if(recover)this.recover();
+  }
+  recover() {
+    const repo=this.repo,s=repo.state;
+    const needsRecovery = s.toolCalls.some(c=>(c.status==='prepared'||c.status==='waiting')&&obsoleteGraphCall(c))||s.changes.some(c=>c.status==='proposed')||
       s.workspaces.some(w => w.taskNotices?.some(n => !n.delivered) || (w.contextStage && !w.contextStage.recoveryRequired))
       || s.toolCalls.some(call => isWebTool(call.name) && call.status === 'prepared' && Boolean(call.startedAt))
       || s.tasks.some(task => !isTerminal(task) && (task.interaction?.kind === 'structure' || !['paused', 'waiting_user'].includes(task.status)))
@@ -138,6 +129,8 @@ export class Runtime {
     if (!needsRecovery) return;
     repo.transaction(state => {
       migratePendingTaskNotices(state);
+      for(const c of state.toolCalls)if((c.status==='prepared'||c.status==='waiting')&&obsoleteGraphCall(c))this.rejectQueuedTool(c,'PROTOCOL_UPGRADED',protocolUpgrade);
+      for(const c of state.changes)if(c.status==='proposed')c.status='superseded';
       // A process restart cannot establish whether an in-flight paid read succeeded.
       // Preserve its identity and let the model decide whether a new request is needed.
       for (const call of state.toolCalls) if (isWebTool(call.name) && call.status === 'prepared' && call.startedAt) {
@@ -166,7 +159,7 @@ export class Runtime {
   }
   getTask(taskId: string): Task { const task = this.repo.state.tasks.find(t => t.id === taskId); requireValue(task, '任务不存在', 'NOT_FOUND'); return task; }
   getSession(sessionId: string) { const session = this.repo.state.sessions.find(s => s.id === sessionId); requireValue(session && session.lifecycle === 'active', '会话已归档、删除或不存在', 'NOT_FOUND'); return session; }
-  private graph(): GraphState { requireValue(this.repo.state.graph, '画布尚未迁移', 'NOT_READY'); bindSubgraphVersions(this.repo.state.graph,this.repo.state.directoryVersions); return this.repo.state.graph; }
+  private graph(): GraphState { requireValue(this.repo.state.graph, '画布尚未迁移', 'NOT_READY'); return this.repo.state.graph; }
   isSessionBusy(sessionId:string) {return this.repo.state.tasks.some(t=>t.sessionId===sessionId&&(this.active.has(t.id)||['queued','running','waiting_resource','waiting_retry','waiting_reconcile'].includes(t.status)));}
   private message(task: Task, role: ChatMessage['role'], value: string, phase: ChatMessage['phase'], targets: string[] = [], operations: string[] = []): ChatMessage {
     const message: ChatMessage = { id: id('msg:'), workspaceId: task.workspaceId, taskId: task.id, role, text: value, phase,
@@ -385,7 +378,6 @@ export class Runtime {
     this.repo.event(task.workspaceId,'task.paused',{reason},task.id);
   }
   resume(taskId: string) {
-    requireValue(this.repo.state.canvasVersionProtocol?.version===1,'旧会话需要先执行画布版本迁移。','CONTEXT_MIGRATION_REQUIRED');
     const task=this.getTask(taskId);requireValue(!isTerminal(task),'任务已完成，请发送新消息。');
     this.requireSessionTools(this.getSession(task.sessionId));
     this.repo.transaction(state=>{
@@ -401,6 +393,7 @@ export class Runtime {
         sessionGraphReferences(state, task.sessionId, true)!, [], { state, canvasId: task.canvasId, sessionId: task.sessionId }) : undefined;
       for (const call of state.toolCalls.filter(c => c.taskId === task.id && c.status === 'prepared')) {
         try {
+          if(obsoleteGraphCall(call)){this.rejectQueuedTool(call,'PROTOCOL_UPGRADED',protocolUpgrade);continue;}
           const parsed = JSON.parse(call.arguments) as Record<string, unknown>;
           const decodedRaw = codec ? translateGraphPayload(parsed, ref => codec.decode(ref, undefined, false)) as Record<string, unknown> : parsed;
           let decoded = decodedRaw;
@@ -411,7 +404,7 @@ export class Runtime {
             continue;
           }
           const sid = typeof decoded.sourceId === 'string' ? decoded.sourceId : typeof decoded.artifactId === 'string' ? decoded.artifactId : undefined;
-          if (sid) {
+          if (sid && ATTACHMENT_TOOLS.has(call.name)) {
             try {
               resolveAttachment(state, task, sid, decoded.version, decoded.versionKey, this.repo.cold);
             } catch {
@@ -441,11 +434,6 @@ export class Runtime {
               continue;
             }
           }
-          if (call.name === 'graph_apply_changes' && typeof decoded.changeSetId === 'string'
-            && !state.changes.some(c => c.id === decoded.changeSetId && c.taskId === task.id && c.status === 'proposed')) {
-            this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间提案已失效，请重新读取画布并规划。');
-            continue;
-          }
         } catch { /* Malformed arguments will be validated normally on execution. */ }
       }
       task.status=task.interaction?'waiting_user':'queued';
@@ -466,11 +454,11 @@ export class Runtime {
   private canWrite(task: Task, state = this.repo.state) {
     const session = state.sessions.find(session => session.id === task.sessionId);
     const canvas = state.graph?.canvases.find(canvas => canvas.canvasId === task.canvasId);
-    return Boolean(session && canvas && (session.mode === (canvas.mode ?? 'explore') || session.mode==='temporary' && session.temporaryContext?.mode && !isMinimalSession(session)));
+    return Boolean(session && canvas && session.mode === (canvas.mode ?? 'explore'));
   }
   private toolMode(task: Task, state = this.repo.state) {
     const session = state.sessions.find(s => s.id === task.sessionId);
-    return { attachments: true, design: state.graph?.canvases.find(canvas => canvas.canvasId === task.canvasId)?.mode === 'design', notes: !!notebookWorkspace(state, session), web:webAccessEnabled(state.provider) };
+    return { attachments: true, temporary:session?.mode==='temporary', design: state.graph?.canvases.find(canvas => canvas.canvasId === task.canvasId)?.mode === 'design', notes: !!notebookWorkspace(state, session), web:webAccessEnabled(state.provider) };
   }
   stopTemporary(sessionId: string) {
     requireValue(this.getSession(sessionId).mode === 'temporary', '只能停止临时会话');
@@ -497,7 +485,6 @@ export class Runtime {
     return !earlier.some(other => { try { return this.taskResources(other).some(resource => resources.includes(resource)); } catch { return false; } });
   }
   kick() {
-    if(this.repo.state.canvasVersionProtocol?.version!==1)return;
     if (this.kicking || this.shuttingDown) return; this.kicking = true;
     queueMicrotask(() => {
       this.kicking = false;
@@ -576,7 +563,7 @@ export class Runtime {
     return readableIds(state.graph, task);
   }
   private canvasReadingState(task: Task, state: AppSnapshot = this.repo.state) {
-    const index = canvasIndex(state.graph!, task.canvasId, this.previewReadScope(state, task));
+    const readable=this.previewReadScope(state,task);
     const workspace = state.workspaces.find(workspace => workspace.id === task.workspaceId)!;
     const references = structuredClone(canvasGraphReferences(state, task.canvasId) ?? emptyGraphReferences());
     const sessionReferences = structuredClone(sessionGraphReferences(state, task.sessionId) ?? emptyGraphReferences());
@@ -636,14 +623,14 @@ export class Runtime {
     const codec = graphReferenceCodec(state.graph!, references, sessionReferences, [], { state, canvasId: task.canvasId, sessionId: task.sessionId });
     // Allocate stable canvas addresses for graph objects AND canvas sources (`fN`), and isolated
     // `tmp:fN` session addresses for temporary artifacts (allocation grants neither delivery nor permission).
-    for (const ref of index.knownRefs) codec.encode(ref);
+    for (const ref of readable) codec.encode(ref);
     for (const { ref } of effectiveArtifacts(state, task)) codec.encode(ref.id, 'artifact', true);
     for (const art of state.artifacts) {
       if (art.status === 'deleted') continue;
       if (!art.temporary && art.canvasId === task.canvasId) codec.encode(art.id, 'artifact', true);
       else if (art.temporary && art.workspaceId === workspace.id) codec.encode(art.id, 'artifact', true);
     }
-    return { index, workspace, codec, references, sessionReferences };
+    return { workspace, codec, references, sessionReferences };
   }
   preview(task: Task, protocol: ProtocolMessage[] | undefined = task.checkpoint?.protocol): ContextManifest {
     return this.previewState(this.repo.state, task, protocol);
@@ -685,7 +672,7 @@ export class Runtime {
         // Exact forks alone inherit visibility. Reassembly starts from the selected
         // immutable records, so the source's receipt ledger cannot hide their bodies.
         workspace.readRetention={version:1,revision:0,receipts:{}};
-        workspace.observations=[];
+        workspace.observations=[]; workspace.canvasSeen={}; workspace.lastSeenGraphRev=state.graphRevision; workspace.seenSourceVersions={};
         const calls=new Set(state.snapshots.filter(s=>workspace.snapshotIds.includes(s.id)).flatMap(s=>(s.toolCalls??[]).flatMap(c=>[c.id,c.originResultId??c.id])));
         workspace.frozenReads=(workspace.frozenReads??[]).filter(r=>calls.has(r.callId));
         if(workspace.inheritanceStatus)Object.assign(workspace.inheritanceStatus,{eligible:false,reused:false,reason});
@@ -707,7 +694,6 @@ export class Runtime {
     {
       const reading=this.canvasReadingState(task,state);
       const manifest=buildAutomaticContext(state,task,tools,reading.codec.encode,{...build,cold:this.repo.cold});
-      this.manifestReadDependencies.set(manifest,{...manifest.canvasReadHashes});
       let continuation=this.privateContinuations.get(task.sessionId);
       const fork=owner(state,task).promptFork;
       if(!continuation&&fork&&!manifest.contextMetrics?.rebuildReason){
@@ -740,7 +726,6 @@ export class Runtime {
         manifest.error='传输请求的保守用量（含协议续传）超过可用输入容量，请整理后继续。';manifest.capacityEstimateError=true;
       }
       manifest.toolVersions=captureToolVersions(state,task,manifest,ref=>reading.codec.decode(ref,undefined,false));
-      if(state.graph)manifest.mutationLayoutVersion=graphLayoutVersion(state.graph,task.canvasId);
       this.referencePlans.set(manifest,{canvas:reading.references,session:reading.sessionReferences});return manifest;
     }
     }
@@ -947,6 +932,7 @@ export class Runtime {
           {messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools,promptCacheKey},manifest.contextMetrics!.stableMessageCount!,manifest.stageDraft.generation):undefined;
         if(submittedPrefix)Object.assign(manifest.contextMetrics!,prefixMetrics(submittedPrefix,this.wirePrefixes.get(task.sessionId),manifest.contextMetrics?.rebuildReason));
         const submitted=this.repo.transaction(state => {
+          if(manifest.stageDraft?.canvasNoticeRevision!==undefined&&manifest.stageDraft.canvasNoticeRevision!==state.graphRevision)return false;
           const liveTask = state.tasks.find(t => t.id === taskId);
           if (!liveTask) return false;
           this.guardRun(liveTask, revision);
@@ -962,9 +948,6 @@ export class Runtime {
           const maintenance=manifest.stageDraft?.metrics&&manifest.stageDraft.generation!==owner(state,liveTask).contextStage?.generation
             ?{generation:manifest.stageDraft.generation,...manifest.stageDraft.metrics,
               exitedTaskIds:(owner(state,liveTask).sessionContext?.residentTaskIds??[]).filter(id=>!manifest.stageDraft!.residentTaskIds?.includes(id)),
-              directory:{entries:manifest.stageDraft.directoryAreas?.cache.entries.length??0,
-                evictedIds:(owner(state,liveTask).contextStage?.directoryAreas?.cache.entries??[]).map(e=>e.id)
-                  .filter(id=>!manifest.stageDraft!.directoryAreas?.cache.entries.some(e=>e.id===id))},
               attachments:manifest.contextMetrics?.summaryRegions,
               historicalSummaryCounts:{...owner(state,liveTask).sessionContext?.historicalSummaryCounts}}:undefined;
           manifest.stepId = stepId; state.contextManifests.push(storableManifest(manifest)); liveTask.appliedInstructionRevision = revision; liveTask.stepCount++;
@@ -983,16 +966,8 @@ export class Runtime {
             }
             owner(state,liveTask).frozenReads=planFrozenReads(state,liveTask,manifest.stageDraft).reads;
             delete manifest.stageDraft.frozenReadDrafts;
-            const previousGeneration=owner(state,liveTask).contextStage?.generation;
             owner(state,liveTask).contextStage=manifest.stageDraft;
             commitTaskNoticeBatch(state,liveTask,manifest.stageDraft);
-            if(previousGeneration!==manifest.stageDraft.generation){
-              const fresh=manifest.stageDraft.baselineObservations??[];owner(state,liveTask).observations=(owner(state,liveTask).observations??[]).filter(o=>!o.structureOnly&&!fresh.some(n=>n.callId&&n.callId===o.callId)).concat(fresh);
-            }
-            owner(state,liveTask).observations=retainedDirectoryObservations(manifest.stageDraft,owner(state,liveTask).observations??[]);
-            // Incremental update bodies are observations only after this exact prompt is submitted.
-            for(const observation of manifest.stageDraft.baselineObservations??[])
-              if(!owner(state,liveTask).observations?.some(o=>o.id===observation.id))(owner(state,liveTask).observations??=[]).push(observation);
             const source=notebookWorkspace(state,state.sessions.find(s=>s.id===liveTask.sessionId));
             const session=state.sessions.find(s=>s.id===liveTask.sessionId)!;
             if(source)liveTask.notebookBinding={id:source.id,revision:session.temporaryContext?.revision??1};
@@ -1000,10 +975,10 @@ export class Runtime {
             // changes reach the navigation immediately, even during a long-running task.
             settleSessionContext(state,liveTask.sessionId,manifest.stageDraft);
           }
-          // The graph can change after request construction. Bind exactly what this request contains.
-          rememberGraphReadHashes(liveTask,this.manifestReadDependencies.get(manifest)??{});
-          liveTask.responseReadHashes={stepId,hashes:{...this.manifestReadDependencies.get(manifest)},observations:structuredClone(manifest.canvasChecks??[]),
-            mutationLayoutVersion:manifest.mutationLayoutVersion,textFieldBindings:manifest.textFieldBindings&&{...manifest.textFieldBindings}};
+          const workspace=owner(state,liveTask);
+          liveTask.stepBaseSeen=structuredClone(workspace.canvasSeen??{});
+          if(manifest.stageDraft?.canvasNoticeRevision!==undefined)workspace.lastSeenGraphRev=manifest.stageDraft.canvasNoticeRevision;
+          if(manifest.stageDraft?.sourceNoticeVersions)workspace.seenSourceVersions=manifest.stageDraft.sourceNoticeVersions;
           liveTask.checkpoint = { stepId, operationIds: liveTask.checkpoint?.operationIds ?? [], protocol: baseProtocol, instructionRevision: revision, lastSeq: state.lastSeq };
           this.repo.event(liveTask.workspaceId, 'task.input_applied', { instructionRevision: revision }, liveTask.id);
           if(maintenance)this.repo.event(liveTask.workspaceId,'context.maintenance',maintenance,liveTask.id,stepId);
@@ -1122,7 +1097,6 @@ export class Runtime {
         const calibrationAccepted=!!measuredSample&&this.inputEstimator(current.sessionId).accepts(measuredSample,result.inputTokens);
         this.repo.transaction(state => {
           const step = state.steps.find(s => s.id === stepId)!; step.status = 'completed';
-          if(state.graph)acknowledgeDeletedGraphReads(state.graph,current,state.toolCalls,manifest.messages);
           {
             markPresented(state,current,manifest.messages,[],manifest.readBodyResultIds??[]);
             const stage=owner(state,current).contextStage;if(stage){
@@ -1155,7 +1129,7 @@ export class Runtime {
           }
           current.checkpoint!.protocol.push({ role: 'assistant', content: result.text, toolCalls: result.toolCalls.length ? result.toolCalls : undefined, responseItems: result.responseItems, reasoningContent: result.reasoningContent, stepId });
           for (const call of result.toolCalls) state.toolCalls.push({ id: id('tool:'), providerCallId: call.id, taskId: current.id, stepId,
-            operationId: id('op:'), name: call.name, arguments: call.arguments, argumentVersion: 2, status: 'prepared', createdAt: now() });
+            operationId: id('op:'), name: call.name, arguments: call.arguments, argumentVersion: 3, status: 'prepared', createdAt: now() });
           step.completedSequence=this.repo.event(task.workspaceId, 'step.completed', { stepId }, task.id, stepId).globalSeq;
           acknowledgeReadDelivery(state,manifest,step);
           this.repo.event(task.workspaceId, 'message.completed', { messageId }, task.id, stepId);
@@ -1228,7 +1202,7 @@ export class Runtime {
   private rejectQueuedTool(call: ToolCallRecord, code: string, reason: string) {
     call.status='rejected';
     call.result=JSON.stringify({status:'rejected',code,executed:false,reason});
-    this.repo.event(this.getTask(call.taskId).workspaceId,'tool.failed',{toolCallId:call.id,name:call.name},call.taskId,call.stepId);
+    this.repo.event(this.repo.state.tasks.find(t=>t.id===call.taskId)?.workspaceId??'system','tool.failed',{toolCallId:call.id,name:call.name},call.taskId,call.stepId);
   }
 
   private scopedToolResult(state: AppSnapshot, task: Task, call: ToolCallRecord, rawArgs: Record<string,unknown>,
@@ -1381,17 +1355,6 @@ export class Runtime {
       preparedRegexMatches = { matches, queriedVersionKeys };
     }catch(error){preparationError=error;}
 
-    if (call.name === 'graph_propose_changes') {
-      try {
-        this.guard(task);
-        const codec = graphReferenceCodec(this.graph(), canvasGraphReferences(this.repo.state, task.canvasId, true)!, sessionGraphReferences(this.repo.state, task.sessionId, true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
-        const args = translateGraphPayload(rawArgs, ref => codec.decode(ref)) as Record<string, unknown>;
-        const definition = toolDefinitions({ write: this.canWrite(task), graph: true, ...this.toolMode(task) }).find(t => t.name === call.name);
-        requireValue(definition, '当前任务不允许写图', 'READ_ONLY');
-        validateToolCallArguments(call.name, args, definition.parameters);
-        this.proposalPlans.set(call.id, await this.prepareProposal(task, args, call.stepId));
-      } catch (error) { preparationError = error; }
-    }
     const taskId = task.id;
     const callId = call.id;
     try {
@@ -1409,6 +1372,20 @@ export class Runtime {
           }
         });
       }
+      if(call.name.startsWith('graph_'))try {
+        this.guard(task);
+        requireValue(!obsoleteGraphCall(call),protocolUpgrade,'PROTOCOL_UPGRADED');
+        const state=this.repo.state,codec=graphReferenceCodec(this.graph(),canvasGraphReferences(state,task.canvasId,true)!,
+          sessionGraphReferences(state,task.sessionId,true)!,[],{state,canvasId:task.canvasId,sessionId:task.sessionId});
+        const args=translateGraphPayload(rawArgs,ref=>codec.decode(ref)) as Record<string,unknown>;
+        const definition=toolDefinitions({write:this.canWrite(task),graph:true,...this.toolMode(task)}).find(t=>t.name===call.name);
+        requireValue(definition,'当前任务未开放该工具','TOOL_NOT_ALLOWED');
+        validateToolCallArguments(call.name,args,definition.parameters);
+        if(call.name==='graph_edit'){
+          if(!state.changes.some(c=>c.operationId===call.operationId&&c.status==='committed'))this.editPlans.set(call.id,await this.prepareCanvasEdit(task,args));
+        }else this.canvasReads.set(call.id,await readCanvas(this.graph(),task.canvasId,this.allowedRead(task),call.name,args,inputCapacity(state),!!this.toolMode(task).design,this.active.get(task.id)?.controller.signal,
+          value=>translateGraphPayload(value,(id,hint)=>codec.encode(id,hint))));
+      }catch(error){preparationError=error;}
       // Phase 2: atomic tool execution. Any thrown error rolls back ALL in-memory & SQLite mutations!
       try {
         this.repo.transaction(state => {
@@ -1431,6 +1408,12 @@ export class Runtime {
           stampStoredPageOrigins(liveCall);
           this.repo.event(liveTask.workspaceId, 'tool.completed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
         });
+        if(call.name==='graph_edit'&&'status' in result&&result.status==='committed'){
+          const active=this.active.get(task.id);
+          if(active)for(const resource of this.taskResources(task))if(!active.resources.includes(resource)){
+            this.claims.set(resource,task.id);active.resources.push(resource);
+          }
+        }
       } catch (cause) {
         if (cause instanceof DomainError && ['RUN_INVALID', 'INSTRUCTION_CHANGED'].includes(cause.code) || !closing && scopeConflict(cause)) throw cause;
         // Phase 3: Phase 2 has cleanly rolled back. Commit ONLY the rejection receipt on fresh state.
@@ -1440,17 +1423,19 @@ export class Runtime {
           if (!liveCall) return;
           liveCall.status = 'rejected';
           liveCall.result = JSON.stringify({
-            status: 'error',
+            status: 'error', executed:false,
+            ...(cause instanceof StaleCanvasTarget?staleInline(cause,canvasObjects(state.graph!,liveTask.canvasId),owner(state,liveTask).canvasSeen??={},state.lastSeq):{}),
             code: cause instanceof DomainError ? cause.code : 'TOOL_ERROR',
             message: cause instanceof Error ? cause.message : '工具执行失败',
             ...(cause instanceof DomainError && cause.details !== undefined ? { details: cause.details } : {}),
           });
+          if(cause instanceof StaleCanvasTarget)trimSeen(owner(state,liveTask).canvasSeen!,canvasObjects(state.graph!,liveTask.canvasId));
           if (cause instanceof CanvasObjectsUnavailable) liveCall.unavailableRead = unavailableReadReceipt(liveCall, liveTask.canvasId);
           result = JSON.parse(liveCall.result);
           this.repo.event(liveTask.workspaceId, 'tool.failed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
         });
       }
-    } finally { this.proposalPlans.delete(callId); } return result;
+    } finally { this.editPlans.delete(callId); this.canvasReads.delete(callId); } return result;
   }
   /** Network I/O never holds the repository transaction. Every receipt keeps the original call id. */
   private async executeWebTool(task: Task, call: ToolCallRecord, closing: boolean): Promise<Record<string, unknown>> {
@@ -1544,16 +1529,21 @@ export class Runtime {
     if(ATTACHMENT_TOOLS.has(call.name))return attachmentRead(this.repo.state,task,call,args,images,this.repo.cold,preparedTableResult,preparedRegexMatches);
     if (call.name === 'br') return { status: 'ok' };
     {
-      if(call.name==='graph_read_design_references'){assertDesignQuery(this.repo.state,task);return graphQueryRead(this.repo.state,task,call,args);}
-      if(call.name==='graph_search_node_content'||call.name==='graph_read_dependencies')return graphQueryRead(this.repo.state,task,call,args);
-      if(['workspace_read_work_note','context_view','context_read_children','context_read_summary_tree','context_read_pages','context_read_task','context_read_steps','context_restore_records','context_search_history'].includes(call.name))return directContextRead(this.repo.state,task,call,args,this.repo.cold);
-      if(['graph_read_directory','graph_read_subgraph','graph_read','graph_neighbors','graph_search','graph_read_node_content','graph_read_directory_content','graph_read_node_edges','graph_read_object_field','graph_read_subgraph_edges','graph_read_between_subgraphs'].includes(call.name)){
-        if(call.name==='graph_read_object_field'){
-          const codec=graphReferenceCodec(graph,canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
-          return directGraphRead(this.repo.state,task,call,args,value=>translateGraphPayload(value,codec.encode));
+      if(call.name==='graph_edit')return this.commitEdit(task,call);
+      if(canvasReadNames.has(call.name)){
+        const read=this.canvasReads.get(call.id);requireValue(read,'读取尚未准备','RUN_INVALID');
+        const live=canvasObjects(graph,task.canvasId),seen=owner(this.repo.state,task).canvasSeen??={};
+        const refs=new Map<string,SourceRef>();
+        for(const {item,fields} of read.deliveries){
+          requireValue(live.get(item.id)?.hash===item.hash&&(!fields.edges||live.get(item.id)?.edgeHash===item.edgeHash),'读取期间画布已变化，请重新查询','CONCURRENT_MODIFICATION');
+          observe(seen,item,this.repo.state.lastSeq,fields);
+          if(fields.range||fields.full)refs.set(item.id,{kind:item.kind==='subgraph'?'document':item.kind,id:item.id,version:hash(entity(graph,item.id)),
+            ...(fields.range?{start:fields.range[0],end:fields.range[1]}:{})});
         }
-        return directGraphRead(this.repo.state,task,call,args);
+        trimSeen(seen,live);call.resultSources=[...refs.values()];
+        return {status:'ok',data:read.data};
       }
+      if(['workspace_read_work_note','context_view','context_read_children','context_read_summary_tree','context_read_pages','context_read_task','context_read_steps','context_restore_records','context_search_history'].includes(call.name))return directContextRead(this.repo.state,task,call,args,this.repo.cold);
     }
     const graphRefs = (value: unknown) => { const refs = strings(value, '对象引用', 200); assertAiObjectRefs(graph, refs); requireValue(refs.every(ref => readScope.has(ref)), '读取超出当前画布范围', 'OUT_OF_SCOPE'); return refs; };
     if (call.name === 'workspace_update_work_notes') {
@@ -1650,11 +1640,6 @@ export class Runtime {
     if (call.name === 'interaction_ask') {
       this.wait(task, 'question', text(args.question, '问题', 12000), args.options ? strings(args.options, '选项', 12) : []); return { waiting: true };
     }
-    if (call.name === 'graph_propose_changes') return this.propose(task, call, args);
-    if (call.name === 'graph_apply_changes') {
-      const change = this.repo.state.changes.find(c => c.id === args.changeSetId && c.taskId === task.id); requireValue(change, '变更不属于当前任务', 'OUT_OF_SCOPE');
-      return this.commitChange(task, change, call);
-    }
     throw new DomainError('未实现的工具', 'TOOL_NOT_ALLOWED');
   }
   private validateSources(task: Task, raw: unknown, stepId: string) {
@@ -1662,7 +1647,8 @@ export class Runtime {
     const bindings = this.repo.state.contextManifests.find(manifest => manifest.taskId === task.id && manifest.stepId === stepId)?.canvasSources ?? [];
     const refs = structuredClone(raw) as import('../domain').SourceRef[], readable = this.allowedRead(task);
     for (const ref of refs) if (ref && ref.version === undefined && ['node', 'document', 'edge'].includes(ref.kind)) {
-      const binding = bindings.find(source => source.kind === ref.kind && source.id === ref.id);
+      const matches=bindings.filter(source=>source.kind===ref.kind&&source.id===ref.id);
+      const binding=matches.find(s=>s.start===undefined||(ref.start!==undefined&&ref.end!==undefined&&ref.start>=s.start&&ref.end<=s.end!));
       requireValue(binding, '来源正文未出现在本次AI画布视图中，请先读取再引用', 'OUT_OF_SCOPE');
       requireValue(binding.start===undefined||(ref.start!==undefined&&ref.end!==undefined&&ref.start>=binding.start&&ref.end<=binding.end!), '仅展示了部分正文，请按实际读取的片段范围引用','OUT_OF_SCOPE');
       ref.version = binding.version;
@@ -1768,209 +1754,72 @@ export class Runtime {
     }
     return structuredClone(refs);
   }
-  private async prepareProposal(task: Task, args: Record<string, unknown>, stepId:string): Promise<ProposalPlan> {
-    requireValue(this.canWrite(task), '当前任务不允许写图', 'READ_ONLY');
-    const input=this.repo.state.contextManifests.find(m=>m.taskId===task.id&&m.stepId===stepId);
-    requireValue(input,'缺少本次请求的依据，请在新请求中重新规划','VERSION_BINDING_REQUIRED',{executed:false,nextAction:'replan_in_next_request'});
-    const sourceBasis=captureProposalSourceBasis(this.repo.state,task,input,this.repo.state.toolCalls.filter(c=>c.taskId===task.id&&c.stepId===stepId));
-    requireValue(Array.isArray(args.commands) && args.commands.length > 0 && args.commands.length <= 30, '一批操作须为 1～30 条');
-    text(args.reason, '修改原因', 12000);
-    const before = this.graph(), allowed = memberIds(before, task.canvasId); let planned = before;
-    const activeSources=owner(this.repo.state,task).progressEvents?.filter(p=>p.taskId===task.id).at(-1)?.sourceRefs??[];
-    const readHashes=scopedGraphReadHashes(before,task,args.commands as Record<string,unknown>[],
-      args.dependencyRefs===undefined?undefined:strings(args.dependencyRefs,'操作依据',200),
-      activeSources.filter(s=>s.tracking!=='historical'&&['node','edge','document'].includes(s.kind)).map(s=>s.id));
-    assertGraphReadHashes(before,readHashes,'已读取的图内容已变化或来源不再可用，请查看冲突详情后重新规划',task.canvasId);
-    const temporary: Record<string, string> = {}, commands: Record<string, unknown>[] = [];
-    const reviewUnits: ReviewUnit[] = [];
-    for (const raw of args.commands as Record<string, unknown>[]) {
-      requireValue(raw && commandTypes.has(String(raw.type)), 'AI 无此图操作能力', 'USER_ONLY_MANAGEMENT');
-      requireValue(raw.resolution === undefined, AI_STRUCTURE_BOUNDARY_MESSAGE, 'AI_STRUCTURE_BOUNDARY');
-      const command = structuredClone(raw);
-      const resolve = (ref: unknown) => typeof ref === 'string' ? temporary[ref] ?? ref : ref;
-      for (const key of ['id', 'parentId', 'nodeId']) if (key in command) command[key] = resolve(command[key]);
-      if((command.type==='moveBlock'||command.type==='setSubgraphLayer')&&entity(before,String(command.id))){
-        const binding=(task.responseReadHashes?.stepId===stepId?task.responseReadHashes.mutationLayoutVersion:undefined)
-          ??this.repo.state.contextManifests.find(m=>m.taskId===task.id&&m.stepId===stepId)?.mutationLayoutVersion;
-        requireValue(binding,'此请求缺少布局版本依据，请在下一次请求重新规划布局修改','VERSION_BINDING_REQUIRED',
-          {executed:false,nextAction:'retry_in_next_request'});
-        requireValue(binding===graphLayoutVersion(before,task.canvasId),'生成期间布局或共享范围已变化，布局修改未执行，请重新规划','VERSION_CONFLICT',
-          {executed:false,failedRefs:[String(command.id)],dependency:'layout',nextAction:'retry_in_next_request'});
-      }
-      if(before.nodes[String(command.id)]&&['patchNodeContent','updateDesignNode'].includes(String(command.type))){
-        assertCompleteNodeRead(task,before,String(command.id));
-        readHashes[`nodes:${String(command.id)}`]=hash(before.nodes[String(command.id)]);
-      }
-      if (Array.isArray(command.ids)) command.ids = command.ids.map(resolve);
-      assertMutationReadEvidence(task,before,command);
-      for (const designKey of ['design', 'designPatch','designListPatch']) if (command[designKey] && typeof command[designKey] === 'object') {
-        const data = command[designKey] as Record<string, unknown>;
-        for (const key of ['memberIds', 'subjectIds','addMemberIds','removeMemberIds','addSubjectIds','removeSubjectIds']) if (Array.isArray(data[key])) data[key] = data[key].map(resolve);
-      }
-      for (const key of ['input', 'patch']) if (command[key] && typeof command[key] === 'object') {
-        const fields = command[key] as Record<string, unknown>;
-        for (const refKey of ['sourceNodeId', 'targetNodeId']) if (refKey in fields) fields[refKey] = resolve(fields[refKey]);
-      }
-      assertAiCommandRefs(planned, command);
-      const implicitTop = command.parentId === undefined && ['createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'moveBlock'].includes(String(command.type));
-      const effectiveParent = implicitTop ? canvasOf(planned, task.canvasId).canvasId : undefined;
-      const references = ['id', 'parentId', 'nodeId'].flatMap(key => typeof command[key] === 'string' ? [command[key] as string] : []);
-      if (Array.isArray(command.ids)) references.push(...command.ids as string[]);
-      for (const designKey of ['design', 'designPatch','designListPatch']) if (command[designKey] && typeof command[designKey] === 'object') {
-        const data = command[designKey] as Record<string, unknown>;
-        for (const key of ['memberIds', 'subjectIds','addMemberIds','removeMemberIds','addSubjectIds','removeSubjectIds']) if (Array.isArray(data[key])) {
-          const retained = command.type === 'updateDesignNode' ? planned.nodes[String(command.id)]?.design : undefined;
-          const existing = key.toLowerCase().includes('member') ? retained?.memberIds : retained?.subjectIds;
-          if(!key.startsWith('remove'))references.push(...(data[key] as string[]).filter(ref => !existing?.includes(ref)));
-        }
-      }
-      for (const key of ['input', 'patch']) {
-        const fields = command[key] as Record<string, unknown> | undefined;
-        if (fields) for (const refKey of ['sourceNodeId', 'targetNodeId']) if (typeof fields[refKey] === 'string') references.push(fields[refKey] as string);
-      }
-      requireValue(references.every(ref => allowed.has(ref)), '命令引用了当前画布外的对象', 'OUT_OF_SCOPE');
-      if (effectiveParent) requireValue(allowed.has(effectiveParent), '当前画布顶层不可用', 'OUT_OF_SCOPE');
-      const tempId = command.tempId; delete command.tempId;
-      if (typeof tempId === 'string') requireValue(!Object.hasOwn(canvasGraphReferences(this.repo.state, task.canvasId)?.aliases ?? {}, tempId)
-        && !Object.hasOwn(sessionGraphReferences(this.repo.state, task.sessionId)?.aliases ?? {}, tempId)
-        && !entity(planned, tempId), '临时引用不能冒用已有短引用或真实对象 ID');
-      const resolved = effectiveParent ? { ...command, parentId: effectiveParent } : command;
-      const result = planMutation(planned, task.canvasId, resolved, 'ai');
-      reviewUnits.push(...captureReviewUnits(planned, result.state, task.canvasId, resolved, result.id));
-      planned = result.state;
-      if (result.id) { allowed.add(result.id); if (typeof tempId === 'string') { requireValue(!temporary[tempId], '临时引用重复'); temporary[tempId] = result.id; } }
-      commands.push(command);
+  private async prepareCanvasEdit(task:Task,args:Record<string,unknown>):Promise<CanvasEditPlan>{
+    const signal=this.active.get(task.id)?.controller.signal;
+    const baseline=task.stepBaseSeen??{};
+    for(let attempt=0;;attempt++){
+      const before=this.graph(),allowed=memberIds(before,task.canvasId);
+      const plan=await prepareEdit(before,task.canvasId,baseline,args.operations as Record<string,unknown>[],this.repo.state.lastSeq,signal);
+      let planned=plan.planned;const commands=plan.commands;
+      // A child the plan newly put on the canvas has no user-authored position:
+      // the AI writes a path, so the region has to place it on insertion.
+      const plannedMembers = getCanvasMembership(planned, canvasOf(planned, task.canvasId)).members;
+      const insertedIds = [...plannedMembers].filter(ref => !entity(before, ref));
+      const provisionalIds = generationLayoutIds(planned, task.canvasId, plannedMembers, task.id, this.repo.state.changes, insertedIds);
+      const movableIds = [...new Set([
+        ...insertedIds,
+        ...commands.filter(command => ['move', 'moveCanvasItems', 'reparentContent', 'createSubgraph'].includes(String(command.type)))
+          .flatMap(command => Array.isArray(command.ids) ? command.ids as string[] : []),
+      ])];
+      const changedEdgeIds = changedInternalEdgeIds(before, planned, task.canvasId);
+      const protectedIds = [...this.editOccupancies].filter(([, value]) => value.expiresAt > Date.now()).map(([ref]) => ref)
+        .concat([...this.placementOccupancies].filter(([, time]) => time > Date.now()).map(([ref]) => ref));
+      if (movableIds.length || changedEdgeIds.length) planned = (await this.layoutPlanner(planned, { canvasId: task.canvasId,
+        mode: 'auto', movableIds, insertedIds, provisionalIds, changedEdgeIds, permittedIds: [...allowed], protectedIds, solveTime: Date.now() }, this.active.get(task.id)?.controller.signal)).state;
+      this.guard(task);
+      if(this.graph()===before){settleReviewLayout(plan.reviewUnits,planned);return {...plan,planned};}
+      const signature=(graph:GraphState)=>hash([...canvasObjects(graph,task.canvasId)].map(([id,x])=>[id,x.hash]).sort((a,b)=>a[0].localeCompare(b[0])));
+      requireValue(attempt===0&&signature(before)===signature(this.graph()),'规划期间画布内容已变化，请重新读取并提交','CONCURRENT_MODIFICATION');
     }
-    checkAiEffects(before, planned, task.canvasId, memberIds(before, task.canvasId));
-    // A child the plan newly put on the canvas has no user-authored position:
-    // the AI writes a path, so the region has to place it on insertion.
-    const plannedMembers = getCanvasMembership(planned, canvasOf(planned, task.canvasId)).members;
-    const insertedIds = [...plannedMembers].filter(ref => !entity(before, ref));
-    const provisionalIds = generationLayoutIds(planned, task.canvasId, plannedMembers, task.id, this.repo.state.changes, insertedIds);
-    const movableIds = [...new Set([
-      ...insertedIds,
-      ...commands.filter(command => ['move', 'moveCanvasItems', 'reparentContent', 'createSubgraph'].includes(String(command.type)))
-        .flatMap(command => Array.isArray(command.ids) ? command.ids as string[] : []),
-    ])];
-    const changedEdgeIds = changedInternalEdgeIds(before, planned, task.canvasId);
-    const protectedIds = [...this.editOccupancies].filter(([, value]) => value.expiresAt > Date.now()).map(([ref]) => ref)
-      .concat([...this.placementOccupancies].filter(([, time]) => time > Date.now()).map(([ref]) => ref));
-    if (movableIds.length || changedEdgeIds.length) planned = (await this.layoutPlanner(planned, { canvasId: task.canvasId,
-      mode: 'auto', movableIds, insertedIds, provisionalIds, changedEdgeIds, permittedIds: [...allowed], protectedIds, solveTime: Date.now() }, this.active.get(task.id)?.controller.signal)).state;
-    this.guard(task);
-    if(textFieldsOnly(commands))
-      assertGraphReadHashes(this.graph(),readHashes,'规划所依赖的字段或共享范围已变化，请重新读取',task.canvasId);
-    else requireValue(graphLayoutVersion(before,task.canvasId)===graphLayoutVersion(this.graph(),task.canvasId),
-      '规划所依赖的画布或共享文档已变化，请重新读取', 'VERSION_CONFLICT');
-    settleReviewLayout(reviewUnits, planned);
-    return { before, planned, commands, temporary, readHashes, reviewUnits, sourceBasis };
   }
-  private propose(task: Task, call: ToolCallRecord, _args: Record<string, unknown>): Record<string, unknown> {
-    const plan = this.proposalPlans.get(call.id); requireValue(plan, '图规划尚未完成', 'STALE_CHANGE');
-    const { before, planned, commands, temporary } = plan;
-    assertProposalSourceBasis(this.repo.state,task,plan.sourceBasis);
-    const patches = graphDiff(before, planned), placementRefs = changedPlacementRefs(patches);
-    const fieldOnly=textFieldsOnly(commands);
-    if(fieldOnly)assertGraphReadHashes(this.graph(),plan.readHashes,'规划所依赖的字段或共享范围已变化，请重新读取',task.canvasId);
-    else requireValue(graphLayoutVersion(before,task.canvasId)===graphLayoutVersion(this.graph(),task.canvasId),
-      '规划所依赖的画布或共享文档已变化，请重新读取', 'VERSION_CONFLICT');
-    checkAiEffects(before, planned, task.canvasId, memberIds(this.graph(), task.canvasId));
-    const expected = { ...plan.readHashes }, beforeHashes=fieldOnly?{}:semanticHashes(before);
-    for (const patch of patches) {
-      for (const [key, value] of Object.entries(beforeHashes)) if (key === `${patch.collection}:${patch.id}` || key.startsWith(`${patch.collection}:${patch.id}:`)) {
-        // A text change does not depend on pure layout. Layout/structure writes do.
-        const old = patch.before as Record<string, unknown> | null, next = patch.after as Record<string, unknown> | null;
-        if (key.endsWith(':view') && old && next && hash([old.placements, old.collapsed, old.presentationPlacements, old.spatialLayerOffsets]) === hash([next.placements, next.collapsed, next.presentationPlacements, next.spatialLayerOffsets])) continue;
-        expected[key] ??= value;
+  private commitEdit(task:Task,call:ToolCallRecord){
+    const state=this.repo.state,existing=state.changes.find(c=>c.operationId===call.operationId);
+    if(existing){requireValue(existing.taskId===task.id&&existing.status==='committed','操作记录已变更','OPERATION_CONFLICT');
+      return {status:'committed',repeated:true,operationId:existing.operationId,changeSetId:existing.id,temporaryRefs:existing.temporaryRefs,affectedRefs:existing.affectedRefs};}
+    const plan=this.editPlans.get(call.id);
+    requireValue(plan&&state.graph===plan.before,'写入前画布已变化，请重试','CONCURRENT_MODIFICATION');
+    requireValue(this.canWrite(task)&&task.checkpoint?.stepId===call.stepId,'写入步骤已失效','RUN_INVALID');
+    const {before,planned,commands}=plan,patches=graphDiff(before,planned),placement=changedPlacementRefs(patches);
+    const occupied=[...this.editOccupancies].filter(([,x])=>x.expiresAt>Date.now()).map(([id])=>id);
+    const positioning=[...this.placementOccupancies].filter(([,time])=>time>Date.now()).map(([id])=>id);
+    const affectedRefs=[...new Set([...plan.touches,...patches.filter(p=>p.collection!=='canvases').map(p=>p.id),...placement])];
+    requireValue(affectedRefs.every(ref=>!occupied.includes(ref)),'用户正在编辑受影响的对象','USER_EDITING');
+    const protectedIds=activePlacementProtection(before,task.canvasId,[...occupied,...positioning]);
+    requireValue(placement.every(ref=>!protectedIds.has(ref))&&affectedRefs.every(ref=>!positioning.includes(ref)),'用户正在定位受影响的对象','USER_POSITIONING');
+    const affectedCanvasIds=planned.canvases.filter(c=>c.canvasId===task.canvasId||affectedRefs.some(ref=>canvasObjects(before,c.canvasId).has(ref)||canvasObjects(planned,c.canvasId).has(ref))).map(c=>c.canvasId);
+    const change:ChangeSet={id:id('change:'),operationId:call.operationId,workspaceId:task.workspaceId,taskId:task.id,stepId:call.stepId,
+      status:'committed',commands,patches,expectedHashes:{},affectedRefs,affectedCanvasIds,temporaryRefs:plan.temporary,createdAt:now(),committedAt:now(),
+      instructionRevision:task.instructionRevision,digest:hash([commands,patches]),review:{canvasId:task.canvasId,revision:0,units:plan.reviewUnits,policy:'group'}};
+    const nextResources=resourcesFor(planned,task.canvasId,memberIds(planned,task.canvasId));
+    requireValue(nextResources.every(r=>!this.claims.has(r)||this.claims.get(r)===task.id),'共享范围已有其他编辑任务','CONCURRENT_MODIFICATION');
+    state.changes.push(change);state.graph=planned;state.graphRevision++;registerReview(state,task,change,call);
+    const workspace=owner(state,task).canvasSeen??={},live=canvasObjects(planned,task.canvasId);
+    for(const ref of new Set([...Object.keys(plan.initial),...Object.keys(plan.seen)])){
+      const entry=plan.seen[ref],old=plan.initial[ref];if(hash(entry??null)===hash(old??null))continue;
+      if(!entry){delete workspace[ref];continue;}
+      const extra=workspace[ref];
+      workspace[ref]=structuredClone(entry);
+      // Same-step reads do not authorize this write, but keep delivered fields still true afterwards.
+      if(extra&&old&&extra.hash===old.hash&&live.get(ref)?.hash===entry.hash){
+        if(extra.fullBody)workspace[ref].fullBody=true;
+        if(extra.hasMembers&&canvasObjects(before,task.canvasId).get(ref)?.children.join()===live.get(ref)?.children.join())workspace[ref].hasMembers=true;
       }
     }
-    const directoryRefs=commands.filter(c=>c.type==='updateSubgraphText').map(c=>String(c.id))
-      .filter(ref=>hash(entity(before,ref))!==hash(entity(planned,ref)));
-    const affectedRefs = [...new Set([...patches.filter(p => p.collection !== 'canvases').map(p => p.id), ...directoryRefs, ...placementRefs])];
-    const affectedCanvasIds = commands.every(command => command.type === 'setSubgraphLayer') ? [task.canvasId] : before.canvases.filter(canvas => {
-      const members = memberIds(before, canvas.canvasId); return affectedRefs.some(ref => members.has(ref)) || canvas.canvasId === task.canvasId;
-    }).map(canvas => canvas.canvasId);
-    const existing = this.repo.state.changes.find(c => c.operationId === call.operationId);
-    if (existing) return { status: 'proposed', applied:false,nextAction:{tool:'graph_apply_changes',arguments:{changeSetId:existing.id}},changeSetId: existing.id, temporaryRefs: existing.temporaryRefs??{}, affectedRefs: existing.affectedRefs };
-    if (!fieldOnly && (hash(before.canvases.map(c => [c.placements, c.presentationPlacements, c.spatialLayerOffsets])) !== hash(planned.canvases.map(c => [c.placements, c.presentationPlacements, c.spatialLayerOffsets])) ||
-      hash(Object.values(before.documents).map(d => d.placements)) !== hash(Object.values(planned.documents).map(d => d.placements))))
-      expected[layoutDependencyKey(task.canvasId)]=graphLayoutVersion(before,task.canvasId)!;
-    const change: ChangeSet = { id: id('change:'), operationId: call.operationId, workspaceId: task.workspaceId, taskId: task.id, stepId: call.stepId,
-      sourceBasis:structuredClone(plan.sourceBasis),
-      review: { canvasId: task.canvasId, revision: 0, units: plan.reviewUnits, policy: 'group' },
-      status: 'proposed', commands, patches, expectedHashes: expected, affectedRefs, affectedCanvasIds, temporaryRefs: temporary, createdAt: now(), instructionRevision: task.instructionRevision,
-      digest: hash([commands, patches, expected]) };
-    this.repo.state.changes.push(change); this.repo.event(task.workspaceId, 'changes.proposed', { changeSetId: change.id, affectedRefs, affectedCanvasIds }, task.id, call.stepId);
-    return { status: 'proposed', applied:false,nextAction:{tool:'graph_apply_changes',arguments:{changeSetId:change.id}},changeSetId: change.id, operationId: change.operationId, temporaryRefs: temporary, affectedRefs, affectedCanvasIds,
-      summary: patches.map(patch => ({ kind: patch.collection, id: patch.id, action: patch.before === null ? 'create' : patch.after === null ? 'delete' : 'update' })) };
-  }
-  private commitChange(task: Task, change: ChangeSet, call: ToolCallRecord): Record<string, unknown> {
-    if (change.status === 'committed') return { status: 'committed', operationId: change.operationId, changeSetId: change.id, affectedRefs: change.affectedRefs, temporaryRefs: change.temporaryRefs??{}, repeated: true };
-    requireValue(change.status === 'proposed', '该提案已取消或失效', 'STALE_CHANGE'); this.guard(task, change.instructionRevision);
-    assertProposalSourceBasis(this.repo.state,task,change.sourceBasis);
-    const input=this.repo.state.contextManifests.find(m=>m.taskId===task.id&&m.stepId===call.stepId);
-    requireValue(input,'缺少提交请求的依据，请重新读取后规划','VERSION_BINDING_REQUIRED',{executed:false,nextAction:'replan_changes'});
-    captureProposalSourceBasis(this.repo.state,task,input,this.repo.state.toolCalls.filter(c=>c.taskId===task.id&&c.stepId===call.stepId));
-    const graph = this.graph();
-    assertGraphReadHashes(graph,change.expectedHashes,'图内容或读取依赖已变化，请查看冲突详情后重新提出补丁',task.canvasId);
-    requireValue(change.layoutGraphRevision === undefined || change.layoutGraphRevision === this.repo.state.graphRevision,
-      '布局所依赖的画布已更新，请重新规划', 'VERSION_CONFLICT');
-    for (const command of change.commands) {
-      assertAiCommandRefs(graph, command);
-      assertAiEdgeCommand(graph, task.canvasId, command, true);
-    }
-    // Legacy proposals retain their original patch and version protections.
-    const fieldOnly=textFieldsOnly(change.commands)&&change.commands.every(c=>
-      Object.hasOwn(change.expectedHashes,subgraphKey(task.canvasId,String(c.id),'editScope')));
-    for (const ref of change.affectedRefs) {
-      const editing = this.editOccupancies.get(ref);
-      requireValue(!editing || editing.expiresAt <= Date.now() || fieldOnly && !change.commands.some(c=>c.id===ref&&c.field===editing.field),
-        '用户正在编辑此字段，请等待其保存后重新读取', 'USER_EDITING');
-      if(!fieldOnly)requireValue((this.placementOccupancies.get(ref) ?? 0) <= Date.now(), '用户正在拖动此对象，请等待其定位后重新规划', 'USER_POSITIONING');
-    }
-    const activePositions = activePlacementProtection(graph, task.canvasId,
-      [...this.editOccupancies].filter(([, value]) => value.expiresAt > Date.now()).map(([ref]) => ref)
-        .concat([...this.placementOccupancies].filter(([, time]) => time > Date.now()).map(([ref]) => ref)));
-    requireValue(changedPlacementRefs(change.patches).every(ref => !activePositions.has(ref)),
-      '用户正在编辑或拖动受影响对象，请等待后重新规划', 'USER_EDITING');
-    const layerOnly = change.commands.length > 0 && change.commands.every(command => command.type === 'setSubgraphLayer');
-    const next = fieldOnly || layerOnly ? change.commands.reduce((live,command)=>planMutation(live,task.canvasId,command,'ai').state,graph)
-      : applyPatches(graph, change.patches);
-    checkAiEffects(graph, next, task.canvasId, memberIds(graph, task.canvasId));
-    if(fieldOnly || layerOnly){
-      const currentPatches=graphDiff(graph,next);
-      // The saved preview also owns any derived geometry. Replay against the latest graph,
-      // then require exactly the approved field and placement deltas before publishing.
-      const effects=(patches:typeof currentPatches)=>reviewPatchDeltas(patches).map(delta=>hash(delta)).sort();
-      requireValue(hash(effects(currentPatches))===hash(effects(change.patches)),'此修改的字段或布局影响已变化，请重新规划','VERSION_CONFLICT');
-      change.patches=currentPatches;
-    }
-    // Graph + change receipt + checkpoint + events are inside executeTool's one SQLite transaction.
-    this.repo.state.graph = next; this.repo.state.graphRevision++; change.status = 'committed'; change.committedAt = now();
-    registerReview(this.repo.state, task, change, call);
-    call.nodeReadAdvances=prepareNodeReadAdvances(task,graph,next,change.affectedRefs);
-    for(const advance of call.nodeReadAdvances)(task.nodeReadEvidence??={})[advance.refId]=structuredClone(advance.after);
-    for(const ref of change.affectedRefs)if(!graph.nodes[ref]&&next.nodes[ref])
-      (task.nodeReadEvidence??={})[ref]=completeNodeEvidence(next.nodes[ref]);
-    call.graphUsage = graphWriteUsage(graph,next,task.canvasId,change.affectedRefs,call.id);
-    call.graphWriteAcknowledgement = graphWriteAcknowledgement(this.repo.state, task, call, change, graph);
-    advanceResponseReadHashes(task,graph,next,fieldOnly ? call.graphWriteAcknowledgement.observations[0]?.readHashes ?? {} : undefined);
-    const response=task.responseReadHashes;
-    if(response?.stepId===call.stepId){
-      if(response.textFieldBindings)Object.assign(response.textFieldBindings,
-        submittedTextFieldBindings(canvasIndex(next,task.canvasId,memberIds(next,task.canvasId)),call.graphWriteAcknowledgement.observations));
-      const binding=response.mutationLayoutVersion
-        ??this.repo.state.contextManifests.find(m=>m.taskId===task.id&&m.stepId===call.stepId)?.mutationLayoutVersion;
-      // Only this exact acknowledged transition advances layout authority.
-      // If a user changed anything since submission, keep the old fence.
-      if(binding&&binding===graphLayoutVersion(graph,task.canvasId))
-        response.mutationLayoutVersion=graphLayoutVersion(next,task.canvasId);
-    }
-    if(task.responseReadHashes?.observations)
-      task.responseReadHashes.observations=acknowledgedObservations(task.responseReadHashes.observations,[{...call,status:'completed'}]);
-    task.checkpoint!.operationIds = [...new Set([...task.checkpoint!.operationIds, change.operationId])];
-    this.repo.event(task.workspaceId, 'changes.committed', { changeSetId: change.id, operationId: change.operationId, affectedRefs: change.affectedRefs, graphRevision: this.repo.state.graphRevision }, task.id, change.stepId);
-    return { status: 'committed', operationId: change.operationId, changeSetId: change.id, affectedRefs: change.affectedRefs, temporaryRefs: change.temporaryRefs??{}, affectedCanvasIds: change.affectedCanvasIds };
+    trimSeen(workspace,live);task.stepBaseSeen=plan.seen;trimSeen(task.stepBaseSeen,live);
+    task.checkpoint!.operationIds=[...new Set([...task.checkpoint!.operationIds,change.operationId])];
+    this.repo.event(task.workspaceId,'changes.committed',{changeSetId:change.id,operationId:change.operationId,affectedRefs,graphRevision:state.graphRevision},task.id,call.stepId);
+    return {status:'committed',operationId:change.operationId,changeSetId:change.id,affectedRefs,temporaryRefs:plan.temporary,affectedCanvasIds,
+      ...(plan.conversions.length?{conversions:plan.conversions,...(plan.conversions.length===1?plan.conversions[0]:{})}:{})};
   }
   mutateGraph(payload: { canvasId: string; command: Record<string, unknown>; expectedGraphRevision?: number; operationId?: string;
     expectedFields?: Array<{ refId: string; field: string; value: string }> }) {
@@ -2054,8 +1903,7 @@ export class Runtime {
     const afterCanvas = result.state.canvases.find(canvas => canvas.canvasId === payload.canvasId);
     const expansionLayout = payload.command.type === 'toggleCollapse' &&
       hash([beforeCanvas?.placements, beforeCanvas?.presentationPlacements]) !== hash([afterCanvas?.placements, afterCanvas?.presentationPlacements]);
-    const layerChanged = payload.command.type === 'setSubgraphLayer' && result.state !== current;
-    try { return this.commitUserMutation(payload, operationId, requestHash, current, result, Boolean(movedId) || expansionLayout || layerChanged); }
+    try { return this.commitUserMutation(payload, operationId, requestHash, current, result, Boolean(movedId) || expansionLayout); }
     finally { releaseIntent(); }
   }
   private commitUserMutation(payload: { canvasId: string; command: Record<string, unknown> }, operationId: string, requestHash: string,
@@ -2068,18 +1916,20 @@ export class Runtime {
         state.graph = result.state;
         state.graphRevision++;
       }
-      if (result.identityMap) {
-        const preservedReferences = rebindCanvasReferences(state, payload.canvasId, result.identityMap);
-        const sessions = state.sessions.filter(session => session.canvasId === payload.canvasId);
+      const mappings = result.identityMapsByCanvas ?? (result.identityMap ? { [payload.canvasId]: result.identityMap } : {});
+      for (const [canvasId, identityMap] of Object.entries(mappings)) {
+        const preservedReferences = rebindCanvasReferences(state, canvasId, identityMap, !!result.identityMapsByCanvas);
+        const sessions = state.sessions.filter(session => session.canvasId === canvasId);
         const workspaceIds = new Set(sessions.map(session => session.workspaceId));
         for (const workspace of state.workspaces) if (workspaceIds.has(workspace.id)) {
+          for(const oldId of Object.keys(identityMap))if(workspace.canvasSeen)delete workspace.canvasSeen[oldId];
           delete workspace.canvasView; delete workspace.contextStage; delete workspace.memoryAttempt;
         }
         replacedSessions.push(...sessions.map(session => session.id));
-        const members = memberIds(result.state, payload.canvasId);
-        for (const task of state.tasks.filter(task => task.canvasId === payload.canvasId && !isTerminal(task))) {
-          task.fencingToken++; task.readHashes = {}; delete task.nodeReadEvidence; delete task.responseReadHashes;
-          const rebind = (ref: string) => result.identityMap![ref] && !members.has(ref) ? result.identityMap![ref] : ref;
+        const members = memberIds(result.state, canvasId);
+        for (const task of state.tasks.filter(task => task.canvasId === canvasId && !isTerminal(task))) {
+          task.fencingToken++; delete task.stepBaseSeen; task.readHashes = {}; delete task.responseReadHashes;
+          const rebind = (ref: string) => identityMap[ref] && (!!result.identityMapsByCanvas||!members.has(ref)) ? identityMap[ref] : ref;
           task.inputBindings.targetIds = task.inputBindings.targetIds.map(rebind);
           const groups = task.inputBindings.targetGroups ?? state.messages.find(message => message.id === task.rootUserMessageId)?.targetGroups;
           if (groups) task.inputBindings.targetGroups = groups.map(group => ({ ...group, targetIds: group.targetIds.map(rebind) }));
@@ -2087,12 +1937,12 @@ export class Runtime {
           this.parkFailure(task, '图文档已替换为独立目录，短代指已延续；请继续任务以重新读取和核对副本。');
           interruptedTasks.push(task.id);
         }
-        const taskIds = new Set(state.tasks.filter(task=>task.canvasId===payload.canvasId).map(task=>task.id));
+        const taskIds = new Set(state.tasks.filter(task=>task.canvasId===canvasId).map(task=>task.id));
         for (const change of state.changes) if (taskIds.has(change.taskId) && change.status==='proposed') change.status='superseded';
         for (const call of state.toolCalls) if (taskIds.has(call.taskId) && ['prepared','waiting'].includes(call.status)) {
           call.status='rejected'; call.result=JSON.stringify({ status:'rejected', code:'DOCUMENT_REPLACED', message:'图文档已替换，请重新读取后规划。' });
         }
-        this.repo.event('system', 'graph.document_replaced', { canvasId: payload.canvasId, identityMap: result.identityMap, preservedReferences });
+        this.repo.event('system', 'graph.document_replaced', { canvasId, identityMap, preservedReferences });
       }
       if (changeSetId) {
         const patches = graphDiff(before, result.state);
@@ -2110,7 +1960,7 @@ export class Runtime {
         task.fencingToken++;this.parkFailure(task,'画布已清空，已保存任务进度，请检查后继续。');
         this.active.get(task.id)?.controller.abort('canvas-cleared');
       }
-      this.repo.event('system', 'graph.user_committed', { operationId, requestHash, graphRevision: state.graphRevision, id: result.id, canvasId: payload.canvasId,changeSetId });
+      this.repo.event('system', 'graph.user_committed', { operationId, requestHash, commandType:payload.command.type, graphRevision: state.graphRevision, id: result.id, canvasId: payload.canvasId,changeSetId });
     });
     for (const sessionId of replacedSessions) this.privateContinuations.delete(sessionId);
     for (const taskId of interruptedTasks) this.active.get(taskId)?.controller.abort('document-replaced');
@@ -2207,7 +2057,7 @@ export class Runtime {
           if (saved.action !== 'revert' || isTerminal(task)) continue;
           const executing = this.active.has(task.id);
           task.fencingToken++; task.instructionRevision++; task.readHashes = {};
-          delete task.responseReadHashes; delete task.nodeReadEvidence;
+          delete task.responseReadHashes;
           for (const c of state.changes.filter(c => c.taskId === task.id && c.status === 'proposed')) c.status = 'superseded';
           for (const c of state.toolCalls.filter(c => c.taskId === task.id && c.status === 'prepared')) {
             c.status = 'rejected'; c.result = JSON.stringify({ status: 'rejected', code: 'USER_REVIEW', message: '用户已回退部分画布修改，请基于最新画布和决定重新规划' });
@@ -2219,7 +2069,7 @@ export class Runtime {
         }
       }
       const result: ReviewResult = { ok: true, requestId, action: saved.action, unitIds: plan.preview.unitIds, graphRevision: state.graphRevision };
-      this.repo.event('system', 'changes.reviewed', { requestId, planToken, result, canvasId: saved.canvasId, affectedCanvasIds: plan.preview.affectedCanvasIds });
+      this.repo.event('system', 'changes.reviewed', { requestId, planToken, result, action:saved.action, canvasId: saved.canvasId, affectedCanvasIds: plan.preview.affectedCanvasIds });
       return result;
     });
     for (const taskId of interrupted) { this.reviewRestarts.add(taskId); this.active.get(taskId)?.controller.abort('user-review'); }
@@ -2229,22 +2079,11 @@ export class Runtime {
     const change = allReviewChanges(this.repo.state).find(c => c.id === changeSetId); requireValue(change && change.status === 'committed', '该批修改不可撤销');
     requireValue(!change.review?.callId, '请在画布决策面板选择仍待决策的修改；已批准内容不能撤销', 'REVIEW_REQUIRED');
     const current = this.graph();
-    const isolatedLayer = change.commands.length === 1 && change.commands[0].type === 'setSubgraphLayer' &&
-      change.patches.length === 1 && change.patches[0].collection === 'canvases' ? change.commands[0] : undefined;
-    let next: GraphState;
-    if (isolatedLayer) {
-      const patch = change.patches[0], ref = String(isolatedLayer.id);
-      requireValue((canvasOf(current, patch.id).spatialLayerOffsets?.[ref] ?? 0) === isolatedLayer.offset,
-        '子图层差已有后续修改，请核对后再操作', 'UNDO_CONFLICT');
-      const original = (patch.before as GraphState['canvases'][number]).spatialLayerOffsets?.[ref] ?? 0;
-      next = planMutation(current, patch.id, { type: 'setSubgraphLayer', id: ref, offset: original }).state;
-    } else {
       for (const patch of change.patches) {
         const value = entity(current, patch.id);
         requireValue(patchCanUndo(value, patchValue(patch.collection, patch.before), patchValue(patch.collection, patch.after)), '这批修改的字段已有后续编辑，不能覆盖当前内容；请检查差异后局部调整', 'UNDO_CONFLICT');
       }
-      next = applyPatches(current, change.patches, true);
-    }
+    const next = applyPatches(current, change.patches, true);
     for (const edge of next.edges.filter(e => !e.removed)) requireValue(Boolean(entity(next, edge.sourceNodeId)) && Boolean(entity(next, edge.targetNodeId)), '新增内容已有后续关系依赖，不能直接撤销', 'UNDO_CONFLICT');
     for (const patch of change.patches.filter(p => p.collection === 'documents')) {
       const record = next.documents[patch.id];

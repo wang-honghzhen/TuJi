@@ -8,15 +8,11 @@ import { contextProtection, eligibleRead } from './contextProtection';
 import { allRetainedCalls, isReceipted, originResultId, receiptFamily } from './readVisibility';
 import { isDataRead } from './toolContextKinds';
 import { sourceChanges } from './sourceFreshness';
-import { canvasObservationChanges } from './contextFreshness';
 import { eligibleWriteReceipt, writeReceiptEntry } from './writeReceipts';
 export function staleReadResult(state:AppSnapshot,task:Task,call:import('../domain').ToolCallRecord):boolean {
   // Summary content is immutable historical material, never a live-source claim.
   if(call.summaryOrigins?.length)return false;
-  const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
-  return (call.resultSources??[]).some(source=>source.tracking!=='historical'&&sourceChanges(state,task,[source],false).length>0)
-    ||(workspace.observations??[]).some(observation=>(observation.callId===call.id||observation.callId===originResultId(call))
-      &&canvasObservationChanges(state,observation).length>0);
+  return (call.resultSources??[]).some(source=>source.tracking!=='historical'&&sourceChanges(state,task,[source],false).length>0);
 }
 export const directoryReadResult=(call:import('../domain').ToolCallRecord)=>call.name==='graph_read_directory'||call.canvasOrigins?.some(o=>o.request.tool==='graph_read_directory')===true;
 

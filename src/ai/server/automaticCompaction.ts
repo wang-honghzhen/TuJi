@@ -14,10 +14,7 @@ import { inheritedReadScope } from './inheritedReadScope';
 import { allEvidence, summaryArchive } from './historyRepresentations';
 import { previewReceipts } from './readVisibility';
 import { previewWriteReceipts } from './writeReceipts';
-import { noticeDue, noticeMaintenanceReasons } from './noticeMaintenance';
-import { createDirectoryMaintenance, evictDirectoryCacheEntry } from './directoryCache';
 import { createSummaryMaintenance, evictSummaryRegion } from './summaryRegions';
-import { createCanvasMaintenance } from './canvasRefresh';
 import { taskSummaryUnits, acceptTaskSummaries, summaryStorageBenefit, taskSummaryBudget, type TaskSummaryInput } from './taskSummaryEngine';
 import { packSummaryRequest } from './taskSummaryPacking';
 import { planPrefixForkSummary, type PrefixForkContext } from './prefixForkSummary';
@@ -90,18 +87,17 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
   const reserve=Math.min(AUTO_CONTEXT.readTokens,capacity*AUTO_CONTEXT.recentShare)+Math.min(AUTO_CONTEXT.readTokens,capacity*.05);
   const trigger=capacity*AUTO_CONTEXT.trigger-reserve,target=Math.max(0,capacity*AUTO_CONTEXT.target-reserve),
     summaryTarget=Math.max(0,Math.min(target,capacity*AUTO_CONTEXT.summaryTarget-reserve)),hard=capacity-reserve;
-  let directoryMaintenance=createDirectoryMaintenance(repo.state,task),summaryMaintenance=createSummaryMaintenance(),canvasMaintenance=createCanvasMaintenance();
-  const resetMaintenance=()=>{directoryMaintenance=createDirectoryMaintenance(repo.state,task);
-    summaryMaintenance=createSummaryMaintenance();canvasMaintenance=createCanvasMaintenance();};
   let resident=residentSessionTaskIds(repo.state,task.sessionId,task.id),builds=0,calls=0,successfulCalls=0;
+  let summaryMaintenance=createSummaryMaintenance();
+  const resetMaintenance=()=>{summaryMaintenance=createSummaryMaintenance();};
   const build=(mode:ContextBuildOptions['mode']='append',intent:ContextBuildOptions['maintenanceIntent']='ordinary')=>{
-    const result=options.build?options.build({mode,maintenanceIntent:intent,residentTaskIds:resident,directoryMaintenance,summaryMaintenance,canvasMaintenance})
+    const result=options.build?options.build({mode,maintenanceIntent:intent,residentTaskIds:resident,summaryMaintenance})
       :options.preview!(mode!=='append');
     builds+=result.contextMetrics?.maintenance?.candidateBuilds??(mode==='append'?0:1);
     return result;
   };
   const measured=(manifest:ContextManifest)=>{if(manifest.contextMetrics)manifest.contextMetrics.maintenance={candidateBuilds:builds,elapsedMs:Date.now()-started};return manifest;};
-  const before=build(),notice=noticeDue(repo.state,task,before.stageDraft);
+  const before=build();
   const pendingSignature=()=>digest([resident.map(id=>[id,taskSummaryUnits(repo.state,task,id).units.map(u=>[u.id,u.coverage])]),
     repo.state.workspaces.find(w=>w.id===task.workspaceId)?.sessionContext?.historicalSummaryCounts,
     repo.state.provider,repo.summaryConnection?.provider,task.modelSelection,task.maxSteps,task.maxTokens]);
@@ -128,27 +124,11 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
     return result;
   };
   const previous=before.stageDraft?.compactionAttempt;
-  if(!notice&&!before.error&&before.requestTokens<=hard&&previous?.capacity===capacity&&before.requestTokens<previous.retryAtTokens
+  if(!before.error&&before.requestTokens<=hard&&previous?.capacity===capacity&&before.requestTokens<previous.retryAtTokens
     &&previous.pendingSignature===pendingSignature())return measured(before);
-  if(!before.error&&before.requestTokens<trigger){
-    if(!notice)return measured(before);
-    let candidate:ContextManifest;
-    try{candidate=build('refactor','notice');}catch(error){
-      repo.transaction(state=>{const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!,notices=before.stageDraft!.versionNotices!;
-        workspace.noticeMaintenanceAttempt={signature:notices.signature,status:'failed',availableTokens:notices.availableTokens,resourceBytes:notices.resourceBytes,
-          reasons:[error instanceof Error?error.message:String(error)]};});
-      throw error;
-    }
-    if(!candidate.error&&candidate.requestTokens<=hard)return publish(candidate,'version_notices');
-    repo.transaction(state=>{const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
-      workspace.noticeMaintenanceAttempt={signature:before.stageDraft!.versionNotices!.signature,status:'unsafe',
-        availableTokens:before.stageDraft!.versionNotices!.availableTokens,resourceBytes:before.stageDraft!.versionNotices!.resourceBytes,
-        reasons:[candidate.error??'capacity_or_read_reserve',...noticeMaintenanceReasons(candidate.stageDraft)]};});
-    return measured(before);
-  }
+  if(!before.error&&before.requestTokens<trigger)return measured(before);
   let candidate=build('refactor','capacity');
   const trim=(goal=summaryTarget)=>{
-    while(candidate.stageDraft?.directoryAreas&&(candidate.error||candidate.requestTokens>goal)&&evictDirectoryCacheEntry(directoryMaintenance,candidate.stageDraft.directoryAreas!))candidate=build('refactor','capacity');
     while(candidate.stageDraft&&(candidate.error||candidate.requestTokens>goal)&&evictSummaryRegion(repo.state,task,candidate.stageDraft,summaryMaintenance))candidate=build('refactor','capacity');
   };
   trim();
@@ -311,16 +291,13 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
       if(proposals.length){
         if(sourceFence!==summaryInputFence(repo,task,inputs))throw new Error('摘要来源已变化');
         const owner=repo.state.workspaces.find(w=>w.id===task.workspaceId)!,prior=owner.summaries;
-        const baseDirectory=directoryMaintenance,baseSummary=summaryMaintenance,baseCanvas=canvasMaintenance;
+        const baseSummary=summaryMaintenance;
         let committed=false;
         // Copy eviction decisions, but never share memo tables or new evictions
         // between competing projections. Preserve stable IDs within this build.
         const project=(summaries:SummarySnapshot[])=>{
           guard();
-          directoryMaintenance={...baseDirectory,replayMemo:new Map(),usageEvidenceMemo:new Map(),
-            evictedReplayKeys:new Set(baseDirectory.evictedReplayKeys),diagnostics:{...baseDirectory.diagnostics}};
           summaryMaintenance={...baseSummary,memo:new Map(),evicted:new Set(baseSummary.evicted),deferred:new Set(baseSummary.deferred)};
-          canvasMaintenance={...baseCanvas,memo:new Map(),evicted:new Set(baseCanvas.evicted),evictionReasons:new Map(baseCanvas.evictionReasons)};
           owner.summaries=[...(prior??[]),...summaries];
           try{return build('compact','capacity');}finally{owner.summaries=prior;}
         };
@@ -388,7 +365,7 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
             }
           }
         }finally{
-          if(!committed){owner.summaries=prior;directoryMaintenance=baseDirectory;summaryMaintenance=baseSummary;canvasMaintenance=baseCanvas;}
+          if(!committed){owner.summaries=prior;summaryMaintenance=baseSummary;}
         }
       }
       if(accepted.length){summaryStatus='completed';successfulCalls++;reason=invalidReferences?'partial_invalid_reference':'adopted';}

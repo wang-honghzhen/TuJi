@@ -1,7 +1,7 @@
 import type { AppSnapshot, ChangeSet, Task, ToolCallRecord } from './domain';
 import type { ReviewDecision, ReviewUnit } from './reviewTypes';
 
-export const REVIEW_INSTRUCTION = 'AI提交的修改只按提交失败、提交成功、用户回退理解。graph_apply_changes返回committed即已生效，不需要等待用户批准；界面的待决定或已批准不改变提交结果，也不产生模型通知。graph_propose_changes仅准备提案，尚未提交。用户回退通过后续user_canvas_decision通知追加，压缩后可由回执userReview保留；以通知列出的提交和对象范围为准，部分回退不代表整批撤销。回退通知只列撤销范围，不附当前正文；当前任务需要且没有其他最新完整字段交付时才定点读取。回退是否定对应修改，不得为完成旧计划自行补回，须等用户新要求。以当前画布为准，旧结果和摘要只描述历史。';
+export const REVIEW_INSTRUCTION = 'graph_edit 返回 committed 即已生效。用户回退后，以列出的范围为准，未经新要求不要补回。';
 
 export function allReviewChanges(state: Pick<AppSnapshot, 'changes' | 'reviewChanges'>) { return [...state.reviewChanges ?? [], ...state.changes]; }
 export function reviewEntries(state: Pick<AppSnapshot, 'changes' | 'reviewChanges'>) {
@@ -64,7 +64,7 @@ export function relevantReviewDecisions(state: AppSnapshot, canvasId: string, ta
   const task = state.tasks.find(t => t.id === taskId), workspace = state.workspaces.find(w => w.id === task?.workspaceId);
   const inherited = new Set(state.snapshots.filter(s => workspace?.snapshotIds.includes(s.id) && !s.revoked)
     .flatMap(s => [...s.operations.map(c => c.id), ...(s.toolCalls ?? []).flatMap(c => {
-      try { return c.name === 'graph_apply_changes' ? [JSON.parse(c.result ?? '{}').changeSetId] : []; } catch { return []; }
+      try { return ['graph_edit','graph_apply_changes'].includes(c.name) ? [JSON.parse(c.result ?? '{}').changeSetId] : []; } catch { return []; }
     })]));
   const retired = new Set(state.reviewChanges?.map(c => c.id));
   return allReviewDecisions(state).filter(d => d.changes.some(c => !retired.has(c.changeSetId))).filter(d => d.canvasId === canvasId || d.affectedCanvasIds.includes(canvasId)
