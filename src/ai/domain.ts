@@ -10,6 +10,7 @@ export type TaskStatus = 'queued' | 'running' | 'waiting_resource' | 'waiting_us
   | 'waiting_reconcile' | 'waiting_presentation' | 'paused' | 'completed';
 export const TERMINAL_TASK_STATUSES: TaskStatus[] = ['completed'];
 export interface SourceRef { kind: 'message' | 'artifact' | 'node' | 'document' | 'edge' | 'note' | 'snapshot'; id: string; version: number | string; start?: number; end?: number; page?: number;
+  parseGeneration?: number; versionKey?: string; extraction?: 'native' | 'ocr'; visualVerified?: boolean;
   /** Historical citations keep their version; current facts require review when their source changes. */
   tracking?: 'current' | 'historical'; unavailableReason?: 'history_reset' | 'source_unavailable' | 'source_cycle' }
 export interface SourcePrecondition extends SourceRef {
@@ -21,6 +22,8 @@ export interface SourcePrecondition extends SourceRef {
     parts: Array<{ part: import('./server/subgraphVersions').SubgraphPart; version: string }> };
 }
 export interface Session { id: string; canvasId: string; workspaceId: string; mode: SessionMode; title: string;
+  /** Stable canvas-level session short handle (e.g. h1, h2) for normal sessions; never reused. */
+  canvasRef?: string;
   titleSource?: 'manual' | 'pending' | 'message';
   temporaryContext?: { sourceSessionId?: string; revision: number; mode?: TemporaryMode; lockedAt?: string;
     lastActiveAt?: string; expiresAt?: string; scope?: 'canvas' | 'global' | 'desktop'; number?: number; desktopNumber?: number };
@@ -35,7 +38,10 @@ export function messageSessionTitle(message: string): string {
 export type NoteLifecycle = 'multi_task' | 'current_task';
 export interface Note { id: string; text: string; version: number; type: 'goal' | 'constraint' | 'finding' | 'result' | 'question' | 'next' | 'pinned'; sourceRefs: SourceRef[]; updatedAt: string;
   createdAt?: string; originTaskId?: string; author?: 'user' | 'ai'; clientRequestId?: string;
-  lifecycle?: NoteLifecycle; taskId?: string; }
+  lifecycle?: NoteLifecycle; taskId?: string;
+  status?: 'active' | 'archived' | 'deleted'; archivedAt?: string;
+  copiedFrom?: { notebookId?: string; sessionId?: string; sessionTitle?: string; noteId: string; version: number };
+  authoredBySessionTitle?: string; }
 /** Personal plain-text pages, independent of AI session memory. */
 export interface UserNotePage { id: string; text: string; version: number; createdAt: string; updatedAt: string;
   blocks?: import('./userNotes').UserNoteBlock[]; directoryId?: string }
@@ -52,7 +58,9 @@ export interface AgentGraphReferences { version: 1; aliases: Record<string, stri
    *  m messages, t tool calls, c attachment chunks, p mounted summary pages,
    *  g change sets, o canvas operations. */
   next: { n: number; d: number; e: number; r: number; f: number; w: number; s: number; m: number; t: number; c: number; p: number; g: number; o: number; h: number; k: number } }
-export interface Workspace { id: string; sessionId: string; workNotes: Note[]; pinnedNotes: Note[]; snapshotIds: string[]; artifactIds: string[]; canvasView?: AgentCanvasView;
+export interface Workspace { id: string; sessionId: string; workNotes: Note[]; archivedWorkNotes?: Note[]; pinnedNotes: Note[]; snapshotIds: string[]; artifactIds: string[];
+  activeSources?: import('./sources').ActiveSourceAnchor[];
+  canvasView?: AgentCanvasView;
   sessionContext?: import('./sessionContext').SessionContextState;
   taskNotices?: import('./server/taskNotices').TaskNotice[];
   pendingTaskNotices?: import('./server/taskNotices').PendingTaskNotices;
@@ -86,7 +94,7 @@ export interface MemorySnapshot { id: string; sourceSessionId: string; sourceTas
   provenancePaths?: Array<{ source: SourceRef; viaSessionId: string; viaSnapshotIds: string[] }>;
   toolCalls?: ToolCallRecord[]; artifacts?: Artifact[] }
 export interface CanvasTargetGroup { groupId: string; targetIds: string[] }
-export interface InputBinding { targetIds: string[]; targetGroups?: CanvasTargetGroup[]; artifactIds: string[]; artifactVersions: Record<string, number> }
+export interface InputBinding { targetIds: string[]; targetGroups?: CanvasTargetGroup[]; artifactIds: string[]; artifactVersions: Record<string, number>; artifactVersionKeys?: Record<string, string> }
 export interface Task { nodeReadEvidence?: Record<string,import('./server/nodeReadEvidence').NodeReadEvidence>; id: string; sessionId: string; workspaceId: string; canvasId: string; rootUserMessageId: string;
   reviewFirstCommitSeq?: number; reviewWindowClosed?: boolean; notebookBinding?: { id: string; revision: number };
   pauseRequested?: boolean; pauseReturnStatus?: TaskStatus; waitingSince?: number; idleDurationMs?: number;
@@ -172,10 +180,13 @@ export interface ChangeSet { id: string; operationId: string; workspaceId: strin
   createdAt: string; committedAt?: string; instructionRevision: number; digest: string; error?: string; layoutGraphRevision?: number }
 export interface Interaction { id: string; version: number; kind: 'question' | 'structure' | 'budget'; question: string;
   options: string[]; changeSetId?: string; payload?: Record<string, unknown> }
-export interface ArtifactChunk { searchOnly?: boolean; id: string; ordinal: number; page?: number; start: number; end: number; text: string; hash: string }
-export interface Artifact { id: string; workspaceId: string; name: string; mimeType: string; version: number; createdAt: string;
+export interface ArtifactChunk { searchOnly?: boolean; extraction?: 'native' | 'ocr'; sectionId?: string; sectionPath?: string[]; id: string; ordinal: number; page?: number; start: number; end: number; text: string; hash: string }
+export interface Artifact { id: string; workspaceId: string; canvasId?: string; sourceId?: string; parseGeneration?: number; versionKey?: string; folderPath?: string;
+  format?: import('./sources').SourceFormat; ingestPhase?: import('./sources').IngestPhase; capabilities?: import('./sources').SourceCapability[]; brief?: string; encoding?: string;
+  lifecycle?: 'active' | 'deleted'; temporary?: boolean;
+  name: string; mimeType: string; version: number; createdAt: string;
   visualState?: 'available' | 'unavailable'; width?: number; height?: number; firstFrameOnly?: boolean; chunkCount?: number;
-  status: 'ready' | 'partial' | 'failed' | 'deleted'; size: number; hash: string; chunks: ArtifactChunk[]; pages?: number;
+  status: 'stored' | 'parsing' | 'ready' | 'partial' | 'failed' | 'deleted'; size: number; hash: string; chunks: ArtifactChunk[]; pages?: number;
   failedPages?: number[]; ocrPages?: number[]; error?: string }
 export type ContextSection = 'rules' | 'conversation' | 'canvas' | 'references' | 'work_notes';
 export interface ContextItem { id: string; category: string; section?: ContextSection; sourceRefs: SourceRef[]; text: string; representation: 'original' | 'extract';
@@ -189,7 +200,10 @@ export interface ContextManifest { id: string; taskId: string; stepId?: string; 
   readBodyResultIds?: string[];
   /** New pages in the actual candidate projection; confirmed only by a completed execution step. */
   readPageDeliveries?: import('./server/readDeliveryEvidence').PageDeliveryEvidence[];
-  stageDraft?: ContextStage; contextMetrics?: { generation: number; commonPrefixCharacters: number; cachedInputTokens?: number; cacheStatus: 'known' | 'unknown';
+  stageDraft?: ContextStage;
+  /** Runtime-only end message indices per stage entry after attachment image injection; stripped before persistence. */
+  prefixEntryEnds?: Array<{ entryId: string; endIndex: number; pendingCalls: number }>;
+  contextMetrics?: { generation: number; commonPrefixCharacters: number; cachedInputTokens?: number; cacheStatus: 'known' | 'unknown';
     stableMessageCount?: number; stableWireItemCount?: number; prefixPreserved?: boolean;
     /** Zero-based provider item index; Responses may expand one message into multiple items. */
     firstChangedMessageIndex?: number; firstChangedToolIndex?: number;
@@ -238,8 +252,9 @@ export interface ProviderConfig { protocol: 'responses' | 'chat-completions'; ba
 export const DEEPSEEK_FLASH_MODEL = 'deepseek-flash';
 export const DEEPSEEK_MODELS = [{ id: DEEPSEEK_FLASH_MODEL, name: 'DeepSeek V4.1 Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }] as const;
 export const DEFAULT_PROVIDER: ProviderConfig = { apiFamily: 'deepseek', protocol: 'chat-completions', baseUrl: 'https://api.deepseek.com', model: DEEPSEEK_FLASH_MODEL,
-  contextWindow: 500000, contextPresetTokens: 500000, maxOutputTokens: 16384, supportsTools: true, timeoutMs: 300000, thinkingEffort: 'high' };
-export interface AppSnapshot { soundSettings?: SoundSettings; schemaVersion: 3; graph: GraphState | null; graphRevision: number; canvasGraphReferences: Record<string, AgentGraphReferences>; sessionReferences?: Record<string, AgentGraphReferences>; sessions: Session[]; workspaces: Workspace[];
+  contextWindow: 1000000, contextPresetTokens: 500000, maxOutputTokens: 65536, supportsTools: true, timeoutMs: 300000, thinkingEffort: 'high' };
+export interface AppSnapshot { soundSettings?: SoundSettings; schemaVersion: 3 | 4; publicRevision?: number; graph: GraphState | null; graphRevision: number; canvasGraphReferences: Record<string, AgentGraphReferences>; sessionReferences?: Record<string, AgentGraphReferences>; sessions: Session[]; workspaces: Workspace[];
+  canvasSources?: import('./sources').CanvasSource[];
   presentationAutoFocus?: Record<string, true>;
   desktopTemporarySequence?: number;
   attachmentLimits?: import('./attachments').AttachmentLimits;
@@ -261,7 +276,9 @@ export interface SendInput { sessionId: string; text: string; clientMessageId: s
   progressSelection?: ProgressSelection[];
   presentationOwner?: string;
   viewedPart?: { taskId: string; part: number; version?:number };
-  targetTaskId?: string; targetIds: string[]; artifactIds: string[]; modelSelection?: ModelSelection }
+  targetTaskId?: string; targetIds: string[]; artifactIds: string[];
+  artifactBindings?: Array<{ id: string; version?: number; parseGeneration?: number; versionKey?: string }>;
+  modelSelection?: ModelSelection }
 export interface ProgressSelection { taskId: string; stepIds?: string[]; recordIds?: string[] }
 export interface OrderedTaskSelection { sessionId: string; taskId: string }
 export interface ApiError { error: string; code?: string; details?: unknown }

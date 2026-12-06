@@ -27,8 +27,10 @@ export function submittedSourceResolution(state: AppSnapshot, task: Task, observ
         if (original.kind === 'node' || original.kind === 'edge') source = graphReads()?.body(original) ?? original;
         if (original.kind === 'note') {
           const note = resolveNoteReference(state, task.sessionId, original);
-          if (note.status === 'ok' && note.current && note.current.version !== original.version &&
-              visibleNotes().get(original.id)?.complete.has(note.current.version)) {
+          // Never silently advance a ranged note citation onto a newer version whose character offsets may no longer match.
+          if (original.start === undefined && original.end === undefined
+            && note.status === 'ok' && note.current && note.current.version !== original.version
+            && visibleNotes().get(original.id)?.complete.has(note.current.version)) {
             source = { ...original, version: note.current.version };
             // Freeze the current roots too, including any cyclic or inaccessible dependencies.
             queue.push(...captureSourceClosure(state, task, [source]));

@@ -1,4 +1,4 @@
-import { attachmentPromptMessages } from './attachmentPrompt';
+import { attachmentPromptLayout, type AttachmentPromptLayout } from './attachmentPrompt';
 import type { AppSnapshot, ProtocolMessage, Task } from '../domain';
 import type { ContextStage, PromptEntry } from '../contextState';
 import { allEvidence, summaryArchive } from './historyRepresentations';
@@ -8,11 +8,12 @@ import { historyReferenceProjection } from './historyReferenceProjection';
 import { publicReadEntries } from './toolVersionProtocol';
 import { promptReceipt } from './promptReceipts';
 
-export const PROMPT_PROJECTION_VERSION = 32;
+export const PROMPT_PROJECTION_VERSION = 33;
+const RETIRED_CONTEXT_TOOLS = new Set(['context_read_children', 'context_read_summary_tree', 'context_view']);
 
 /** Projection is draft-only. The caller commits the complete stage with the request. */
-export function projectPromptEntries(state: AppSnapshot, task: Task, stage: ContextStage,
-  encode: (value: string) => string, _append: (entry: PromptEntry) => void): ProtocolMessage[] {
+export function projectPromptEntriesWithLayout(state: AppSnapshot, task: Task, stage: ContextStage,
+  encode: (value: string) => string, _append: (entry: PromptEntry) => void): AttachmentPromptLayout {
   const archive = summaryArchive(state, task);
   const projectHistory = historyReferenceProjection(state, task, encode);
   const records = state.canvasGraphReferences[task.canvasId]?.history?.length ? new Map(allEvidence(state,task).map(record=>[record.id,record])) : undefined;
@@ -40,7 +41,8 @@ export function projectPromptEntries(state: AppSnapshot, task: Task, stage: Cont
         // Saved summary expansions may predate the local summary/original label.
         // Refresh presentation metadata without changing archived text or ranges.
         row.contentState = projection.contentState;
-        row.readWith ??= projection.readWith;
+        row.readWith = projection.readWith;
+        if (projection.coveredSteps) { row.coveredSteps = projection.coveredSteps; row.coveredStepCount = projection.coveredStepCount; }
         row.objectBindings = projection.objectBindings;
         if(row.resultTextPart===undefined)row.content = projection.content;
         row.bindingEvidence = projection.bindingEvidence;
@@ -50,6 +52,24 @@ export function projectPromptEntries(state: AppSnapshot, task: Task, stage: Cont
         }else{
           delete row.historicalReadPages;
           delete row.readPageInstruction;
+        }
+      }
+    }
+    if (row.readWith !== undefined) {
+      if (typeof row.readWith === 'string' && RETIRED_CONTEXT_TOOLS.has(row.readWith)) {
+        const recordId = typeof row.recordId === 'string' ? row.recordId : typeof row.archiveEntry === 'string' ? row.archiveEntry : undefined;
+        row.readWith = recordId ? { tool: 'context_restore_records', arguments: { recordIds: [recordId] } }
+          : typeof row.taskId === 'string' ? { tool: 'context_read_task', arguments: { taskId: row.taskId } } : 'context_read_task';
+      } else if (row.readWith && typeof row.readWith === 'object' && !Array.isArray(row.readWith)) {
+        const rw = row.readWith as { tool?: unknown; arguments?: Record<string, unknown> };
+        if (typeof rw.tool === 'string' && RETIRED_CONTEXT_TOOLS.has(rw.tool)) {
+          const targetId = typeof rw.arguments?.summaryId === 'string' ? rw.arguments.summaryId
+            : typeof row.recordId === 'string' ? row.recordId
+            : typeof row.summaryId === 'string' ? row.summaryId : undefined;
+          const found = targetId ? archive.find(s => s.id === targetId) : undefined;
+          row.readWith = found ? summaryProjection(state, task, found).readWith
+            : targetId ? { tool: 'context_restore_records', arguments: { recordIds: [targetId] } }
+            : typeof row.taskId === 'string' ? { tool: 'context_read_task', arguments: { taskId: row.taskId } } : 'context_read_task';
         }
       }
     }
@@ -83,5 +103,9 @@ export function projectPromptEntries(state: AppSnapshot, task: Task, stage: Cont
     }));
   }
   // Runtime attaches private continuation to this separate copy, never to the frozen public entries.
-  return attachmentPromptMessages(state,task,stage.entries);
+  return attachmentPromptLayout(state,task,stage.entries);
+}
+export function projectPromptEntries(state: AppSnapshot, task: Task, stage: ContextStage,
+  encode: (value: string) => string, append: (entry: PromptEntry) => void): ProtocolMessage[] {
+  return projectPromptEntriesWithLayout(state,task,stage,encode,append).messages;
 }

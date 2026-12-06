@@ -58,7 +58,7 @@ export function requestSourceEvidence(state: AppSnapshot, task: Task, input: Con
     const ack = call.noteWriteAcknowledgement;
     if (call.taskId !== task.id || call.status !== 'completed' || !ack || ack.notebookId !== input.notebookCheck?.notebookId
       || input.sourceClosureProtocol === 2 && call.stepId !== input.stepId) continue;
-    for (const source of sources) if (source.kind === 'note' && source.id === ack.noteId && source.tracking !== 'historical') source.version = ack.version;
+    for (const source of sources) if (source.kind === 'note' && source.id === ack.noteId && source.tracking !== 'historical' && source.start === undefined && source.end === undefined) source.version = ack.version;
     // New dependencies of successful own notes must also be checked. Retain all
     // old dependencies even if the note was rewritten without sourceRefs.
     sources.push(...captureSourceClosure(state, task, [{ kind: 'note', id: ack.noteId, version: ack.version, tracking: 'current' }]));
@@ -87,6 +87,7 @@ export function requestSourceEvidence(state: AppSnapshot, task: Task, input: Con
   for (const change of changes) {
     const fresh = delivered.find(s => change.state === 'changed' && s.kind === change.source.kind && s.id === change.source.id
       && s.tracking !== 'historical' && s.version === change.currentVersion
+      && (s.kind !== 'note' || (change.source.start === undefined && change.source.end === undefined && s.start === undefined && s.end === undefined))
       && (s.start === undefined || change.source.start !== undefined && s.start <= change.source.start && (s.end ?? 0) >= (change.source.end ?? Infinity))
       && !sourceChanges(state, task, [s], false).length);
     if (fresh) for (const source of sources) if (JSON.stringify(source) === JSON.stringify(change.source)) source.version = fresh.version;

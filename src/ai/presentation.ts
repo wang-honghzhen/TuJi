@@ -22,6 +22,7 @@ function actionText(call:ToolCallRecord,changes:ChangeSet[]=[]):string {
   }
   if(call.name==='graph_propose_changes')return '已生成修改方案，等待提交';
   if(call.name==='ui_focus')return '已定位相关对象';
+  if(call.name==='workspace_read_work_note')return '已读取会话笔记';
   if(call.name==='workspace_update_work_notes')return '已更新会话笔记';
   if(call.name==='workspace_update_handoff')return '已追加任务笔记';
   if(call.name==='context_view')return '已查看摘要';

@@ -28,8 +28,7 @@ function inventory(directory: string): Array<{ path: string; bytes: number; sha2
 export function installContextStorage(db: DatabaseSync, location: string, artifactDirectory = path.join(path.dirname(location), 'artifacts')) {
   const version = db.prepare("SELECT body FROM metadata WHERE key='schemaVersion'").get();
   const installed=version?Number(JSON.parse(String(version.body))):0;
-  if(installed===CONTEXT_STORAGE_VERSION)return {changed:false};
-  if(installed>CONTEXT_STORAGE_VERSION)throw new Error('数据库来自更新版本，拒绝重置；请使用对应应用版本。');
+  if(installed>=CONTEXT_STORAGE_VERSION)return {changed:false};
   const hasData = Boolean(db.prepare('SELECT 1 FROM records LIMIT 1').get()
     || db.prepare("SELECT 1 FROM metadata WHERE key NOT IN ('runtime_owner','schemaVersion') LIMIT 1").get());
   let backupPath: string | undefined;

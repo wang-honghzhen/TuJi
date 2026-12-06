@@ -11,45 +11,29 @@ const sub=(a,b)=>({x:a.x-b.x,y:a.y-b.y,z:a.z-b.z});
 const mul=(a,n)=>({x:a.x*n,y:a.y*n,z:a.z*n});
 const dot=(a,b)=>a.x*b.x+a.y*b.y+a.z*b.z;
 const norm=a=>Math.hypot(a.x,a.y,a.z);
-const unit=a=>mul(a,1/(norm(a)||1));
-const cross=(a,b)=>({x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x});
 const distance=(a,b)=>norm(sub(a,b));
 const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x));
 const mean=ps=>mul(ps.reduce(add,{x:0,y:0,z:0}),1/ps.length);
 const clean=ps=>ps.filter((p,i)=>!i||distance(p,ps[i-1])>epsilon);
 const length=ps=>ps.slice(1).reduce((n,p,i)=>n+distance(ps[i],p),0);
 const axes=[{x:0,y:0,z:1},{x:1,y:0,z:0},{x:0,y:1,z:0}];
-function tangentFrame(normal) {
-  const anchor=axes.reduce((v,w)=>Math.abs(dot(w,normal))<Math.abs(dot(v,normal))?w:v);
-  const t=unit(cross(normal,anchor));
-  return [t,cross(normal,t)];
-}
 function chain(group,groups) {
   const ids=[];
   for(let g=group;g;g=groups.get(g.parent))ids.push(g.id);
   return ids;
 }
-function context(layout,a,b,groups) {
+function context(layout,a,b,groups,visibleGroupIds) {
   const aa=chain(groups.get(a),groups), bb=chain(groups.get(b),groups);
   const lca=aa.find(id=>bb.includes(id)), family=new Set([...aa,...bb]);
   const exits=aa.slice(0,aa.indexOf(lca)), entries=bb.slice(0,bb.indexOf(lca));
-  return {lca:groups.get(lca),exits,entries,obstacles:layout.groups.filter(g=>!family.has(g.id))};
+  return {lca:groups.get(lca),exits,entries,obstacles:layout.groups.filter(g=>!family.has(g.id)&&(!visibleGroupIds||visibleGroupIds.has(g.id)))};
 }
 
 // Interior parameter interval along a segment. Tangency alone never counts.
 // For a platform we test its finite horizontal surface (including a coplanar
-// through-path), for a sphere its entire interior.
+// through-path).
 function hit(a,b,g) {
   const c=g.center;
-  if(g.shape==='sphere') {
-    const d=sub(b,a), v=sub(a,c), dd=dot(d,d);
-    if(dd<epsilon)return;
-    const k=dot(v,d), discriminant=k*k-dd*(dot(v,v)-g.radius*g.radius);
-    if(discriminant<=epsilon*dd)return;
-    const root=Math.sqrt(discriminant),lo=Math.max(0,(-k-root)/dd),hi=Math.min(1,(-k+root)/dd);
-    if(hi-lo>epsilon)return [lo,hi];
-    return;
-  }
   const dz=b.z-a.z;
   if(Math.abs(dz)>epsilon) {
     const t=(c.z-a.z)/dz;
@@ -85,30 +69,16 @@ function port(group,origin,aim,occupied) {
   const c=group.center, delta=sub(aim,origin);
   if(norm(delta)<epsilon)delta.x=1;
   const candidates=[];
-  let scale;
-  if(group.shape==='sphere') {
-    const n=unit(delta), inside=sub(origin,c), radius=group.radius;
-    const b=dot(inside,n), t=-b+Math.sqrt(Math.max(0,b*b+radius*radius-dot(inside,inside)));
-    let bearing=unit(add(inside,mul(n,Math.max(0,t))));
-    if(norm(bearing)<.5)bearing=n;
-    const [u,v]=tangentFrame(bearing);
-    for(const [x,y] of [[0,0],[.10,0],[-.10,0],[0,.10],[0,-.10],[.16,.12],[-.16,.12],[.16,-.12],[-.16,-.12]]) {
-      candidates.push(add(c,mul(unit(add(bearing,add(mul(u,x),mul(v,y)))),radius)));
-    }
-    scale=radius;
-  } else {
-    const dx=delta.x,dy=delta.y;
-    const x=clamp(origin.x,c.x-group.halfWidth,c.x+group.halfWidth),y=clamp(origin.y,c.y-group.halfHeight,c.y+group.halfHeight);
-    const tx=Math.abs(dx)<epsilon?Infinity:(c.x+Math.sign(dx)*group.halfWidth-x)/dx;
-    const ty=Math.abs(dy)<epsilon?Infinity:(c.y+Math.sign(dy)*group.halfHeight-y)/dy;
-    const vertical=tx<=ty, along=vertical?'y':'x', half=vertical?group.halfHeight:group.halfWidth;
-    const t=Math.min(tx,ty);
-    const p={x:vertical?c.x+(Math.sign(dx)||1)*group.halfWidth:x+(Number.isFinite(t)?t*dx:0),
-      y:vertical?y+(Number.isFinite(t)?t*dy:0):c.y+(Math.sign(dy)||1)*group.halfHeight,z:c.z};
-    for(const offset of [0,.10,-.10,.20,-.20,.30,-.30,.42,-.42]) {
-      candidates.push({...p,[along]:clamp(p[along]+half*offset,c[along]-.97*half,c[along]+.97*half)});
-    }
-    scale=half;
+  const dx=delta.x,dy=delta.y;
+  const x=clamp(origin.x,c.x-group.halfWidth,c.x+group.halfWidth),y=clamp(origin.y,c.y-group.halfHeight,c.y+group.halfHeight);
+  const tx=Math.abs(dx)<epsilon?Infinity:(c.x+Math.sign(dx)*group.halfWidth-x)/dx;
+  const ty=Math.abs(dy)<epsilon?Infinity:(c.y+Math.sign(dy)*group.halfHeight-y)/dy;
+  const vertical=tx<=ty, along=vertical?'y':'x', scale=vertical?group.halfHeight:group.halfWidth;
+  const t=Math.min(tx,ty);
+  const p={x:vertical?c.x+(Math.sign(dx)||1)*group.halfWidth:x+(Number.isFinite(t)?t*dx:0),
+    y:vertical?y+(Number.isFinite(t)?t*dy:0):c.y+(Math.sign(dy)||1)*group.halfHeight,z:c.z};
+  for(const offset of [0,.10,-.10,.20,-.20,.30,-.30,.42,-.42]) {
+    candidates.push({...p,[along]:clamp(p[along]+scale*offset,c[along]-.97*scale,c[along]+.97*scale)});
   }
   // Steer toward the other owner. Closely aligned connections compete for
   // seats only on this boundary. Denser traffic therefore fans out farther.
@@ -117,32 +87,6 @@ function port(group,origin,aim,occupied) {
   let best=candidates[0],bestCost=cost(best);
   for(const p of candidates.slice(1)){const score=cost(p);if(score<bestCost){best=p;bestCost=score;}}
   return best;
-}
-
-// Take the shorter tangent-arc-tangent path around a sphere (and try the
-// opposite side if it is crowded). Sample the clearance shell finely enough
-// that the straight chords between samples stay outside the actual obstacle.
-function aroundSphere(a,b,g) {
-  const ca=sub(a,g.center),cb=sub(b,g.center),ra=norm(ca),rb=norm(cb);
-  const clearance=Math.min(.02*g.radius,(Math.min(ra,rb)-g.radius)/2);
-  if(clearance<=epsilon)return [];
-  const radius=g.radius+clearance, u=unit(ca), v=unit(cb), c=clamp(dot(u,v),-1,1);
-  const side=sub(v,mul(u,c)), tangent=norm(side)>epsilon?unit(side):tangentFrame(u)[0];
-  const angle=Math.acos(c),start=Math.acos(radius/ra),end=Math.acos(radius/rb);
-  const maxStep=1.85*Math.acos(g.radius/radius), alternatives=[];
-  for(const [sign,sweep] of [[1,angle],[-1,Math.PI*2-angle]]) {
-    const arc=sweep-start-end;
-    if(arc<=0)continue;
-    const steps=Math.ceil(arc/maxStep);
-    if(steps>96)continue;
-    const path=[];
-    for(let i=0;i<=steps;i++){
-      const w=sign*(start+arc*i/steps);
-      path.push(add(g.center,mul(add(mul(u,Math.cos(w)),mul(tangent,Math.sin(w))),radius)));
-    }
-    alternatives.push(path);
-  }
-  return alternatives;
 }
 
 // Repair a physical penetration by comparing short detours on opposite sides
@@ -157,19 +101,17 @@ function clearSegment(a,b,ctx) {
       const start=best[i-1],end=best[i];
       const intersections=ctx.obstacles.map(g=>[g,hit(start,end,g)]).filter(([,v])=>v).sort((p,q)=>p[1][0]-q[1][0]);
       if(!intersections.length)continue;
-      const [g,span]=intersections[0], d=sub(end,start), direction=unit(d);
+      const [g,span]=intersections[0], d=sub(end,start);
       const u=add(start,mul(d,span[0])),v=add(start,mul(d,span[1]));
-      const dirs=g.shape==='sphere'?tangentFrame(direction):axes;
-      const detours=g.shape==='sphere'?aroundSphere(start,end,g):[];
-      for(const dir of dirs)for(const sign of [1,-1]) {
-        const size=g.shape==='sphere'?g.radius:Math.abs(dir.z)>.5?Math.min(g.halfWidth,g.halfHeight)*.14:
+      const detours=[];
+      for(const dir of axes)for(const sign of [1,-1]) {
+        const size=Math.abs(dir.z)>.5?Math.min(g.halfWidth,g.halfHeight)*.14:
           Math.abs(dir.x)*g.halfWidth+Math.abs(dir.y)*g.halfHeight;
         const side=mul(dir,sign),clearance=1.10*size;
         const outside=p=>add(p,mul(side,Math.max(0,clearance-dot(sub(p,g.center),side))));
         detours.push(clean([outside(u),outside(v)]));
       }
       for(const detour of detours) {
-        if(ctx.lca?.shape==='sphere'&&detour.some(p=>distance(p,ctx.lca.center)>ctx.lca.radius+epsilon))continue;
         const candidate=clean([...best.slice(0,i),...detour,...best.slice(i)]);
         const count=entries(candidate,ctx.obstacles), len=length(candidate);
         if(count<remaining && (count<bestCount||count===bestCount&&len<bestLength)){
@@ -299,7 +241,7 @@ export function route(data,layout,{threshold=3,aggregate=true,direct=false}={},m
       const required=[a.p,...between,b.p];
       const central=ctx.exits.length&&ctx.entries.length?ctx.exits.length+1:0;
       const facing=central?[groups.get(ctx.exits.at(-1)),groups.get(ctx.entries.at(-1))]:null;
-      const points=!aggregate&&ctx.lca.shape==='plane'?platformPath(required,ctx,layout,ledger,'edge',edge.id,memo?.flows,facing,central):clearPath(required,ctx);
+      const points=!aggregate?platformPath(required,ctx,layout,ledger,'edge',edge.id,memo?.flows,facing,central):clearPath(required,ctx);
       if(reverse)points.reverse();
       for(const g of gates)ledger.get(g.id).push({id:edge.id,p:g.p});
       if(aggregate && groups.get(a.owner).parent!==b.owner && groups.get(b.owner).parent!==a.owner) {
@@ -383,72 +325,25 @@ function nestedPlatformAim(outer,inner) {
 
 // Each record is already a semantic subgraph pair. Its route costs one path
 // irrespective of how many original relationships it represents.
-export function overviewRoutes(shape,pairs,memo,rimsOnly=false){
+export function overviewRoutes(shape,pairs,memo,rimsOnly=false,visibleGroupIds){
   const groups=memo?.groups??new Map(shape.groups.map(g=>[g.id,g]));
-  const replay=memo?new PortLedger(rimsOnly?memo.rims:memo.pairs):null;
+  const replay=memo&&!visibleGroupIds?new PortLedger(rimsOnly?memo.rims:memo.pairs):null;
   const ledger=replay??new Map(shape.groups.map(g=>[g.id,[]]));
   const result=new Map();
-  function anchor(group,refs,aim){
-    const preferred=refs.length?mean(refs):group.center;
-    const children=shape.groups.filter(g=>g.parent===group.id);
-    const free=p=>distance(p,group.center)<group.radius &&
-      children.every(c=>distance(p,c.center)>c.radius+epsilon);
-    const seats=ledger.get(group.id);
-    const gap=Math.min(group.radius*.12,shape.spacing*.3);
-    const sources=[preferred,...refs];
-    // In a parent that also owns children, a centroid can land inside a
-    // child shell. Actual directly owned nodes provide feasible fallbacks.
-    let base=sources.find(free)??group.center;
-    let choices;
-    if(base===group.center && !free(base)){
-      // A relationship can name the parent directory itself. Its geometric
-      // center can then be inside a child, especially for concentric shells.
-      // The layout leaves a positive radial gap around every packed child.
-      const extent=children.reduce((r,c)=>Math.max(r,distance(c.center,group.center)+c.radius),0);
-      const clearance=group.radius-extent;
-      const radius=extent+(clearance+(clearance>epsilon?epsilon:0))/2;
-      const towards=sub(aim,group.center);
-      const bearing=norm(towards)>epsilon?unit(towards):axes[1];
-      base=add(group.center,mul(bearing,radius));
-      // Keep alternative seats at the same radius even in a thin annulus.
-      choices=[base,...tangentFrame(bearing).flatMap(dir=>[-1,1].map(sign=>
-        add(group.center,mul(unit(add(bearing,mul(dir,sign*gap/radius))),radius))))];
-    }else{
-      const uv=tangentFrame(unit(sub(aim,preferred)));
-      choices=[base,...uv.flatMap(dir=>[-1,1].map(sign=>add(base,mul(dir,sign*gap))))].filter(free);
-    }
-    const score=p=>distance(p,base)+seats.reduce((n,s)=>n+2*Math.max(0,gap-distance(p,s.p)),0);
-    const point=choices.reduce((best,p)=>score(p)<score(best)?p:best,base);
-    seats.push({p:point});
-    return point;
-  }
   function calculate(pair,a,b){
-    const ctx=context(shape,a.id,b.id,groups),gates=[];
+    const ctx=context(shape,a.id,b.id,groups,visibleGroupIds),gates=[];
     function socket(id,origin,aim){
       const seats=ledger.get(id),p=port(groups.get(id),origin,aim,seats);
       seats.push({p});
       return {groupId:id,point:p};
     }
-    let waypoints;
-    if(a.shape==='plane'){
-      const inner=ctx.lca===a?b:ctx.lca===b?a:undefined;
-      const aim=inner&&nestedPlatformAim(ctx.lca,inner);
-      if(aim)gates.push(socket(a.id,inner.center,aim),socket(b.id,inner.center,aim));
-      else gates.push(socket(a.id,a.center,b.center),socket(b.id,b.center,a.center));
-      waypoints=gates.map(g=>g.point);
-      // The layered orthogonal planner needs only the two boundary seeds.
-      // Avoid solving a complete legacy route that it would immediately discard.
-      if(rimsOnly)return {points:waypoints,commonAncestor:ctx.lca.id,gates};
-    }else{
-      const start=ctx.exits.length?a.center:anchor(a,pair.fromPoints,b.center);
-      const end=ctx.entries.length?b.center:anchor(b,pair.toPoints,a.center);
-      gates.push(...ctx.exits.map(id=>socket(id,start,end)),
-        ...ctx.entries.map(id=>socket(id,end,start)).reverse());
-      waypoints=gates.map(g=>g.point);
-      if(!ctx.exits.length)waypoints.unshift(start);
-      if(!ctx.entries.length)waypoints.push(end);
-    }
-    const points=a.shape==='plane'?platformPath(waypoints,ctx,shape,ledger,'trunk',pair.id,memo?.flows,[a,b],1):clearPath(waypoints,ctx);
+    const inner=ctx.lca===a?b:ctx.lca===b?a:undefined;
+    const aim=inner&&nestedPlatformAim(ctx.lca,inner);
+    if(aim)gates.push(socket(a.id,inner.center,aim),socket(b.id,inner.center,aim));
+    else gates.push(socket(a.id,a.center,b.center),socket(b.id,b.center,a.center));
+    const waypoints=gates.map(g=>g.point);
+    // The layered orthogonal planner needs only the two boundary seeds.
+    const points=rimsOnly?waypoints:platformPath(waypoints,ctx,shape,ledger,'trunk',pair.id,memo?.flows,[a,b],1);
     return {points,commonAncestor:ctx.lca.id,gates};
   }
   for(const pair of [...pairs].sort((a,b)=>a.id.localeCompare(b.id))){
@@ -467,7 +362,7 @@ export function createSpatialLineRouter(shape,relations){
   memo.flows=platformFlows(shape,relations,memo.groups);
   return {
     detailed:edges=>route({edges},shape,{aggregate:false},memo).paths,
-    overview:pairs=>overviewRoutes(shape,pairs,memo),
+    overview:(pairs,visibleGroupIds)=>overviewRoutes(shape,pairs,memo,false,visibleGroupIds),
     rims:pairs=>overviewRoutes(shape,pairs,memo,true),
     independent:(from,to,points)=>clearPath(points,context(shape,from,to,memo.groups)),
     platformBranch:(owner,node,gate)=>routePlatformBranch(shape,owner,node,gate),

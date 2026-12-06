@@ -7,6 +7,18 @@ export function officialDeepSeek(config: { apiFamily?: string; baseUrl: string }
       && ['', '/v1'].includes(url.pathname.replace(/\/+$/, ''));
   } catch { return false; }
 }
+export function officialOpenAI(config: { apiFamily?: string; baseUrl: string; protocol?: 'responses' | 'chat-completions' }): boolean {
+  try {
+    const url = new URL(config.baseUrl);
+    if (config.apiFamily === 'deepseek' || url.origin !== 'https://api.openai.com'
+      || url.username || url.password || url.search || url.hash) return false;
+    const path = url.pathname.replace(/\/+$/, '');
+    if (['', '/v1'].includes(path)) return true;
+    if (config.protocol === 'responses') return ['/responses', '/v1/responses'].includes(path);
+    if (config.protocol === 'chat-completions') return ['/chat/completions', '/v1/chat/completions'].includes(path);
+    return ['/responses', '/v1/responses', '/chat/completions', '/v1/chat/completions'].includes(path);
+  } catch { return false; }
+}
 export function webAccessEnabled(config: { apiFamily?: string; baseUrl: string; supportsTools: boolean; webSearchEnabled?: boolean; webSearchProvider?: 'deepseek' }): boolean {
   return config.webSearchEnabled === true && config.supportsTools && (config.webSearchProvider === 'deepseek' || officialDeepSeek(config));
 }

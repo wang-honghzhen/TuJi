@@ -36,52 +36,80 @@ function direction(id){
   return [Math.cos(angle),Math.sin(angle)];
 }
 
-export function spreadProjectedPoints(points,outlines,{preferred,important,pinned}){
-  const bins=new Map(),pairs=[];
-  const particles=points.map(p=>{
-    const focus=preferred?.has(p.id),major=important?.has(p.id);
-    const fixed=pinned?.has(p.id),limit=fixed?0:movementLimit(p,outlines);
-    const [ux,uy]=direction(p.id);
-    return {p,limit,ux,uy,dx:0,dy:0,spacing:focus?focusDistance:major?importantDistance:normalDistance,
-      mobility:fixed?0:focus?.22:major?.6:1};
-  });
-  for(const particle of particles){
-    const {p}=particle,bx=Math.floor(p.x/searchRadius),by=Math.floor(p.y/searchRadius);
-    for(let x=bx-1;x<=bx+1;x++)for(let y=by-1;y<=by+1;y++){
-      const nearby=bins.get(x+','+y);
-      if(!nearby)continue;
-      for(const other of nearby){
-        const clearance=Math.max(particle.spacing,other.spacing);
-        const dx=p.x-other.p.x,dy=p.y-other.p.y,distance=Math.hypot(dx,dy);
-        if(distance>=clearance+particle.limit+other.limit)continue;
-        // Hold the axis fixed during relaxation, relative to the unmodified
-        // projection. Two neighbors cannot repeatedly exchange sides by feeding
-        // last round's perturbed direction into the following round.
-        const bias=2.4*Math.max(0,1-distance/6);
-        const vx=dx+bias*(particle.ux-other.ux),vy=dy+bias*(particle.uy-other.uy);
-        const scale=.72/(Math.hypot(vx,vy,2.8)*(particle.mobility+other.mobility+.001));
-        pairs.push({a:particle,b:other,clearance,fx:vx*scale,fy:vy*scale});
+export function spreadProjectedPoints(points, outlines, {preferred, important, pinned}) {
+  const bins = new Map(), pairs = [], particles = [];
+  const limitOf = particle => particle.limit ??= movementLimit(particle.p, outlines);
+  const MAX_BIN_NEIGHBORS = 14;
+  const MAX_PAIRS = 2200;
+  for (const p of points) {
+    const focus = preferred?.has(p.id), major = important?.has(p.id), fixed = pinned?.has(p.id);
+    const particle = {
+      p, limit: fixed ? 0 : undefined, direction: undefined, dx: 0, dy: 0,
+      spacing: focus ? focusDistance : major ? importantDistance : normalDistance,
+      mobility: fixed ? 0 : focus ? .22 : major ? .6 : 1,
+    };
+    particles.push(particle);
+    if (p.x !== p.anchorX || p.y !== p.anchorY) limitOf(particle);
+    const bx = Math.floor(p.x / searchRadius), by = Math.floor(p.y / searchRadius);
+    if (pairs.length < MAX_PAIRS) {
+      for (let x = bx - 1; x <= bx + 1 && pairs.length < MAX_PAIRS; x++) {
+        const column = bins.get(x);
+        if (!column) continue;
+        for (let y = by - 1; y <= by + 1 && pairs.length < MAX_PAIRS; y++) {
+          const nearby = column.get(y);
+          if (!nearby) continue;
+          // At extreme zoom-out (e.g. 400+ dots collapsing into one pixel bin), cap pairwise repulsion
+          // to prevent O(N^2) frame spikes while still respecting focal/major particles (P1-12).
+          const limit = focus || major ? Math.min(nearby.length, MAX_BIN_NEIGHBORS * 2) : Math.min(nearby.length, MAX_BIN_NEIGHBORS);
+          for (let k = 0; k < limit && pairs.length < MAX_PAIRS; k++) {
+            const other = nearby[k];
+            const clearance = Math.max(particle.spacing, other.spacing);
+            const dx = p.x - other.p.x, dy = p.y - other.p.y;
+            const distanceSquared = dx * dx + dy * dy;
+            // Only check outlines if the two dots could meet at maximum displacement.
+            const reach = clearance + 2 * maxSpreadPixels;
+            if (distanceSquared >= reach * reach) continue;
+            const allowed = clearance + limitOf(particle) + limitOf(other);
+            if (distanceSquared >= allowed * allowed) continue;
+
+            // Keep the axis relative to the original projection throughout relaxation.
+            let vx = dx, vy = dy;
+            if (distanceSquared < 36) {
+              const bias = 2.4 * (1 - Math.hypot(dx, dy) / 6);
+              const a = particle.direction ??= direction(p.id);
+              const b = other.direction ??= direction(other.p.id);
+              vx += bias * (a[0] - b[0]);
+              vy += bias * (a[1] - b[1]);
+            }
+            const scale = .72 / (Math.hypot(vx, vy, 2.8) * (particle.mobility + other.mobility + .001));
+            pairs.push({a: particle, b: other, clearance, fx: vx * scale, fy: vy * scale});
+          }
+        }
       }
     }
-    const key=bx+','+by;
-    if(!bins.has(key))bins.set(key,[]);
-    bins.get(key).push(particle);
+    let column = bins.get(bx);
+    if (!column) { column = new Map(); bins.set(bx, column); }
+    const cell = column.get(by);
+    if (cell) { if (cell.length < MAX_BIN_NEIGHBORS * 2) cell.push(particle); }
+    else column.set(by, [particle]);
   }
-  // Simultaneous, damped relaxation from the true projection on every frame.
-  // A pair entering or leaving the search neighborhood contributes zero force.
-  for(let round=0;round<4;round++){
-    for(const a of particles){a.dx=0;a.dy=0;}
-    for(const {a,b,clearance,fx,fy} of pairs){
-      const push=clearance-Math.hypot(a.p.x-b.p.x,a.p.y-b.p.y);
-      if(push<=0)continue;
-      a.dx+=fx*push*a.mobility;a.dy+=fy*push*a.mobility;
-      b.dx-=fx*push*b.mobility;b.dy-=fy*push*b.mobility;
+
+  // Isolated dots already at their anchors cannot move in any relaxation round.
+  const moving = particles.filter(particle => particle.limit !== undefined);
+  for (let round = 0; round < 4; round++) {
+    for (const a of moving) { a.dx = 0; a.dy = 0; }
+    for (const {a, b, clearance, fx, fy} of pairs) {
+      const dx = a.p.x - b.p.x, dy = a.p.y - b.p.y;
+      if (dx * dx + dy * dy >= clearance * clearance) continue;
+      const push = clearance - Math.hypot(dx, dy);
+      a.dx += fx * push * a.mobility; a.dy += fy * push * a.mobility;
+      b.dx -= fx * push * b.mobility; b.dy -= fy * push * b.mobility;
     }
-    for(const a of particles){
-      const dx=.95*(a.p.x-a.p.anchorX)+a.dx,dy=.95*(a.p.y-a.p.anchorY)+a.dy;
-      const scale=Math.min(1,a.limit/(Math.hypot(dx,dy)||1));
-      a.p.x=a.p.anchorX+dx*scale;
-      a.p.y=a.p.anchorY+dy*scale;
+    for (const a of moving) {
+      const dx = .95 * (a.p.x - a.p.anchorX) + a.dx, dy = .95 * (a.p.y - a.p.anchorY) + a.dy;
+      const scale = Math.min(1, a.limit / (Math.hypot(dx, dy) || 1));
+      a.p.x = a.p.anchorX + dx * scale;
+      a.p.y = a.p.anchorY + dy * scale;
     }
   }
 }

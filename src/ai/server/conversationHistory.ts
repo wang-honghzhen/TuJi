@@ -1,5 +1,24 @@
 import type { AppSnapshot } from '../domain';
 
+/** Fast read-only check so clean restarts skip a full-state transaction when nothing needs compacting. */
+export function needsConversationCompaction(state: AppSnapshot): boolean {
+  const messageIds = new Set(state.messages.map(m => m.id));
+  if (state.events.some(e => e.type === 'message.delta' && messageIds.has(String(e.payload.messageId)))) return true;
+  if (state.steps.some(step => 'inputTokens' in (step as unknown as Record<string, unknown>) || 'outputTokens' in (step as unknown as Record<string, unknown>))) return true;
+  if (state.messages.some(m => m.sequence === undefined || (m.role === 'assistant' && m.stepId === undefined))) {
+    const hasEventForMsg = state.events.some(e => e.type === 'message.completed' || e.type === 'message.delta');
+    if (hasEventForMsg) {
+      for (const m of state.messages) {
+        if (m.role === 'assistant' && m.stepId === undefined && state.events.some(e => (e.type === 'message.completed' || e.type === 'message.delta') && e.payload.messageId === m.id && e.stepId !== undefined)) return true;
+        if (m.sequence === undefined && state.events.some(e => (e.type === 'message.completed' || e.type === 'message.delta') && e.payload.messageId === m.id)) return true;
+      }
+    }
+  }
+  if (state.toolCalls.some(c => c.sequence === undefined && state.events.some(e => ['tool.started', 'tool.completed', 'tool.failed'].includes(e.type) && e.payload.toolCallId === c.id))) return true;
+  if (state.tasks.some(t => t.status === 'completed' && (t.finishedAt === undefined || (t.finishedSequence === undefined && state.events.some(e => e.taskId === t.id && e.type === 'task.completed'))))) return true;
+  return false;
+}
+
 /** Preserve canonical messages and immutable inherited snapshots while retiring duplicate stream fragments. */
 export function compactConversationHistory(state: AppSnapshot): number {
   const events = [...state.events].sort((a, b) => a.globalSeq - b.globalSeq);

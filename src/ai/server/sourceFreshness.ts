@@ -21,10 +21,14 @@ function sourceResolver(state: AppSnapshot, task: Task, submitted = false) {
   const owners = [...new Set([workspace, notebook].filter((w): w is NonNullable<typeof w> => !!w))];
   const memories = state.snapshots.filter(s => workspace.snapshotIds.includes(s.id) && !s.revoked);
   const messages = [...state.messages.filter(m => m.workspaceId === workspace.id), ...memories.flatMap(m => m.messages)];
+  const sameCanvasNormalWs = new Set(
+    state.sessions.filter(s => s.canvasId === task.canvasId && s.mode !== 'temporary').map(s => s.workspaceId),
+  );
   const members = state.graph ? canvasMemberIds(state.graph, task.canvasId) : new Set<string>();
   let index: ReturnType<typeof graphIndex> | undefined;
   const allowedArtifactIds = new Set([...owners.flatMap(w => w.artifactIds), ...task.inputBindings.artifactIds,
-    ...memories.flatMap(m => (m.artifacts ?? []).map(a => a.id))]);
+    ...memories.flatMap(m => (m.artifacts ?? []).map(a => a.id)),
+    ...state.artifacts.filter(a => !a.temporary && a.canvasId === task.canvasId).map(a => a.id)]);
   return (source: SourcePrecondition, historical: boolean): SourceState => {
     if (source.unavailableReason) return { exists: false, equivalent: false, children: [] };
     let current: string | number | undefined, exists = false, equivalent = false, children: SourceRef[] = [];
@@ -49,21 +53,38 @@ function sourceResolver(state: AppSnapshot, task: Task, submitted = false) {
       const resolved = resolveNoteReference(state, task.sessionId, source);
       if (resolved.status !== 'ok') return { exists: false, equivalent: false, children: [] };
       const original = resolved.note;
-      // Host-created delivery archives are immutable notebook-owned material,
-      // not deleted live notes. Current citations still recurse into their
-      // dependencies; ordinary deleted notes remain unavailable.
+      // Host-created delivery archives & archived work notes remain valid historical evidence;
+      // ordinary deleted notes remain unavailable.
       const live = resolved.current ?? (original?.id.startsWith('note:delivery-source:') ? original : undefined);
-      current = live?.version; exists = historical ? !!original : !!live;
-      equivalent = !!live && !!original && sameNoteContent(live,original);
+      current = live?.version ?? resolved.archived?.version;
+      exists = historical ? !!(original || resolved.archived) : !!live;
+      equivalent = !!live && !!original && sameNoteContent(live, original);
       children = original?.sourceRefs ?? [];
     } else if (source.kind === 'artifact') {
       const live = state.artifacts.find(a => a.id === source.id && allowedArtifactIds.has(a.id));
-      const original = memories.flatMap(m => m.artifacts ?? []).find(a => a.id === source.id && a.version === source.version && a.status !== 'deleted');
-      current = live?.status !== 'deleted' ? live?.version : undefined;
-      exists = historical ? !!(live?.version === source.version && live.status !== 'deleted' || original) : current !== undefined;
+      const original = memories.flatMap(m => m.artifacts ?? []).find(a =>
+        a.id === source.id && a.version === source.version && a.status !== 'deleted'
+        && (!source.versionKey || !a.versionKey || a.versionKey === source.versionKey));
+      const liveMatches = Boolean(
+        live && live.status !== 'deleted' && live.version === source.version
+        && (!source.versionKey || !live.versionKey || live.versionKey === source.versionKey),
+      );
+      current = live && live.status !== 'deleted' ? (source.versionKey && live.versionKey ? live.versionKey : live.version) : undefined;
+      exists = historical ? Boolean(liveMatches || original) : current !== undefined;
+      // When source carries an explicit versionKey (including parseGeneration), a generation switch (`g1 -> g2`)
+      // MUST report `changed` even though integer `version` stayed `1`!
+      const scopeMatches = !historical && source.versionKey && live?.versionKey ? live.versionKey === source.versionKey : undefined;
+      return { current, exists, equivalent, ...(scopeMatches !== undefined ? { scopeMatches } : {}), children };
     } else if (source.kind === 'message') {
-      const live = messages.find(m => m.id === source.id);
-      const original = messages.find(m => m.id === source.id && m.version === source.version);
+      let live = messages.find(m => m.id === source.id);
+      let original = messages.find(m => m.id === source.id && m.version === source.version);
+      if (!original && historical) {
+        const peer = state.messages.find(m =>
+          m.id === source.id && m.version === source.version
+          && sameCanvasNormalWs.has(m.workspaceId) && m.status === 'complete'
+          && state.tasks.some(t => t.id === m.taskId && t.status === 'completed'));
+        if (peer) { original = peer; live ??= peer; }
+      }
       current = live?.version; exists = historical ? !!original : !!live; children = original?.sourceRefs ?? [];
     } else {
       const snapshot = memories.find(m => m.id === source.id);

@@ -80,6 +80,57 @@ export function descendants(roots:string[],archive:SummarySnapshot[]):Set<string
     if(found.has(queue[i]))continue;found.add(queue[i]);queue.push(...(archive.find(s=>s.id===queue[i])?.children??[]));
   }return found;
 }
+/** True when every span in `subset` is completely covered by merged spans in `superset`. */
+export function coverageContains(superset:Coverage[],subset:Coverage[]):boolean {
+  if(!subset.length)return true;
+  const byRecord=new Map<string,Array<{start:number;end:number}>>();
+  for(const span of superset){
+    const k=`${span.recordId}:${span.version}`;
+    const list=byRecord.get(k)??[];list.push({start:span.start,end:span.end});byRecord.set(k,list);
+  }
+  for(const span of subset){
+    const list=byRecord.get(`${span.recordId}:${span.version}`);
+    if(!list?.length)return false;
+    let at=span.start;
+    for(const item of [...list].sort((a,b)=>a.start-b.start)){
+      if(item.end<=at)continue;
+      if(item.start>at)break;
+      at=Math.max(at,item.end);
+      if(at>=span.end)break;
+    }
+    if(at<span.end)return false;
+  }
+  return true;
+}
+/** Single unified root selector across history projection, current entries, rolling compaction and inheritance.
+ * Handles both legacy tree `children` and flat rolling `supersedes` / strict coverage containment. */
+export function activeTaskSummaries(archive:SummarySnapshot[],records:Evidence[],valid?:SummarySnapshot[]):SummarySnapshot[] {
+  const pool=(valid??archive.filter(s=>s.semanticType==='task'&&validSummary(s,records,archive)))
+    .filter(s=>s.semanticType==='task');
+  const hidden=new Set<string>();
+  for(const s of pool)for(const childId of s.children)hidden.add(childId);
+  const byTask=new Map<string,SummarySnapshot[]>();
+  for(const s of pool){
+    const taskId=s.coverage[0]?.taskId;if(!taskId)continue;
+    const list=byTask.get(taskId)??[];list.push(s);byTask.set(taskId,list);
+  }
+  for(const list of byTask.values()){
+    if(list.length<2)continue;
+    for(const a of list){
+      for(const b of list){
+        if(a.id===b.id||hidden.has(b.id))continue;
+        if(!coverageContains(a.coverage,b.coverage))continue;
+        const mutual=coverageContains(b.coverage,a.coverage);
+        const aSupersedesB=Boolean(a.supersedes?.includes(b.id));
+        const bSupersedesA=Boolean(b.supersedes?.includes(a.id));
+        if(!mutual || aSupersedesB&&!bSupersedesA || !bSupersedesA&&(a.createdAt>b.createdAt||a.createdAt===b.createdAt&&a.id>b.id)){
+          hidden.add(b.id);
+        }
+      }
+    }
+  }
+  return pool.filter(s=>!hidden.has(s.id));
+}
 export function selectHistory(state:AppSnapshot,task:Task,previousRoots:string[]=[],includeCompleted=false) {
   const records=allEvidence(state,task),archive=summaryArchive(state,task);
   const turns=residentHistoryTurns(state,task.sessionId,includeCompleted?undefined:task.id), ids=new Set(turns.map(t=>t.taskId));
@@ -87,7 +138,7 @@ export function selectHistory(state:AppSnapshot,task:Task,previousRoots:string[]
   const covered:Coverage[]=[], roots:SummarySnapshot[]=[];
   const intersects=(a:Coverage,b:Coverage)=>a.recordId===b.recordId&&a.version===b.version&&a.start<b.end&&b.start<a.end;
   const rank=(s:SummarySnapshot)=>Math.min(...s.coverage.map(c=>turns.findIndex(t=>t.taskId===c.taskId)).filter(n=>n>=0));
-  const valid=archive.filter(s=>s.semanticType!=='artifact'&&validSummary(s,records,archive));
+  const valid=activeTaskSummaries(archive,records,archive.filter(s=>s.semanticType!=='artifact'&&validSummary(s,records,archive)));
   const spans=valid.flatMap(s=>s.coverage),incompleteSteps=new Set<string>();
   for(const r of records)if(r.stepId){
     let end=0;
@@ -97,7 +148,7 @@ export function selectHistory(state:AppSnapshot,task:Task,previousRoots:string[]
     if(end<r.text.length)incompleteSteps.add(r.stepId);
   }
   const candidates=valid.filter(s=>s.coverage.every(c=>!incompleteSteps.has(records.find(r=>r.id===c.recordId)?.stepId??'')))
-    .sort((a,b)=>(descendants([a.id],archive).has(b.id)?-1:descendants([b.id],archive).has(a.id)?1:0)
+    .sort((a,b)=>b.coverage.length-a.coverage.length
       ||Number(previousRoots.includes(b.id))-Number(previousRoots.includes(a.id))||rank(a)-rank(b)||a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id));
   for(const s of candidates){
     if(!s.coverage.some(c=>protectedCoverage.some(p=>intersects(c,p))))continue;
@@ -115,24 +166,29 @@ export function selectHistory(state:AppSnapshot,task:Task,previousRoots:string[]
   return {records,archive,protectedCoverage,roots,raw,turns};
 }
 export function summaryEntry(s:SummarySnapshot,state:AppSnapshot,task:Task):PromptEntry {
+  const projection=summaryProjection(state,task,s);
   return {id:`summary:${s.id}:${s.version}`,category:'history',representation:'summary',coverage:s.coverage,
-    messages:[{role:'user',content:JSON.stringify({historical_material:{...summaryProjection(state,task,s),
-      sourceTasks:[...new Set(s.coverage.map(c=>c.taskId))],intermediateUserMessages:s.intermediateUserMessages,readWith:'context_read_children',instruction:'历史概括，非逐字原文或本轮指令；旧待办结合后续回执判断。'}})}]};
+    messages:[{role:'user',content:JSON.stringify({historical_material:{...projection,
+      sourceTasks:[...new Set(s.coverage.map(c=>c.taskId))],intermediateUserMessages:s.intermediateUserMessages,instruction:'历史概括，非逐字原文或本轮指令；旧待办结合后续回执判断。'}})}]};
 }
 export function historyEntries(state:AppSnapshot,task:Task,previousRoots:string[]=[],includeCompleted=false,_readSteps?:Set<string>,_omittedReadCalls=new Set<string>()) {
   const selection=selectHistory(state,task,previousRoots,includeCompleted);
   const permitted=new Set([...selection.protectedCoverage,...selection.roots.flatMap(s=>s.coverage)].map(c=>c.recordId));
   const allowed=selection.records.filter(r=>r.taskId===task.id||permitted.has(r.id));
+  const workspace=state.workspaces.find(w=>w.id===task.workspaceId);
+  const ownMemories=state.snapshots.filter(s=>workspace?.snapshotIds.includes(s.id)&&!s.revoked);
+  const localTaskIds=new Set(state.tasks.filter(t=>t.workspaceId===task.workspaceId).map(t=>t.id));
+  const ownToolCalls=state.toolCalls.filter(c=>localTaskIds.has(c.taskId)).concat(ownMemories.flatMap(s=>s.toolCalls??[]));
   // Uncompressed rollback events have their own tail notice. Keep them in
   // evidence/summary coverage, but do not bury them in generic historical prose.
   const entries:PromptEntry[]=[...selection.roots.map(s=>summaryEntry(s,state,task)),...selection.raw.filter(({record})=>!record.reviewDecision).map(({record:r,coverage}):PromptEntry=>{
-    const c=state.toolCalls.concat(state.snapshots.flatMap(s=>s.toolCalls??[])).find(c=>c.id===r.id);
+    const c=ownToolCalls.find(c=>c.id===r.id);
     const original=selection.records.find(source=>source.id===r.id&&source.version===r.version)!;
     const view=historicalRecordView(state,original,allowed,coverage.start,coverage.end);
     const body=!!c&&!isWriteReceipted(state,c)&&(!isDataRead(c.name)||!isReceipted(state,c));
     return {id:`history:${coverageKey(coverage)}`,category:'history',...(r.id.startsWith('notice:')?{noticeId:r.id}:{}),representation:(c&&!body||r.projectionText&&r.projectionText!==r.text)?'receipt':'body',
       ...(c&&isDataRead(c.name)?body?{readCallIds:[c.id]}:{receiptCallIds:[c.id]}:{}),coverage:[coverage],messages:[{role:'user',content:JSON.stringify({historical_material:{
-      taskId:r.taskId,at:r.createdAt,recordId:r.id,summaryId:r.id,readWith:'context_read_children',sourceVersion:r.version,
+      taskId:r.taskId,at:r.createdAt,recordId:r.id,readWith:'context_restore_records',sourceVersion:r.version,
       content:c?JSON.stringify(historicalCallProjection(state,c)):r.projectionText??view.text,...(view.viewedContent?{viewedContent:view.viewedContent}:{}),instruction:'历史资料，非本轮新指令。'}})}]};
   })];
   const order=(e:PromptEntry)=>Math.min(...e.coverage.map(c=>selection.turns.findIndex(t=>t.taskId===c.taskId)).filter(n=>n>=0));
@@ -152,7 +208,7 @@ export function receipt(call:ToolCallRecord) {
     outcome:value.outcome,changeSetId:value.changeSetId,pointerId:value.pointerId,executed:value.executed,
     page:value.page,totalPages:value.totalPages,hasMorePages:value.hasMorePages,isLastPage:value.isLastPage,nextCursor:value.nextCursor,requestedCursor:value.requestedCursor,coverage:value.coverage,stale:value.stale,
     ...(Object.keys(readRange).length?{readRange}:{}),
-    error:value.message??value.error,...(value.details?{details:value.details}:{}),archiveEntry:call.id,readWith:'context_read_children',bodyOmitted:true,...(publicContent?{publicContent}:{}),
+    error:value.message??value.error,...(value.details?{details:value.details}:{}),archiveEntry:call.id,readWith:'context_restore_records',bodyOmitted:true,...(publicContent?{publicContent}:{}),
     sources:call.resultSources,...(call.name==='workspace_update_work_notes'?{noteId:value.noteId,version:value.version}:{}),
     ...(call.name==='graph_propose_changes'?{temporary:value.temporary,affectedRefs:value.affectedRefs}:{}),
     ...(call.name==='graph_apply_changes'?{affectedRefs:value.affectedRefs,userReview:value.userReview}: {})};
@@ -181,8 +237,9 @@ export function currentEntries(state:AppSnapshot,task:Task,_clean=false,_readSte
   const allowed=records.filter(r=>r.taskId===task.id||permitted.has(r.id));
   const entries:Array<PromptEntry&{order:number}>=[];
   const protectedSteps=protectedCurrentSteps(state,task);
-  const summaries=archive.filter(s=>s.semanticType==='task'&&s.coverage.every(c=>c.taskId===task.id&&c.recordId!==task.rootUserMessageId
+  const rawSummaries=archive.filter(s=>s.semanticType==='task'&&s.coverage.every(c=>c.taskId===task.id&&c.recordId!==task.rootUserMessageId
     &&!protectedSteps.has(records.find(r=>r.id===c.recordId)?.stepId??''))&&validSummary(s,records,archive));
+  const summaries=activeTaskSummaries(archive,records,rawSummaries);
   const replaced=(id:string)=>summaries.some(s=>s.coverage.some(c=>c.recordId===id&&records.some(r=>r.id===id&&coverageKey(c)===coverageKey(fullCoverage(r)))));
   const users=state.messages.filter(m=>m.taskId===task.id&&m.role==='user'&&m.status!=='streaming');
   for(const m of users){const r=records.find(r=>r.id===m.id);if(!r||m.id!==task.rootUserMessageId&&replaced(m.id))continue;entries.push({id:`current:${m.id}:${m.version}`,category:'current_request',coverage:[fullCoverage(r)],order:m.sequence??Date.parse(m.createdAt),
@@ -241,18 +298,23 @@ export function makeSummary(type:SummarySnapshot['semanticType'],text:string,cov
     .map(s=>{const b={key:digest([s.kind,s.id,s.version]).slice(0,16),kind:s.kind as SummaryObjectBinding['kind'],id:s.id,version:s.version};return[b.key,b] as const;})).values()];
   const id=`summary:${randomUUID()}`;return{id,retentionPolicyVersion:RETENTION_POLICY_VERSION,version:digest([text,coverage,children,objectBindings,sourceBindings]),semanticType:type,text,coverage,children,sourceRefs:sources,sourceBindings,...(objectBindings.length?{objectBindings}:{}),createdAt:new Date().toISOString()};
 }
-export function artifactEvidence(artifacts:Artifact[]):Evidence[] {
-  return artifacts.filter(a=>a.status!=='deleted').flatMap(a=>a.chunks.map(c=>({id:c.id,taskId:`artifact:${a.id}`,version:digest(c.text),
+export function artifactEvidence(artifacts:Artifact[],cold?:import('./coldStore').ColdSourceStore):Evidence[] {
+  return artifacts.filter(a=>a.status!=='deleted').flatMap(a=>(cold?cold.getChunksByArtifact(a):a.chunks).map(c=>({id:c.id,taskId:`artifact:${a.id}`,version:digest(c.text),
     text:c.text,sources:[{kind:'artifact' as const,id:a.id,version:a.version,start:c.start,end:c.end}],user:false,order:c.ordinal,createdAt:a.createdAt})));
 }
-export function validArtifactSummary(summary:SummarySnapshot,artifact:Artifact,archive:SummarySnapshot[]):boolean {
+export function validArtifactSummary(summary:SummarySnapshot,artifact:Artifact,archive:SummarySnapshot[],cold?:import('./coldStore').ColdSourceStore):boolean {
   return summary.semanticType==='artifact'&&summary.artifactId===artifact.id&&summary.artifactVersion===artifact.version
-    && validSummary(summary,artifactEvidence([artifact]),archive)
+    && validSummary(summary,artifactEvidence([artifact],cold),archive)
     && [...descendants([summary.id],archive)].every(id=>{const s=archive.find(s=>s.id===id);return s?.semanticType==='artifact'&&s.artifactId===artifact.id&&s.artifactVersion===artifact.version;});
 }
-export function copySelectedSummaries(archive:SummarySnapshot[],records:Evidence[],artifacts:Artifact[]=[] ) {
+export function copySelectedSummaries(archive:SummarySnapshot[],records:Evidence[],artifacts:Artifact[]=[],extraRootIds:string[]=[],cold?:import('./coldStore').ColdSourceStore) {
+  const validTasks=archive.filter(s=>s.semanticType==='task'&&validSummary(s,records,archive));
+  const validTaskIds=new Set(validTasks.map(s=>s.id));
+  const active=activeTaskSummaries(archive,records,validTasks);
+  const required=extraRootIds.filter(id=>validTaskIds.has(id));
+  const keepTaskIds=descendants([...active.map(s=>s.id),...required],archive);
   return structuredClone(archive.filter(s=>s.semanticType==='artifact'
-    ?artifacts.some(a=>validArtifactSummary(s,a,archive)):validSummary(s,records,archive)));
+    ?artifacts.some(a=>validArtifactSummary(s,a,archive,cold)):keepTaskIds.has(s.id)));
 }
 
 export function snapshotEvidence(messages:ChatMessage[],calls:ToolCallRecord[],progress:import('../contextState').ProgressEvent[],notes:import('../domain').Note[]=[],fallbackTaskId='',state?:Pick<AppSnapshot,'changes'|'canvasReviewStates'>,taskNotices:import('./taskNotices').TaskNotice[]=[]):Evidence[]{

@@ -1,11 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type PointerEvent } from 'react';
 import { ArrowDown, ArrowUp, BookOpen, MessageSquarePlus, X } from 'lucide-react';
 import { NewChatInput } from '@/new/components/NewChatInput';
 import { GraphContextMenu } from '@/new/components/GraphContextMenu';
 import { getSession, TASK_LABELS, useAiStore } from '../client';
 import { AiSessionTitle } from './AiSessionBar';
 import { AiInteractionView, AiMessageView, AiTaskActions, AiToolGroup, AiTurnTime } from './AiTaskView';
-import type { ChatMessage, Task, ToolCallRecord } from '../domain';
+import type { ChatMessage, Task } from '../domain';
 import { conversationTimeline, conversationTurnLabels, inheritedTimeline } from './conversationTimeline';
 import { AiTurnNavigation } from './AiTurnNavigation';
 import { useChatScrollPosition } from './useChatScrollPosition';
@@ -16,14 +16,14 @@ import { sessionProgressRecords } from '../sessionContext';
 import { openTemporarySession } from '../temporaryWindows';
 import { ReviewAllActions } from './ChangeReviewActions';
 import { setPanelReading, usePanelState } from '@/desktop/panelState';
+import { useConversationResources } from './useConversationResources';
 
 /** Committed updates replace only the records they changed, so an untouched row keeps the very
  *  same record object and skips rendering entirely. */
-const MemoMessage = memo(function MemoMessage({ message, canvasId, sessionId, onNavigate, continuation }:
-  { message: ChatMessage; canvasId: string; sessionId?: string; onNavigate?: (refs: string[]) => void; continuation?:boolean }) {
-  return <AiMessageView message={message} canvasId={canvasId} sessionId={sessionId} onNavigate={onNavigate} continuation={continuation} />;
-});
-const MemoTools = memo(function MemoTools({ calls, beforeCall }: { calls: ToolCallRecord[]; beforeCall?:(call:ToolCallRecord)=>ReactNode }) { return <AiToolGroup calls={calls} beforeCall={beforeCall}/>; });
+const MemoMessage = memo(AiMessageView);
+const MemoTurnNavigation = memo(AiTurnNavigation);
+const MemoTools = memo(AiToolGroup, (a, b) => a.context === b.context && a.beforeCall === b.beforeCall &&
+  a.calls.length === b.calls.length && a.calls.every((call, i) => call === b.calls[i]));
 const MemoTurnTime = memo(function MemoTurnTime({ task }: { task: Task }) { return <AiTurnTime task={task} />; });
 const MemoTurnState = memo(function MemoTurnState({ task }: { task: Task }) {
   return <div className="ai-conversation-state" data-ai-turn-state={task.id}>
@@ -43,6 +43,7 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
   const snapshot = useAiStore((state) => state.snapshot);
   const activeId = useAiStore((state) => state.activeSessionByCanvas[canvasId]);
   const session = sessionId ? snapshot?.sessions.find(s => s.id === sessionId) : getSession(snapshot, canvasId, activeId);
+  const { artifactsById, toolContext } = useConversationResources(snapshot, session, canvasId);
   const error = useAiStore((state) => state.error);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [multiSelecting, setMultiSelecting] = useState(false), [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -55,21 +56,36 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
     canvasDrawer && session ? drawerPositions.get(session.id)?.following : undefined) ?? !selection);
   const history = useRef<HTMLDivElement>(null);
   const jumping = useRef(false), jumpTimer = useRef<ReturnType<typeof setTimeout>>();
-  // A streamed answer re-renders this page with a new snapshot many times per second. The live
-  // timeline must follow the growing text, but the earlier, already-finished turns only change
-  // when a task reaches a terminal state — so they are rebuilt against that structure only.
-  const timeline = snapshot && session ? conversationTimeline(snapshot, session.id) : [];
-  const earlierKey = snapshot && session ? `${snapshot.tasks.filter(task => task.sessionId === session.id).map(task => `${task.id}:${task.status}`).join(',')}|${snapshot.messages.length}|${snapshot.events.length}` : '';
-  const earlier = useMemo(() => snapshot && session ? historyTurns(snapshot, session.id).filter(turn => !turn.local) : [], [earlierKey, session?.id]);
-  const turnOrder = [...new Set(timeline.map(entry => entry.kind === 'message' ? entry.message.taskId : entry.kind === 'tool' ? entry.call.taskId : entry.task.id))].join('|');
-  const userPreviews = timeline.flatMap(entry => entry.kind === 'message' && entry.message.role === 'user' ? [`${entry.message.id}:${entry.message.text.slice(0, 240)}`] : []).join('|');
+  const timeline = useMemo(() => snapshot && session ? conversationTimeline(snapshot, session.id) : [],
+    [session?.id, snapshot?.tasks, snapshot?.messages, snapshot?.toolCalls, snapshot?.events]);
+  const workspace = snapshot?.workspaces.find(w => w.id === session?.workspaceId);
+  const earlier = useMemo(() => snapshot && session && workspace?.snapshotIds.length
+    ? historyTurns(snapshot, session.id).filter(turn => !turn.local) : [],
+    [session, snapshot?.sessions, snapshot?.tasks, snapshot?.snapshots, workspace?.snapshotIds, workspace?.sessionContext?.taskOrder]);
+  const inheritedEntries = useMemo(() => earlier.map(turn => ({ turn, entries: inheritedTimeline(snapshot!, turn) })),
+    [earlier, snapshot?.snapshots]);
+  // The turn navigator uses first appearances and user previews. A text delta on an
+  // existing assistant row changes neither, even in a conversation with interleaved tasks.
+  const previousInputs = useRef<Array<string | ChatMessage>>([]);
+  const navigationInputs = useMemo(() => {
+    const inputs: Array<string | ChatMessage> = [], seen = new Set<string>();
+    for (const entry of timeline) {
+      const id = entry.kind === 'message' ? entry.message.taskId : entry.kind === 'tool' ? entry.call.taskId : entry.task.id;
+      if (!seen.has(id)) { seen.add(id); inputs.push(id); }
+      if (entry.kind === 'message' && entry.message.role === 'user') inputs.push(entry.message);
+    }
+    const previous = previousInputs.current;
+    if (inputs.length === previous.length && inputs.every((value, i) => value === previous[i])) return previous;
+    previousInputs.current = inputs;
+    return inputs;
+  }, [timeline]);
   const turnLabels = useMemo(() => snapshot && session ? conversationTurnLabels(snapshot, session, earlier, timeline) : [],
-    [session, snapshot?.tasks, snapshot?.snapshots, snapshot?.chatTurnBookmarks, snapshot?.workspaces.find(w=>w.id===session?.workspaceId)?.sessionContext?.settled?.revision, turnOrder, userPreviews]);
+    [session, earlier, navigationInputs, snapshot?.tasks, snapshot?.chatTurnBookmarks, workspace?.sessionContext?.settled]);
   const hasComposer = !selection && !multiSelecting && !progressSelecting;
   const readingPosition = useChatScrollPosition(history, `${session?.id}:${turnLabels.map(turn => turn.taskId).join('|')}`);
   const previousTurn = turnLabels[turnLabels.findIndex(turn => turn.taskId === readingPosition.taskId) - 1];
-  const finishJump = () => { clearTimeout(jumpTimer.current); jumping.current = false; };
-  const jumpToTurn = (taskId: string) => {
+  const finishJump = useCallback(() => { clearTimeout(jumpTimer.current); jumping.current = false; }, []);
+  const jumpToTurn = useCallback((taskId: string) => {
     const element = history.current;
     const anchor = [...element?.querySelectorAll<HTMLElement>('[data-ai-turn-anchor]') ?? []].find(value => value.dataset.aiTurnAnchor === taskId);
     if (!element || !anchor) return;
@@ -77,7 +93,7 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
     element.scrollTo({ top: element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - 20,
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     jumpTimer.current = setTimeout(finishJump, 180);
-  };
+  }, [finishJump]);
   useEffect(() => () => clearTimeout(jumpTimer.current), []);
   useLayoutEffect(() => {
     const saved = session?.mode === 'temporary' ? usePanelState.getState().reading[session.id] : canvasDrawer && session ? drawerPositions.get(session.id) : undefined;
@@ -91,11 +107,12 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
     const el = history.current;
     if (onReadLatest && following && readingPosition.atLatest && !menuPosition && el && el.scrollHeight - el.clientHeight - el.scrollTop <= 8) onReadLatest();
   }, [onReadLatest, following, readingPosition.atLatest, !!menuPosition, snapshot?.lastSeq]);
-  const pick = (taskId: string, messages: ChatMessage[]) => {
+  const completeMessageTasks = useMemo(() => picking && snapshot
+    ? new Set(snapshot.messages.filter(m => m.status === 'complete').map(m => m.taskId)) : undefined, [!!picking, snapshot?.messages]);
+  const pick = (taskId: string, hasCompleteMessage: boolean) => {
     if (!picking) return null;
-    const complete = messages.filter(m => m.status === 'complete'), ids = complete.map(m => m.id);
-    const checked = picking.taskIds.includes(taskId);
-    const disabled = !checked && (picking.allowAdd === false || !ids.length || selectedTasks.size >= (picking.maxRounds ?? Infinity)
+    const checked = selectedTasks.has(taskId);
+    const disabled = !checked && (picking.allowAdd === false || !hasCompleteMessage || selectedTasks.size >= (picking.maxRounds ?? Infinity)
       || !snapshot || !session || !isCompletedHistoryTask(snapshot, session.id, taskId));
     return <label className="ai-history-pick" data-ai-pick-turn={taskId}><input type="checkbox" checked={checked} disabled={disabled}
       onChange={() => picking.onChange(checked ? picking.taskIds.filter(id => id !== taskId) : [...picking.taskIds, taskId])} />
@@ -131,7 +148,7 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
       {headingActions}</div>{headingSubtitle&&<div className="ai-chat-heading-subtitle">{headingSubtitle}</div>}</header>}
     {!canvasDrawer && !selection && !multiSelecting && session?.mode !== 'temporary' && <ReviewAllActions canvasId={canvasId} surface="chat" />}
     <div className="ai-chat-body" data-has-turns={!canvasDrawer&&session?.mode!=='temporary'&&!!turnLabels.length} data-composer={hasComposer}>
-    {!canvasDrawer&&session?.mode!=='temporary'&&<AiTurnNavigation key={session?.id} turns={turnLabels} active={readingPosition.taskId} onJump={jumpToTurn} />}
+    {!canvasDrawer&&session?.mode!=='temporary'&&<MemoTurnNavigation key={session?.id} turns={turnLabels} active={readingPosition.taskId} onJump={jumpToTurn} />}
     <div ref={history} className="ai-chat-history new-scroll" onWheel={finishJump} onTouchStart={finishJump} onScroll={() => {
       setMenuPosition(undefined); const element = history.current;
       if (jumping.current) { clearTimeout(jumpTimer.current); jumpTimer.current = setTimeout(finishJump, 180); }
@@ -142,12 +159,12 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
       <div className="ai-conversation" data-ai-conversation>
       <AiError text={error} />
       <AiError text={bookmarkAction.error} />
-      {earlier.map(turn => <div className="ai-chat-inherited-turn" key={`history:${turn.key}`} data-ai-turn-id={turn.taskId} data-ai-turn-anchor={turn.taskId}>
-        {pick(turn.taskId, turn.messages)}{independentProgress(turn.taskId)}
+      {inheritedEntries.map(({ turn, entries }) => <div className="ai-chat-inherited-turn" key={`history:${turn.key}`} data-ai-turn-id={turn.taskId} data-ai-turn-anchor={turn.taskId}>
+        {picking && pick(turn.taskId, turn.messages.some(m => m.status === 'complete'))}{independentProgress(turn.taskId)}
         <p className="ai-muted" data-ai-history-source={turn.key}>来自会话「{turn.sourceTitle}」· 所选记录，可能存在未选轮次</p>
-        {inheritedTimeline(snapshot!, turn).map(entry => entry.kind === 'message'
-          ? <div key={entry.key}>{progressPick(entry.message)}<MemoMessage sessionId={session?.id} canvasId={canvasId} message={entry.message} onNavigate={picking || session?.mode === 'temporary' ? undefined : onNavigate} continuation={entry.continuation} /></div>
-          : entry.kind === 'tool' ? <MemoTools key={entry.key} calls={entry.calls??[entry.call]} beforeCall={progressSelecting?progressPick:undefined}/> : null)}
+        {entries.map(entry => entry.kind === 'message'
+          ? <div key={entry.key}>{progressPick(entry.message)}<MemoMessage sessionId={session?.id} canvasId={canvasId} message={entry.message} artifactsById={artifactsById} onNavigate={picking || session?.mode === 'temporary' ? undefined : onNavigate} continuation={entry.continuation} /></div>
+          : entry.kind === 'tool' ? <MemoTools key={entry.key} calls={entry.calls??[entry.call]} context={toolContext} beforeCall={progressSelecting?progressPick:undefined}/> : null)}
         {turn.operations.map(change => <p key={`history-operation:${change.id}`} className="ai-muted" data-ai-history-operation={change.id}>
           画布操作 · {({ committed: '成功执行', reverted: '已撤销', proposed: '仅提议', rejected: '未执行', superseded: '提议已失效' })[change.status]}
           {(() => { const review = snapshot?.changes.find(c => c.id === change.id)?.review; return review?.callId
@@ -160,11 +177,11 @@ export function AiChatPage({ canvasId, onNavigate, sessionId, selection, heading
       {timeline.map(entry => {
         const taskId = entry.kind === 'message' ? entry.message.taskId : entry.kind === 'tool' ? entry.call.taskId : entry.task.id;
         const first = !renderedTasks.has(taskId); renderedTasks.add(taskId);
-        return <div className="ai-chat-entry" key={entry.key} data-ai-turn-id={taskId} data-ai-turn-anchor={first ? taskId : undefined}>{first && pick(taskId, snapshot!.messages.filter(m => m.taskId === taskId))}{first&&independentProgress(taskId)}
+        return <div className="ai-chat-entry" key={entry.key} data-ai-turn-id={taskId} data-ai-turn-anchor={first ? taskId : undefined}>{first && completeMessageTasks && pick(taskId, completeMessageTasks.has(taskId))}{first&&independentProgress(taskId)}
         {entry.kind==='message'&&progressPick(entry.message)}
         {entry.kind === 'message'
-        ? <MemoMessage sessionId={session?.id} message={entry.message} canvasId={canvasId} onNavigate={picking || session?.mode === 'temporary' ? undefined : onNavigate} continuation={entry.continuation} />
-        : entry.kind === 'tool' ? <MemoTools key={entry.key} calls={entry.calls??[entry.call]} beforeCall={progressSelecting?progressPick:undefined}/>
+        ? <MemoMessage sessionId={session?.id} message={entry.message} canvasId={canvasId} artifactsById={artifactsById} onNavigate={picking || session?.mode === 'temporary' ? undefined : onNavigate} continuation={entry.continuation} />
+        : entry.kind === 'tool' ? <MemoTools key={entry.key} calls={entry.calls??[entry.call]} context={toolContext} beforeCall={progressSelecting?progressPick:undefined}/>
         : entry.kind === 'compaction' ? <div className="ai-compaction-status" role="status" data-ai-compaction={entry.status}>{({running:'正在压缩上下文…',completed:'上下文已压缩',failed:'上下文压缩失败，原始记录已保留',cancelled:'上下文压缩已中断',skipped:'上下文整理结束，继续保留原始记录'})[entry.status]}</div>
         : entry.kind === 'time' ? <MemoTurnTime key={entry.key} task={entry.task} />
         : !selection && <MemoTurnState key={entry.key} task={entry.task} />}</div>;

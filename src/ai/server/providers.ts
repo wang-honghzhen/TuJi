@@ -1,6 +1,6 @@
 import { estimateTokens } from '../tokens';
 import { CONTEXT_PRESETS, contextCapacity, type ContextPresetTokens } from '../contextCapacity';
-import { officialDeepSeek } from '../webAccess';
+import { officialDeepSeek, officialOpenAI } from '../webAccess';
 /** Stateless model transports. Credentials are accepted only for the current call.
  * Protocol references: https://developers.openai.com/api/docs/guides/function-calling
  * https://developers.openai.com/api/docs/guides/streaming-responses
@@ -56,7 +56,7 @@ export interface ToolDefinition {
   parameters: Record<string, unknown>;
   strict?: boolean;
 }
-export interface ModelRequest { messages: ModelMessage[]; tools: ToolDefinition[] }
+export interface ModelRequest { messages: ModelMessage[]; tools: ToolDefinition[]; promptCacheKey?: string; toolChoice?: 'none' }
 export interface ModelResponse {
   transport?: { requestBytes: number; imageTransportBytes: number; estimatedImageTokens: number };
   text: string;
@@ -88,9 +88,10 @@ export class ProviderError extends Error {
   readonly providerCode?: string;
   readonly requestId?: string;
   readonly parameter?: string;
+  readonly preRequest?: boolean;
   constructor(code: ProviderErrorCode, message: string, details: {
     status?: number; retryable?: boolean; retryAfterMs?: number;
-    providerCode?: string; requestId?: string; parameter?: string;
+    providerCode?: string; requestId?: string; parameter?: string; preRequest?: boolean;
   } = {}) {
     super(message);
     this.code = code;
@@ -100,6 +101,7 @@ export class ProviderError extends Error {
     this.providerCode = details.providerCode;
     this.requestId = details.requestId;
     this.parameter = details.parameter;
+    this.preRequest = details.preRequest;
   }
   toJSON() {
     return { code: this.code, message: this.message, status: this.status,
@@ -141,20 +143,20 @@ export function validateProviderConfig(config: ProviderConfig): void {
     || (config.idleTimeoutMs !== undefined && !integer(config.idleTimeoutMs, 1, 900_000))
     || (config.maxResponseBytes !== undefined && !integer(config.maxResponseBytes, 1024, 64 * 1024 * 1024))
     || (config.chatTokenLimit !== undefined && !['max_tokens', 'max_completion_tokens'].includes(config.chatTokenLimit))) {
-    throw new ProviderError('invalid_config', '请检查模型、协议、上下文上限和输出上限配置。');
+    throw new ProviderError('invalid_config', '请检查模型、协议、上下文上限和输出上限配置。', { preRequest: true });
   }
   try {
     const url = new URL(config.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
   } catch {
-    throw new ProviderError('invalid_config', '提供方地址必须是 HTTP(S) 地址，且不含用户名、密码、查询参数或片段。');
+    throw new ProviderError('invalid_config', '提供方地址必须是 HTTP(S) 地址，且不含用户名、密码、查询参数或片段。', { preRequest: true });
   }
 }
 
-function validateArguments(value: unknown, retryable = false): string {
-  if (typeof value !== 'string') throw new ProviderError('tool_arguments', '工具参数必须是完整的 JSON 对象。', { retryable });
+function validateArguments(value: unknown, retryable = false, preRequest = false): string {
+  if (typeof value !== 'string') throw new ProviderError('tool_arguments', '工具参数必须是完整的 JSON 对象。', { retryable, preRequest });
   try { if (!record(JSON.parse(value))) throw new Error(); }
-  catch { throw new ProviderError('tool_arguments', '工具参数不是完整的 JSON 对象，未执行该调用。', { retryable }); }
+  catch { throw new ProviderError('tool_arguments', '工具参数不是完整的 JSON 对象，未执行该调用。', { retryable, preRequest }); }
   return value;
 }
 
@@ -167,11 +169,13 @@ function sameToolCall(item: ModelToolCall, call: ModelToolCall | undefined): boo
 }
 
 function validateRequest(request: ModelRequest, config: ProviderConfig): void {
-  const invalid = () => new ProviderError('invalid_request', '提示词或工具调用历史不完整，请重新构建上下文。');
+  const invalid = () => new ProviderError('invalid_request', '提示词或工具调用历史不完整，请重新构建上下文。', { preRequest: true });
   if (!request || !Array.isArray(request.messages) || !request.messages.length || !Array.isArray(request.tools)) throw invalid();
-  if (request.tools.length && !config.supportsTools) throw new ProviderError('invalid_config', '当前模型配置未开启工具调用能力。');
+  if (request.promptCacheKey !== undefined && (typeof request.promptCacheKey !== 'string' || !request.promptCacheKey.trim() || request.promptCacheKey.length > 128 || /[\r\n]/.test(request.promptCacheKey))) throw invalid();
+  if (request.toolChoice !== undefined && request.toolChoice !== 'none') throw invalid();
+  if (request.tools.length && !config.supportsTools) throw new ProviderError('invalid_config', '当前模型配置未开启工具调用能力。', { preRequest: true });
   if (request.tools.length && config.toolCallProtocol && config.toolCallProtocol !== config.protocol) {
-    throw new ProviderError('invalid_config', '当前模型的工具调用需要使用配置指定的协议。');
+    throw new ProviderError('invalid_config', '当前模型的工具调用需要使用配置指定的协议。', { preRequest: true });
   }
   const names = new Set<string>();
   for (const tool of request.tools) {
@@ -194,7 +198,7 @@ function validateRequest(request: ModelRequest, config: ProviderConfig): void {
       if (message.toolCalls?.length && message.role !== 'assistant') throw invalid();
       for (const call of message.toolCalls ?? []) {
         if (!call || typeof call.id !== 'string' || !call.id || allIds.has(call.id) || !toolName.test(call.name)) throw invalid();
-        validateArguments(call.arguments);
+        validateArguments(call.arguments, false, true);
         allIds.add(call.id); pending.add(call.id);
       }
       if (message.responseItems !== undefined) {
@@ -227,6 +231,8 @@ function makeBody(config: ProviderConfig, request: ModelRequest, urls?:Map<strin
   const common: JsonObject = { model: config.model, stream: config.stream !== false, store: false };
   const deepseek = config.apiFamily === 'deepseek';
   if (deepseek) delete common.store;
+  if (request.promptCacheKey && officialOpenAI(config)) common.prompt_cache_key = request.promptCacheKey;
+  if (request.toolChoice === 'none' && request.tools.length && officialOpenAI(config)) common.tool_choice = 'none';
   if (config.protocol === 'chat-completions') {
     if (deepseek) {
       common.thinking = { type: config.thinkingEffort === 'none' ? 'disabled' : 'enabled' };
@@ -263,7 +269,7 @@ function makeBody(config: ProviderConfig, request: ModelRequest, urls?:Map<strin
 export function imageTokens(images:ReadonlyArray<import('../attachments').ImageAssetRef> = []):number {
   return images.reduce((n,i)=>n+1024+256*Math.ceil(i.width/512)*Math.ceil(i.height/512),0);
 }
-export function requestTokens(config:ProviderConfig,request:{messages:ReadonlyArray<Pick<ModelMessage,'role'|'content'|'toolCalls'|'toolCallId'|'images'>>;tools:ToolDefinition[]}):number {
+export function requestTokens(config:ProviderConfig,request:{messages:ReadonlyArray<Pick<ModelMessage,'role'|'content'|'toolCalls'|'toolCallId'|'images'>>;tools:ToolDefinition[];promptCacheKey?:string;toolChoice?:'none'}):number {
   return estimateTokens(serializeRequest(config,request as ModelRequest))+imageTokens(request.messages.flatMap(m=>m.images??[]));
 }
 
@@ -292,7 +298,7 @@ function httpError(status: number, body: unknown, headers: Headers, credential: 
   const error = record(body) && record(body.error) ? body.error : record(body) ? body : {};
   const providerCode = safeIdentifier(error.code ?? error.type, credential);
   const details = { status, providerCode, requestId: safeIdentifier(headers.get('x-request-id'), credential),
-    retryAfterMs: parseRetryAfter(headers.get('retry-after')), parameter: safeIdentifier(error.param, credential) };
+    retryAfterMs: parseRetryAfter(headers.get('retry-after')), parameter: safeIdentifier(error.param, credential), preRequest: false };
   if (status === 401 || status === 403) return new ProviderError('authentication', '提供方认证失败，请检查凭据和访问权限。', details);
   if (status === 429) return new ProviderError('rate_limit', '提供方暂时限制请求，或账户额度不足。', { ...details, retryable: providerCode !== 'insufficient_quota' });
   if (status >= 500) return new ProviderError('server', '模型提供方暂时不可用。', { ...details, retryable: true });
@@ -463,11 +469,11 @@ async function readLimited(body: ReadableStream<Uint8Array> | null, pulse: () =>
 
 async function emitDelta(options: CallModelOptions, delta: string): Promise<void> {
   if (!delta) return;
-  if (options.signal?.aborted) throw new ProviderError('aborted', '调用已停止。');
+  if (options.signal?.aborted) throw new ProviderError('aborted', '调用已停止。', { preRequest: false });
   let abortListener: (() => void) | undefined;
   try {
     await Promise.race([Promise.resolve().then(() => options.onDelta?.(delta)), new Promise<never>((_, reject) => {
-      abortListener = () => reject(new ProviderError('aborted', '调用已停止。'));
+      abortListener = () => reject(new ProviderError('aborted', '调用已停止。', { preRequest: false }));
       options.signal?.addEventListener('abort', abortListener, { once: true });
     })]);
   } catch (error) {
@@ -590,18 +596,18 @@ async function consumeChat(body: ReadableStream<Uint8Array>, request: ModelReque
  */
 export async function callModel(config: ProviderConfig, credential: string, request: ModelRequest, options: CallModelOptions = {}): Promise<ModelResponse> {
   validateProviderConfig(config); validateRequest(request, config);
-  if (typeof credential !== 'string' || !credential.trim() || /[\r\n]/.test(credential)) throw new ProviderError('authentication', '请先为提供方设置调用凭据。');
+  if (typeof credential !== 'string' || !credential.trim() || /[\r\n]/.test(credential)) throw new ProviderError('authentication', '请先为提供方设置调用凭据。', { preRequest: true });
   let payload: string;
   const images=request.messages.flatMap(m=>m.images??[]),urls=new Map<string,string>();
   if(images.length){
-    if(!options.resolveImage)throw new ProviderError('invalid_config','请求中的图片缺少图像加载器。');
+    if(!options.resolveImage)throw new ProviderError('invalid_config','请求中的图片缺少图像加载器。', { preRequest: true });
     for(const image of images)if(!urls.has(image.assetId))urls.set(image.assetId,await options.resolveImage(image));
   }
-  try { payload = JSON.stringify(makeBody(config, request,urls)); } catch { throw new ProviderError('invalid_request', '提示词或工具定义无法序列化。'); }
+  try { payload = JSON.stringify(makeBody(config, request,urls)); } catch { throw new ProviderError('invalid_request', '提示词或工具定义无法序列化。', { preRequest: true }); }
   const controller = new AbortController();
   let timeout = false; let externallyAborted = false;
   const abort = () => { externallyAborted = true; controller.abort(); };
-  if (options.signal?.aborted) throw new ProviderError('aborted', '调用已停止。');
+  if (options.signal?.aborted) throw new ProviderError('aborted', '调用已停止。', { preRequest: true });
   options.signal?.addEventListener('abort', abort, { once: true });
   const expire = () => { timeout = true; controller.abort(); };
   const overallTimer = setTimeout(expire, config.timeoutMs ?? 120_000);
@@ -637,8 +643,8 @@ export async function callModel(config: ProviderConfig, credential: string, requ
     if(images.length)result.transport={requestBytes:Buffer.byteLength(payload),imageTransportBytes:images.reduce((n,i)=>n+Buffer.byteLength(urls.get(i.assetId)!),0),estimatedImageTokens:imageTokens(images)};
     return result;
   } catch (error) {
-    if (externallyAborted) throw new ProviderError('aborted', '调用已停止。');
-    if (timeout) throw new ProviderError('timeout', '模型调用超时，可从已提交的任务记录继续。', { retryable: true });
+    if (externallyAborted) throw new ProviderError('aborted', '调用已停止。', { preRequest: false });
+    if (timeout) throw new ProviderError('timeout', '模型调用超时，可从已提交的任务记录继续。', { retryable: true, preRequest: false });
     if (error instanceof ProviderError) throw error;
     // Never surface fetch errors: they can include the request URL or provider payload.
     throw new ProviderError('network', '模型连接中断，请检查提供方连接。', { retryable: true });

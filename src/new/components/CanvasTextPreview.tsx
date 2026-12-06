@@ -81,11 +81,16 @@ export function CanvasTextPreview({ children, zoom, textRole, fontSize, lineHeig
       const presentation = canvasTextVisibility(textRole, zoom, measured.width, measured.height, fontSize, lineHeight, visible.current);
       visible.current = presentation.visible;
       const hidden = !editing && (!presentation.visible || measured.mode === 'hidden');
-      root.dataset.textLod = hidden ? 'hidden' : 'visible';
-      root.dataset.textOverflow = String(measured.truncated || hidden || presentation.opacity < .99);
-      root.dataset.textDisplay = editing ? 'editing' : hidden ? 'hidden' : measured.mode;
-      root.style.opacity = String(editing ? 1 : presentation.opacity);
-      source.style.visibility = hidden ? 'hidden' : 'visible';
+      const nextLod = hidden ? 'hidden' : 'visible';
+      const nextOverflow = String(measured.truncated || hidden || presentation.opacity < .99);
+      const nextDisplay = editing ? 'editing' : hidden ? 'hidden' : measured.mode;
+      const nextOpacity = String(editing ? 1 : presentation.opacity);
+      const nextVis = hidden ? 'hidden' : 'visible';
+      if (root.dataset.textLod !== nextLod) root.dataset.textLod = nextLod;
+      if (root.dataset.textOverflow !== nextOverflow) root.dataset.textOverflow = nextOverflow;
+      if (root.dataset.textDisplay !== nextDisplay) root.dataset.textDisplay = nextDisplay;
+      if (root.style.opacity !== nextOpacity) root.style.opacity = nextOpacity;
+      if (source.style.visibility !== nextVis) source.style.visibility = nextVis;
     };
     updateVisibility.current = applyVisibility;
     const unclamp = () => {

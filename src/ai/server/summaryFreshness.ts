@@ -123,9 +123,9 @@ export function summarySourceEvidence(state:AppSnapshot,task:Task,stage:ContextS
         const chain=[summary.id,source.id,...(target.id===source.id?[]:[target.id])].map(encode).join('←');
         facts.push({key:`summary-source:${canvasKey([summary.id,source,target])}`,state:change,callIds:[],kind:'摘要依据变动',
           labels:[chain+(change.state==='unavailable'?'·不可用':'')],
-          detail:target.kind==='note'?'context_read_children核对笔记':target.kind==='artifact'?'workspace_read_artifact核对资料':
+          detail:target.kind==='note'?'workspace_read_work_note核对笔记':target.kind==='artifact'?'workspace_read_artifact核对资料':
             target.kind==='document'?'graph_read_subgraph/graph_read_directory核对范围':
-            ['node','edge'].includes(target.kind)?'graph_read核对来源':'context_read_children核对来源'});
+            ['node','edge'].includes(target.kind)?'graph_read核对来源':'context_restore_records核对来源'});
       }
     }
   }

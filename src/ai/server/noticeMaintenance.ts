@@ -19,7 +19,12 @@ export interface NoticeState {
   availableTokens?:number; resourceBytes?:number;
   maintenance?: { before:number; after:number; targetReached:boolean; relaxedReads:number; builds:number; elapsedMs:number; reason:string };
 }
-export const noticeThreshold=(capacity:number)=>Math.max(1,Math.min(Math.floor(capacity*AUTO_CONTEXT.noticeShare),AUTO_CONTEXT.noticeMaxTokens));
+export const noticeThreshold=(capacity:number,prefixTokens=0)=>{
+  const base=Math.max(1,Math.min(Math.floor(capacity*AUTO_CONTEXT.noticeShare),AUTO_CONTEXT.noticeMaxTokens));
+  if(prefixTokens<=0)return base;
+  const cap=Math.max(base,Math.floor(capacity*AUTO_CONTEXT.noticeMaxShare));
+  return Math.max(base,Math.min(Math.floor(prefixTokens*AUTO_CONTEXT.noticePrefixShare),cap));
+};
 
 /** Caller-owned results for one synchronous candidate only; never persist or reuse
  * across graph edits, retention changes, awaits, or separate prompt builds. */
@@ -63,14 +68,16 @@ export function captureNoticeState(state:AppSnapshot,task:Task,stage:ContextStag
   tokens+=Math.max(0,noticeTokens);
   facts.sort((a,b)=>a.key.localeCompare(b.key));
   const protection=contextProtection(state,task),ids=[...receiptFamily(state,facts.flatMap(f=>f.callIds))].sort();
-  const threshold=noticeThreshold(inputCapacity(state));
+  // Size the notice threshold from the non-notice prefix so growing notices never raise their own trigger.
+  const prefixTokens=requestSize===undefined?0:Math.max(0,requestSize-tokens);
+  const threshold=noticeThreshold(inputCapacity(state),prefixTokens);
   let resourceBytes=0;
   if(facts.length){let reads;try{reads=planFrozenReads(state,task,stage).reads;}catch{reads=[...state.workspaces.find(w=>w.id===task.workspaceId)?.frozenReads??[],...stage.frozenReadDrafts??[]];}
     resourceBytes=reads.filter(r=>r.expiresAt>Date.now()).reduce((n,r)=>n+Buffer.byteLength(JSON.stringify(r)),0);}
   return {tokens,threshold,target:Math.floor(threshold*AUTO_CONTEXT.noticeTargetShare),facts,resourceBytes,
     // Keep a signed deficit: a request can become safe while still above the
     // refill target, and clamping both states to zero would hide that release.
-    availableTokens:requestSize===undefined?undefined:Math.floor(inputCapacity(state)*.65)-requestSize,
+    availableTokens:requestSize===undefined?undefined:Math.floor(inputCapacity(state)*AUTO_CONTEXT.target)-requestSize,
     // Resource consumption is a directional retry condition, not a source change.
     // The version tag gives persisted pre-fix attempts one fresh evaluation.
     signature:digest(['notice-retry-v3',timelineNotices.map(e=>[e.id,e.contentSignature]),[inputCapacity(state),task.modelSelection],facts.map(({kind:_kind,labels:_labels,...fact})=>fact),ids.map(id=>[id,protection.protectedCalls.has(id),[...new Set(protection.hardReasons[id]??[])].sort()]),

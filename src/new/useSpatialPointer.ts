@@ -13,43 +13,54 @@ export interface SpatialEditActions {
 }
 export interface LinkHandle { end: 'create' | 'source' | 'target'; owner: string; fixedId: string; fixed: Point; at: Point }
 interface Contact {
-  start: Point; last: Point; id: string | null; button: number; moved: boolean; toggle: boolean;
+  start: Point; last: Point; id: string | null; button: number; moved: boolean; toggle: boolean; shift: boolean;
   mode: 'pan' | 'orbit' | 'block' | 'link'; editing: boolean; handle?: LinkHandle; directed: boolean;
 }
 interface Props extends SpatialEditActions {
   observeOnly?: boolean;
   moveBlocks?: boolean;
+  /** Disable camera panning (used in locked-center rolling globe mode so right-click is menu-only and left-drag always rolls). */
+  disablePan?: boolean;
+  canMoveBlock?: (id: string) => boolean;
+  setDragging: (dragging: boolean) => void;
   surface: RefObject<SVGSVGElement>;
   projection: ReturnType<typeof createSpatialProjection>;
   blocks: ReadonlyMap<string, RenderBlock>;
   menuRegionAt?: (point: Point) => RenderBlock | undefined;
+  resolveEdgeHit?: (point: Point, id: string) => string;
+  resolveCanvasHit?: (point: Point) => { id: string; edge: boolean } | undefined;
   heightOf: (id: string) => number;
   handles: readonly LinkHandle[];
   pan: (dx: number, dy: number) => void;
-  orbit: (dx: number, dy: number, pivotId?: string | null) => void;
+  orbit: (dx: number, dy: number, pivotId?: string | null, startScreen?: Point) => void;
   pinch: (center: Point, ratio: number, dx: number, dy: number) => void;
   onSelect: (id: string | null, toggle?: boolean, client?: Point, altKey?: boolean) => void;
+  onShiftFocus?: (id: string, client: Point) => void;
   onHoverEdge: (id: string | null) => void;
   onHoverObject: (id: string | null, event: PointerEvent) => void;
   onLeaveObject: () => void;
 }
 const clientPoint = (event: { clientX: number; clientY: number }) => ({ x: event.clientX, y: event.clientY });
 
-export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, heightOf, handles, pan, orbit, pinch, observeOnly, moveBlocks = true,
-  onBeginMove, onMoveBlock, onMenu, onConnect, onReconnect, onSelect, onHoverEdge, onHoverObject, onLeaveObject }: Props) {
+export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, resolveEdgeHit, resolveCanvasHit, heightOf, handles, pan, orbit, pinch, observeOnly,
+  moveBlocks = true, disablePan = false, canMoveBlock, setDragging,
+  onBeginMove, onMoveBlock, onMenu, onConnect, onReconnect, onSelect, onShiftFocus, onHoverEdge, onHoverObject, onLeaveObject }: Props) {
   const contacts = useRef(new Map<number, Contact>());
   const suppressMenu = useRef(0);
-  const [dragging, setDragging] = useState(false);
   const [link, setLink] = useState<{ from: Point; to: Point; snapped: boolean } | null>(null);
   const screen = (client: Point): Point => {
     const r = surface.current!.getBoundingClientRect();
     return { x: client.x - r.left, y: client.y - r.top };
   };
-  const pick = (target: EventTarget | null) => {
+  const pick = (target: EventTarget | null, client?: Point) => {
     if (!(target instanceof Element) || !surface.current?.contains(target)) return null;
     const item = target.closest('[data-space-object]');
-    if (item) return { id: item.getAttribute('data-space-object')!, edge: item.matches('[data-spatial-edge], [data-spatial-edge-label], [data-semantic-relation]') };
-    return null;
+    if (item) {
+      const id = item.getAttribute('data-space-object')!;
+      const line = item.matches('[data-spatial-edge], [data-spatial-edge-label], [data-semantic-relation]');
+      return { id: client && line && resolveEdgeHit ? resolveEdgeHit(screen(client), id) : id, edge: line };
+    }
+    return client && target === surface.current ? resolveCanvasHit?.(screen(client)) ?? null : null;
   };
   const showMenu = (client: Point, id: string | null) => {
     if (observeOnly) {
@@ -77,8 +88,12 @@ export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, h
     return { x: b.x - a.x, y: b.y - a.y };
   };
   const targetNode = (client: Point, handle: LinkHandle) => {
-    const target = pick(document.elementFromPoint(client.x, client.y));
-    const block = target && blocks.get(target.id);
+    const target = pick(document.elementFromPoint(client.x, client.y), client);
+    let block = target ? blocks.get(target.id) : undefined;
+    if (block?.kind !== 'node' && resolveCanvasHit) {
+      const hit = resolveCanvasHit(screen(client));
+      if (hit && !hit.edge) block = blocks.get(hit.id);
+    }
     return block?.kind === 'node' && block.id !== handle.fixedId ? block : null;
   };
   const cancel = () => {
@@ -91,18 +106,23 @@ export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, h
     if (event.button < 0 || event.button > 2) return;
     event.preventDefault(); event.stopPropagation();
     event.currentTarget.focus({ preventScroll: true });
-    const client = clientPoint(event), item = pick(event.target);
+    const client = clientPoint(event), item = pick(event.target, client);
     const end = (event.target as Element).closest('[data-spatial-handle]')?.getAttribute('data-spatial-handle');
     const handle = handles.find(h => h.end === end);
     const button = event.button, toggle = event.ctrlKey || event.metaKey;
     const orbitShortcut = button === 0 && event.altKey || button === 1 && event.shiftKey;
     let mode: Contact['mode'] = 'orbit';
     if (!orbitShortcut) {
-      if (button !== 0 || event.shiftKey) mode = 'pan';
+      if (button !== 0 || event.shiftKey) mode = disablePan ? 'orbit' : 'pan';
       else if (handle && !toggle) mode = 'link';
-      else if (!observeOnly && moveBlocks && item && blocks.has(item.id) && !item.edge && !toggle) mode = 'block';
+      else if (!observeOnly && moveBlocks && item && blocks.has(item.id) && !item.edge && !toggle &&
+        canMoveBlock?.(item.id) !== false) mode = 'block';
     }
-    contacts.current.set(event.pointerId, { start: client, last: client, button, id: item?.id ?? null, mode, toggle, handle,
+    if (disablePan && button === 2) {
+      // Right-button in locked-center globe mode is strictly reserved for context menu (no accidental drag-roll/pan).
+      mode = 'pan';
+    }
+    contacts.current.set(event.pointerId, { start: client, last: client, button, id: item?.id ?? null, mode, toggle, shift: event.shiftKey, handle,
       moved: false, editing: false, directed: false });
     if (contacts.current.size > 1) {
       for (const p of contacts.current.values()) {
@@ -116,7 +136,7 @@ export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, h
   const move = (event: PointerEvent<SVGSVGElement>) => {
     const p = contacts.current.get(event.pointerId), client = clientPoint(event);
     if (!p) {
-      const item = pick(event.target); onHoverEdge(item?.edge ? item.id : null);
+      const item = pick(event.target, client); onHoverEdge(item?.edge ? item.id : null);
       onHoverObject(item?.id ?? null, event);
       return;
     }
@@ -139,8 +159,9 @@ export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, h
       const node = targetNode(client, p.handle);
       p.directed ||= (event.buttons & 3) === 3;
       setLink({ from: p.handle.fixed, to: screen(client), snapped: !!node });
-    } else if (p.mode === 'pan') pan(dx, dy);
-    else orbit(dx, dy, p.id);
+    } else if (p.mode === 'pan') {
+      if (!disablePan) pan(dx, dy);
+    } else orbit(dx, dy, p.id, screen(p.start));
     p.last = client;
   };
   const release = (event: PointerEvent<SVGSVGElement>, cancelled: boolean) => {
@@ -160,14 +181,17 @@ export function useSpatialPointer({ surface, projection, blocks, menuRegionAt, h
     } else if (p.button === 2) {
       suppressMenu.current = performance.now() + 650;
       if (!cancelled && !p.moved) showMenu(client, p.id);
-    } else if (!cancelled && !p.moved && p.button === 0 && p.mode !== 'pan') onSelect(p.id, p.toggle, client, event.altKey);
+    } else if (!cancelled && !p.moved && p.button === 0) {
+      if (p.shift && p.id && onShiftFocus) onShiftFocus(p.id, client);
+      else if (p.mode !== 'pan') onSelect(p.id, p.toggle, client, event.altKey);
+    }
   };
   const contextMenu = (event: MouseEvent<SVGSVGElement>) => {
     event.preventDefault(); event.stopPropagation();
     if (contacts.current.size || performance.now() < suppressMenu.current) return;
     const el = event.target as Element, r = el.getBoundingClientRect();
     const client = event.clientX || event.clientY ? clientPoint(event) : { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    showMenu(client, pick(el)?.id ?? null);
+    showMenu(client, pick(el, client)?.id ?? null);
   };
-  return { contacts, dragging, link, down, move, release, contextMenu, cancel };
+  return { contacts, link, down, move, release, contextMenu, cancel };
 }

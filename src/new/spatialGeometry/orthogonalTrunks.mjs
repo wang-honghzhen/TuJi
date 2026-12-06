@@ -95,10 +95,10 @@ function family(world,a,b){
   for(const owner of [a,b])for(let g=owner;g&&!ids.has(g.id);g=world.groups.get(g.parent))ids.add(g.id);
   return ids;
 }
-function context(world,record){
+function context(world,record,visibleGroupIds){
   const a=world.groups.get(record.sourceSubgraphId),b=world.groups.get(record.targetSubgraphId);
   const related=family(world,a,b);
-  const obstacles=world.shape.groups.filter(g=>!related.has(g.id));
+  const obstacles=world.shape.groups.filter(g=>!related.has(g.id)&&(!visibleGroupIds||visibleGroupIds.has(g.id)));
   const parents=new Set();
   for(let g=a;g;g=world.groups.get(g.parent))parents.add(g);
   let common=b;while(common&&!parents.has(common))common=world.groups.get(common.parent);
@@ -395,10 +395,14 @@ function shiftTracks(current,record,placed,id,s){
   }
   return current;
 }
-export function routeOrthogonalTrunks(publishedWorld,index,lines,role='aggregate',occupiedSummary){
+export function routeOrthogonalTrunks(publishedWorld,index,lines,role='aggregate',occupiedSummary,options={}){
   const worlds=role==='original'?originalWorlds:aggregateWorlds;
   const relations=lines.filter(l=>role==='original'?index.relations.has(l.id):l.kind==='relation');if(!relations.length)return lines;
   const frame=trunkFrame(publishedWorld),world=frame?.plan??publishedWorld;
+  const visibleGroupIds=options?.visibleGroupIds;
+  const memberCentroids=options?.memberCentroids;
+  const memberWeight=options?.memberWeight??0;
+  const filteredScope=Boolean(visibleGroupIds);
   let cache=worlds.get(world);
   if(cache?.index!==index){
     cache={index,role,shape:world.shape,captions:captionViews(world.shape),families:new Map(),recent:[],paths:new Map()};
@@ -410,41 +414,52 @@ export function routeOrthogonalTrunks(publishedWorld,index,lines,role='aggregate
     }));
     worlds.set(world,cache);
   }
+  const activeCache=filteredScope
+    ? {index,role,shape:world.shape,captions:cache.captions,families:new Map(),recent:[],paths:new Map(),dense:false,phases:cache.phases}
+    : cache;
   const rows=relations.map(l=>{
     const a=l.points[0],b=l.points.at(-1);
     return {id:l.id,start:frame?frame.normalize(a):a,end:frame?frame.normalize(b):b};
   }).sort((a,b)=>a.id.localeCompare(b.id));
   const reserved=sharedSockets(rows,index,occupiedSummary);
   if(frame)for(const gate of reserved)gate.p=frame.normalize(gate.p);
-  const sameRows=(old)=>reserved.length===old.reserved.length&&reserved.every((v,i)=>v.owner===old.reserved[i].owner&&same(v.p,old.reserved[i].p))&&rows.length===old.rows.length&&rows.every((r,i)=>r.id===old.rows[i].id&&same(r.start,old.rows[i].start)&&same(r.end,old.rows[i].end));
-  let solved=cache.recent.find(sameRows)?.solved;
+  const memberKey=memberWeight>0&&memberCentroids
+    ? rows.map(r=>{const m=memberCentroids.get(r.id);return m?[m.source?.x,m.source?.y,m.target?.x,m.target?.y].join(','):'';}).join('|')
+    : '';
+  const sameRows=(old)=>old.memberKey===memberKey&&reserved.length===old.reserved.length&&reserved.every((v,i)=>v.owner===old.reserved[i].owner&&same(v.p,old.reserved[i].p))&&rows.length===old.rows.length&&rows.every((r,i)=>r.id===old.rows[i].id&&same(r.start,old.rows[i].start)&&same(r.end,old.rows[i].end));
+  let solved=filteredScope?undefined:activeCache.recent.find(sameRows)?.solved;
   if(!solved){
     solved=new Map();const placed=new Map(),sets=new Map(),seats=socketOccupancy(rows,index,reserved);
     for(const r of rows){
-      let ctx=cache.families.get(r.id);
-      if(!ctx){ctx=context(world,index.relations.get(r.id));ctx.phase=cache.phases.get(r.id);cache.families.set(r.id,ctx);}
+      let ctx=activeCache.families.get(r.id);
+      if(!ctx){ctx=context(world,index.relations.get(r.id),visibleGroupIds);ctx.phase=activeCache.phases.get(r.id);activeCache.families.set(r.id,ctx);}
+      const rawMember=memberCentroids?.get(r.id);
+      const memberPair=rawMember?{
+        source:rawMember.source?(frame?frame.normalize(rawMember.source):rawMember.source):undefined,
+        target:rawMember.target?(frame?frame.normalize(rawMember.target):rawMember.target):undefined,
+      }:undefined;
       function record(start,end){
-        const variants=cache.paths.get(r.id)??[],old=variants.find(v=>same(v.start,start)&&same(v.end,end));
+        const variants=activeCache.paths.get(r.id)??[],old=variants.find(v=>same(v.start,start)&&same(v.end,end));
         if(old)return old;
         const next={id:r.id,start,end};
-        next.paths=planOffers(cache,ctx,start,end,next);
-        cache.paths.set(r.id,[next,...variants.slice(0,3)]);
+        next.paths=planOffers(activeCache,ctx,start,end,next);
+        activeCache.paths.set(r.id,[next,...variants.slice(0,3)]);
         return next;
       }
       let offer=record(r.start,r.end);
       const trafficPrice=(o,priced)=>{
         let cost=0;
         if(!priced){
-          const [fit,orbit]=platformExposure(cache.shape,o.p,ctx.related,true);
-          cost=1.2*(fit+orbit)/2+3.8*titleCost(o.p,cache);
+          const [fit,orbit]=platformExposure(activeCache.shape,o.p,ctx.related,true);
+          cost=1.2*(fit+orbit)/2+3.8*titleCost(o.p,activeCache);
         }
-        if(!cache.dense){
+        if(!activeCache.dense){
           prepare(o);
-          for(const peer of placed.values())cost+=congestion(o,peer,cache.shape.spacing);
+          for(const peer of placed.values())cost+=congestion(o,peer,activeCache.shape.spacing);
         }
         return cost;
       };
-      const pick=selectPlatformSockets(world,index,ctx,r,offer,seats,cache,measureSegment,trafficPrice);
+      const pick=selectPlatformSockets(world,index,ctx,r,offer,seats,activeCache,measureSegment,trafficPrice,memberPair,memberWeight);
       if(pick){
         offer=record(pick.start,pick.end);
         const sketch=pick.points&&offer.measure?.(pick.points);
@@ -458,14 +473,14 @@ export function routeOrthogonalTrunks(publishedWorld,index,lines,role='aggregate
       }
       seats.publish(r,offer.start,offer.end);
       sets.set(r.id,offer);
-      if(!cache.dense){
+      if(!activeCache.dense){
         const chosen=choose(offer.paths,placed,r.id,world.shape.spacing);
         placed.set(r.id,chosen);
       }
     }
     // Revisit earlier commitments once the later traffic is known. Each move
     // must lower the combined static and pairwise costs of the whole drawing.
-    if(cache.dense)solved=solveDenseBanks(rows,sets,world.shape.spacing);
+    if(activeCache.dense)solved=solveDenseBanks(rows,sets,world.shape.spacing);
     else{
       const loads=[];
       for(const [id,p] of placed){
@@ -504,15 +519,15 @@ export function routeOrthogonalTrunks(publishedWorld,index,lines,role='aggregate
       }
       for(const [id,p] of placed)solved.set(id,p.p);
     }
-    cache.recent=[{rows,reserved,solved},...cache.recent.slice(0,2)];
+    if(!filteredScope)activeCache.recent=[{rows,reserved,memberKey,solved},...activeCache.recent.slice(0,2)];
   }
   return lines.map(l=>{
     const path=solved.get(l.id);
     return path?{...l,points:frame?frame.restore(path):path}:l;
   });
 }
-export function planLayeredLines(world,index,scene,lines){
-  if(!lines.some(l=>l.kind==='edge'))return routeOrthogonalTrunks(world,index,lines);
+export function planLayeredLines(world,index,scene,lines,options={}){
+  if(options?.visibleGroupIds||!lines.some(l=>l.kind==='edge'))return routeOrthogonalTrunks(world,index,lines,'aggregate',undefined,options);
   let first;
   for(const e of scene.edges){
     const r=index.relationOfEdge.get(e.edgeId);if(r===undefined)continue;
@@ -522,5 +537,5 @@ export function planLayeredLines(world,index,scene,lines){
     }
     first=r;
   }
-  return routeOrthogonalTrunks(world,index,lines);
+  return routeOrthogonalTrunks(world,index,lines,'aggregate',undefined,options);
 }

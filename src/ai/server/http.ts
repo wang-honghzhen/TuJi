@@ -3,17 +3,30 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { AppSnapshot } from '../domain';
+import type { CanvasSource } from '../sources';
 import { Application } from './application';
 import { ApiConfiguration } from './apiConfiguration';
-import { publicRecord, Repository, type RepositoryUpdate } from './repository';
+import { Repository, type RepositoryUpdate } from './repository';
 import { StructureConfirmationRequired } from '@/v3/structure';
 
 export { Application, Repository };
 
+export interface StreamUploadMeta {
+  sessionId: string;
+  name: string;
+  mimeType: string;
+  folderPath?: string;
+  idempotencyKey?: string;
+  temporary?: boolean;
+  contentLength?: number;
+}
+
 export interface LocalApplication {
   snapshot(): AppSnapshot;
+  publicRevision?(): number;
   dispatch(action: string, payload: unknown): Promise<unknown>;
   readUserNoteImage?(filename: string): Promise<{ bytes: Buffer; mimeType: string }>;
+  uploadSourceStream?(request: IncomingMessage, meta: StreamUploadMeta, signal: AbortSignal): Promise<unknown>;
 }
 export type Middleware = (request: IncomingMessage, response: ServerResponse, next: (error?: unknown) => void) => void;
 export interface HttpServerOptions {
@@ -30,14 +43,15 @@ export interface LocalHttpServer {
   url: string;
   setMiddleware(middleware?: Middleware): void;
   beginShutdown(): void;
+  drainUploads(timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
 }
 
-function json(response: ServerResponse, status: number, body: unknown) {
+function json(response: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>) {
   if (response.destroyed || response.writableEnded) return;
   const text = JSON.stringify(body === undefined ? null : body);
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff', 'Content-Length': Buffer.byteLength(text) });
+    'X-Content-Type-Options': 'nosniff', 'Content-Length': Buffer.byteLength(text), ...extraHeaders });
   response.end(text);
 }
 function sameToken(actual: string | undefined, expected: string): boolean {
@@ -77,49 +91,93 @@ const contentTypes: Record<string, string> = { '.html': 'text/html; charset=utf-
   '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.mp4': 'video/mp4',
   '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.md': 'text/plain; charset=utf-8', '.txt': 'text/plain; charset=utf-8' };
 
+const MAX_PENDING_SSE_FRAMES = 64;
+
 export async function startHttpServer(options: HttpServerOptions): Promise<LocalHttpServer> {
   const token = randomBytes(32).toString('base64url');
   const clients = new Map<ServerResponse, { pending?: string[]; after: number }>();
   const upgradedSockets = new Set<import('node:stream').Duplex>();
+  const inFlightUploads = new Set<{ controller: AbortController; done: Promise<void> }>();
   let port = 0;
   let middleware: Middleware | undefined;
   let closing = false;
   let closePromise: Promise<void> | undefined;
-  let pendingUpdate: { seq: number; records: Map<string, { collection: string; id: string; record?: unknown }>; meta: Record<string, unknown> } | undefined;
+  let pendingUpdate: { seq: number; publicRevision: number; records: Map<string, { collection: string; id: string; record?: unknown }>; meta: Record<string, unknown>; canvasSources?: CanvasSource[]; resyncRequired?: boolean } | undefined;
   let publishScheduled = false;
+  const enqueueFrame = (response: ServerResponse, client: { pending?: string[]; after: number }, frame: string, seq: number, isSnapshot = false) => {
+    if (response.writableNeedDrain) {
+      if (isSnapshot) {
+        client.pending = [frame];
+      } else {
+        const queue = client.pending ??= [];
+        queue.push(frame);
+        if (queue.length > MAX_PENDING_SSE_FRAMES) {
+          try {
+            const snap = options.application.snapshot();
+            client.pending = [`id: ${snap.lastSeq}\nevent: snapshot\ndata: ${JSON.stringify(snap)}\n\n`];
+          } catch {
+            // Snapshot projection failed while compacting slow client queue: drop socket so EventSource reconnects cleanly.
+            clients.delete(response);
+            try { response.end(); } catch { /* ignore */ }
+            return;
+          }
+        }
+      }
+    } else {
+      response.write(frame);
+      client.after = seq;
+    }
+  };
   const writeSnapshot = (response: ServerResponse, snapshot: AppSnapshot, payload?: string) => {
     const client = clients.get(response);
     if (!client || response.destroyed || response.writableEnded) return;
     const frame = `id: ${snapshot.lastSeq}\nevent: snapshot\ndata: ${payload ?? JSON.stringify(snapshot)}\n\n`;
-    // Deltas must never be dropped: while the socket is draining they queue, and a full snapshot
-    // supersedes whatever is still queued because it already contains all of it.
-    if (response.writableNeedDrain) (client.pending ??= []).push(frame);
-    else { response.write(frame); client.after = snapshot.lastSeq; }
+    enqueueFrame(response, client, frame, snapshot.lastSeq, true);
   };
   const writeUpdate = (response: ServerResponse, seq: number, payload: string) => {
     const client = clients.get(response);
     if (!client || response.destroyed || response.writableEnded) return;
-    // One commit becomes one small frame: only the records it changed travel to the renderer.
     const frame = `id: ${seq}\nevent: update\ndata: ${payload}\n\n`;
-    if (response.writableNeedDrain) (client.pending ??= []).push(frame);
-    else { response.write(frame); client.after = seq; }
+    enqueueFrame(response, client, frame, seq, false);
   };
   const unsubscribe = options.subscribe((update) => {
-    // One commit becomes one small frame: only what it changed travels to the renderer, and
-    // commits that changed nothing the renderer shows never leave this process.
-    const pending = pendingUpdate ??= { seq: 0, records: new Map<string, { collection: string; id: string; record?: unknown }>(), meta: {} };
+    // Repository snapshots detached publicRecord clones at commit time, so queued SSE frames
+    // never observe mutable state or later rolled-back values.
+    const pending = pendingUpdate ??= { seq: 0, publicRevision: 0, records: new Map<string, { collection: string; id: string; record?: unknown }>(), meta: {}, resyncRequired: false };
     pending.seq = Math.max(pending.seq, update.lastSeq);
+    pending.publicRevision = Math.max(pending.publicRevision, update.publicRevision);
+    if (update.resyncRequired) pending.resyncRequired = true;
     for (const record of update.records) pending.records.set(`${record.collection}:${record.id}`, record as { collection: string; id: string; record?: unknown });
     Object.assign(pending.meta, update.meta);
+    if (update.canvasSources) pending.canvasSources = update.canvasSources;
     if (publishScheduled) return;
     publishScheduled = true;
     setImmediate(() => {
       publishScheduled = false;
       const latest = pendingUpdate; pendingUpdate = undefined;
       if (!latest || closing) return;
-      if (!latest.records.size && !Object.keys(latest.meta).length) return;
-      const payload = JSON.stringify({ lastSeq: latest.seq,
-        records: [...latest.records.values()].map(record => ({ ...record, record: publicRecord(record.collection, record.record) })), meta: latest.meta });
+      if (latest.resyncRequired) {
+        try {
+          const snap = options.application.snapshot();
+          const payload = JSON.stringify(snap);
+          for (const response of clients.keys()) writeSnapshot(response, snap, payload);
+        } catch {
+          // Projection/cold read still transiently failing: close SSE sockets so EventSource auto-reconnects via retry:1000.
+          for (const response of [...clients.keys()]) {
+            clients.delete(response);
+            try { response.end(); } catch { /* ignore */ }
+          }
+        }
+        return;
+      }
+      if (!latest.records.size && !Object.keys(latest.meta).length && !latest.canvasSources) return;
+      const payload = JSON.stringify({
+        lastSeq: latest.seq,
+        publicRevision: latest.publicRevision,
+        records: [...latest.records.values()],
+        meta: latest.meta,
+        ...(latest.canvasSources ? { canvasSources: latest.canvasSources } : {}),
+      });
       for (const response of clients.keys()) writeUpdate(response, latest.seq, payload);
     });
   });
@@ -182,21 +240,74 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Local
             'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin' });
           response.end(image.bytes); return;
         }
-        if (url.pathname === '/api/qixue/snapshot' && request.method === 'GET') { json(response, 200, options.application.snapshot()); return; }
+        if (url.pathname === '/api/qixue/snapshot' && request.method === 'GET') {
+          const rev = options.application.publicRevision?.();
+          json(response, 200, options.application.snapshot(), rev === undefined ? undefined : { 'X-Qixue-Snapshot-Rev': String(rev) });
+          return;
+        }
         if (url.pathname === '/api/qixue/events' && request.method === 'GET') {
           const after = Number(url.searchParams.get('after') ?? request.headers['last-event-id'] ?? 0);
           if (!Number.isSafeInteger(after) || after < 0) { json(response, 400, { error: '事件游标无效。', code: 'INVALID_CURSOR' }); return; }
+          const revParam = url.searchParams.get('rev');
+          const clientRev = revParam !== null && /^\d+$/.test(revParam) ? Number(revParam) : undefined;
+          // Prepare initial snapshot BEFORE writing SSE headers so snapshot failure returns clean HTTP 500
+          // instead of throwing ERR_HTTP_HEADERS_SENT after flushHeaders()!
+          const currentRev = options.application.publicRevision?.();
+          const alreadySynced = clientRev !== undefined && currentRev !== undefined && clientRev === currentRev && !pendingUpdate;
+          const initialSnapshot = alreadySynced ? undefined : options.application.snapshot();
+          const initialPayload = initialSnapshot ? JSON.stringify(initialSnapshot) : undefined;
           response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
             Connection: 'keep-alive', 'X-Content-Type-Options': 'nosniff', 'X-Accel-Buffering': 'no' });
           response.flushHeaders();
           response.write('retry: 1000\n\n');
           clients.set(response, { after });
-          // The listener is already attached. This high-water snapshot includes every committed fact through lastSeq.
-          writeSnapshot(response, options.application.snapshot());
+          if (alreadySynced) {
+            response.write(`event: synced\ndata: ${JSON.stringify({ rev: currentRev })}\n\n`);
+          } else {
+            writeSnapshot(response, initialSnapshot!, initialPayload);
+          }
           response.on('drain', () => { const client = clients.get(response); if (client?.pending) {
             const frames = client.pending; client.pending = undefined; for (const frame of frames) response.write(frame);
           } });
           response.on('close', () => { clients.delete(response); });
+          return;
+        }
+        if (url.pathname === '/api/qixue/sources/upload' && request.method === 'POST' && options.application.uploadSourceStream) {
+          request.setTimeout(120_000);
+          const headerStr = (key: string) => {
+            const val = request.headers[key];
+            return typeof val === 'string' ? val : Array.isArray(val) ? val[0] : undefined;
+          };
+          const decodeHeader = (raw: string | undefined) => {
+            if (!raw) return '';
+            try { return decodeURIComponent(raw); } catch { return raw; }
+          };
+          const sessionId = decodeHeader(headerStr('x-qixue-session-id')) || (url.searchParams.get('sessionId') ?? '');
+          const name = decodeHeader(headerStr('x-qixue-filename')) || (url.searchParams.get('name') ?? '');
+          const mimeType = decodeHeader(headerStr('x-qixue-mime')) || (url.searchParams.get('mimeType') ?? 'application/octet-stream');
+          const folderPath = decodeHeader(headerStr('x-qixue-folder')) || (url.searchParams.get('folderPath') ?? undefined);
+          const idempotencyKey = decodeHeader(headerStr('x-qixue-idempotency-key') ?? headerStr('idempotency-key'))
+            || (url.searchParams.get('idempotencyKey') ?? undefined);
+          const temporary = (headerStr('x-qixue-temporary') ?? url.searchParams.get('temporary')) === 'true';
+          const contentLengthHeader = headerStr('content-length');
+          const contentLength = contentLengthHeader !== undefined && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : undefined;
+          const controller = new AbortController();
+          const onAborted = () => controller.abort();
+          request.once('aborted', onAborted);
+          let finishUpload!: () => void;
+          const done = new Promise<void>(resolve => { finishUpload = resolve; });
+          const tracker = { controller, done };
+          inFlightUploads.add(tracker);
+          try {
+            const result = await options.application.uploadSourceStream(request, {
+              sessionId, name, mimeType, folderPath, idempotencyKey, temporary, contentLength,
+            }, controller.signal);
+            json(response, 200, result);
+          } finally {
+            request.off('aborted', onAborted);
+            inFlightUploads.delete(tracker);
+            finishUpload();
+          }
           return;
         }
         if (url.pathname === '/api/qixue/command' && request.method === 'POST') {
@@ -212,6 +323,10 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Local
         }
         json(response, 404, { error: '本地接口不存在或方法不支持。', code: 'NOT_FOUND' }); return;
       } catch (error) {
+        if (response.headersSent) {
+          try { response.end(); } catch { /* ignore */ }
+          return;
+        }
         if (error instanceof StructureConfirmationRequired) {
           json(response, 409, { error: error.message, code: 'STRUCTURE_CONFIRMATION_REQUIRED',
             details: { conflicts: error.conflicts, revision: error.revision } }); return;
@@ -243,10 +358,22 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Local
     }); });
   } catch (error) { clearInterval(heartbeat); unsubscribe(); throw error; }
   return { server, token, port, url: `http://127.0.0.1:${port}`, setMiddleware(value) { middleware = value; },
-    beginShutdown() { closing = true; },
+    beginShutdown() {
+      closing = true;
+      for (const upload of inFlightUploads) upload.controller.abort();
+    },
+    async drainUploads(timeoutMs = 5000) {
+      for (const upload of inFlightUploads) upload.controller.abort();
+      if (!inFlightUploads.size) return;
+      await Promise.race([
+        Promise.allSettled([...inFlightUploads].map(u => u.done)),
+        new Promise<void>(resolve => { const t = setTimeout(resolve, timeoutMs); t.unref(); }),
+      ]);
+    },
     close() {
       if (closePromise) return closePromise;
       closing = true; clearInterval(heartbeat); unsubscribe();
+      for (const upload of inFlightUploads) upload.controller.abort();
       for (const response of clients.keys()) response.end(); clients.clear();
       for (const socket of upgradedSockets) socket.destroy(); upgradedSockets.clear();
       closePromise = new Promise<void>((resolve, reject) => {
@@ -275,8 +402,14 @@ export async function startApplicationServer(options: {
     return { ...transport, application, repo, close() {
       if (closing) return closing;
       transport.beginShutdown();
-      closing = (async () => { try { await application!.close(); }
-        finally { try { await transport.close(); } finally { repo!.close(); } } })();
+      closing = (async () => {
+        try {
+          await transport.drainUploads();
+          await application!.close();
+        } finally {
+          try { await transport.close(); } finally { repo!.close(); }
+        }
+      })();
       return closing;
     } };
   } catch (error) { try { await application?.close(); } finally { repo?.close(); } throw error; }

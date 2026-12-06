@@ -52,7 +52,7 @@ export function historyRecordDirectory(contents:unknown[],coverage:Coverage[],pa
     const ranges=mergedRanges(spans.map(c=>[c.start,c.end]));
     const pageRanges=mergedRanges(numbers.map(n=>[n,n+1])).map(([start,end]):[number,number]=>[start,end-1]);
     const records=[...directory.records,{recordId:id,taskId:first.taskId,version:first.version,ranges,pageRanges,
-      readWith:{tool:'context_read_children' as const,arguments:{summaryId:id}}}];
+      readWith:{tool:'context_restore_records' as const,arguments:{recordIds:[id]}}}];
     const candidate={...directory,records,listedRecords:records.length,complete:records.length===recordIds.length};
     if(!fits(candidate))break;
     Object.assign(directory,candidate);

@@ -1,4 +1,4 @@
-import type { ContextManifest } from '../domain';
+import type { AppSnapshot, ContextManifest } from '../domain';
 import type { PrefixResetReason } from '../contextState';
 import { digest } from './directGraph';
 import { serializeRequest, type ModelRequest, type ProviderConfig } from './providers';
@@ -7,6 +7,12 @@ import { serializeRequest, type ModelRequest, type ProviderConfig } from './prov
 export function promptRouteSignature(config: ProviderConfig): string {
   return digest([config.baseUrl.replace(/\/+$/, ''), config.protocol, config.apiFamily, config.model,
     config.thinkingEffort, config.includeEncryptedReasoning]);
+}
+
+/** Stable OpenAI prompt cache routing key shared across turns and single-parent prompt forks. */
+export function sessionPromptCacheKey(state: Pick<AppSnapshot, 'sessions'>, sessionId: string): string {
+  const family = state.sessions.find(session => session.id === sessionId)?.referenceFamilyId ?? sessionId;
+  return `qixue:${digest(['prompt-cache-key-v1', family]).slice(0, 32)}`;
 }
 
 export interface WirePrefixSnapshot {

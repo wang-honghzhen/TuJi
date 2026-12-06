@@ -31,28 +31,53 @@ export function createCaptionMeasurer(font: string) {
   };
 }
 
-// Screen-space sites, in preference order. The original site is just inside
-// the top rim. All alternatives remain attached to the same projected shell.
-const rimSites = [
-  [0, -1], [-.5, -Math.sqrt(.75)], [.5, -Math.sqrt(.75)],
-  [0, 1], [-.5, Math.sqrt(.75)], [.5, Math.sqrt(.75)], [-1, 0], [1, 0],
-];
+export interface PlatformTitlePlacement {
+  x: number;
+  y: number;
+  cornerIdx: number;
+  align: 'start' | 'end';
+  dy: number;
+}
 
-export function placeShellTitle(center: Point, radius: number, ink: CaptionMetrics, viewport: Rect,
-  reserve: (bounds: Rect) => boolean): Point | undefined {
-  const left = Math.min(-3, ink.left), top = Math.min(-15, ink.top);
-  const width = Math.max(ink.advance + 3, ink.right) - left, height = Math.max(8, ink.bottom) - top;
+/** Place a layered deck caption cleanly beside one of its projected polygon corners
+ *  without overlapping reserved nodes, focal labels, or higher-priority titles. */
+export function placePlatformTitle(
+  corners: readonly Point[],
+  ink: CaptionMetrics,
+  viewport: Rect,
+  reserve: (bounds: Rect) => boolean,
+): PlatformTitlePlacement | undefined {
+  if (corners.length < 4) return;
+  const paddedAdvance = Math.ceil(ink.advance * 1.06) + 6;
+  const leftOff = Math.min(-4, ink.left - 1), topOff = Math.min(-15, ink.top - 1);
+  const width = Math.max(paddedAdvance + 4, ink.right + 4) - leftOff;
+  const height = Math.max(10, ink.bottom + 2) - topOff;
   if (width > viewport.width || height > viewport.height) return;
   const right = viewport.x + viewport.width, bottom = viewport.y + viewport.height;
-  for (const [dx, dy] of rimSites) {
-    const rimX = center.x + dx * radius, rimY = center.y + dy * radius;
-    if (rimX < viewport.x || rimX > right || rimY < viewport.y - height || rimY > bottom + height) continue;
-    for (const baseline of dy < 0 ? [rimY + 15, rimY - 6] : [rimY - 6, rimY + 15]) {
-      const y = baseline + top;
-      if (y < viewport.y || y + height > bottom) continue;
-      for (const start of [rimX + 4, rimX - ink.advance / 2, rimX - ink.advance - 4]) {
-        const x = Math.min(right - width, Math.max(viewport.x, start + left));
-        if (reserve({ x, y, width, height })) return { x: x - left, y: baseline };
+
+  // Prefer topmost corner first, then upper-left / upper-right, finally bottommost.
+  const order = [0, 1, 2, 3].sort((a, b) => corners[a].y - corners[b].y || corners[a].x - corners[b].x);
+  const pad = 3;
+  for (let rank = 0; rank < order.length; rank++) {
+    const idx = order[rank];
+    const c = corners[idx];
+    if (c.x < viewport.x - 24 || c.x > right + 24 || c.y < viewport.y - 18 || c.y > bottom + 18) continue;
+    const isBottom = rank === order.length - 1;
+    const dyChoices = isBottom ? [14, -5] : [-5, 13];
+    for (const dy of dyChoices) {
+      const baseline = c.y + dy;
+      const boxY = baseline + topOff;
+      if (boxY < viewport.y + pad || boxY + height > bottom - pad) continue;
+      const horiz: Array<{ align: 'start' | 'end'; anchorX: number; startX: number }> = [
+        { align: 'start', anchorX: c.x + 5, startX: c.x + 5 },
+        { align: 'end', anchorX: c.x - 5, startX: c.x - 5 - paddedAdvance },
+      ];
+      for (const h of horiz) {
+        const boxX = h.startX + leftOff;
+        if (boxX < viewport.x + pad || boxX + width > right - pad) continue;
+        if (reserve({ x: boxX, y: boxY, width, height })) {
+          return { x: h.anchorX, y: baseline, cornerIdx: idx, align: h.align, dy };
+        }
       }
     }
   }

@@ -1,4 +1,4 @@
-import type {ScreenPoint} from './visualDepth.mjs';
+import type {ProjectedPoint as ScreenPoint} from '../spatialProjection';
 export const maxSpreadPixels:number;
 export type ScreenDot = ScreenPoint & {id:string;anchorX:number;anchorY:number};
 export type Outline = {left:number;top:number;right:number;bottom:number} & (

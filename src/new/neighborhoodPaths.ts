@@ -26,7 +26,7 @@ export function neighborhoodPaths(index: GranularityIndex, scene: GranularityPro
   const owner = (id: string) => index.groupIds.has(id) ? id : index.parents.get(id);
   for (const edge of scene.edges) add(edge.edgeId, owner(edge.sourceNodeId), owner(edge.targetNodeId));
   for (const relation of scene.relations) {
-    const pair = index.relations.get(relation.id)!;
+    const pair = index.relations.get(relation.id) ?? relation;
     add(relation.id, pair.sourceSubgraphId, pair.targetSubgraphId);
   }
   return labels;

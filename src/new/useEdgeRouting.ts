@@ -17,14 +17,15 @@ function onlyViewportMoved(previous: Input | undefined, next: Input) {
   const a = previous.options, b = next.options, from = a.viewport, to = b.viewport;
   if (!from || !to || from.width !== to.width || from.height !== to.height || (from.x === to.x && from.y === to.y)) return false;
   const before = a.expandedEdgeIds ?? [], after = b.expandedEdgeIds ?? [];
-  return a.labels === b.labels && before.length === after.length && before.every((id, i) => id === after[i]);
+  return a.labels === b.labels && (before === after || before.length === after.length && before.every((id, i) => id === after[i]));
 }
 
-export function useEdgeRouting(model: RenderModel, options: RoutingOptions, interactive: boolean, canvasId: string, enabled = true) {
+export function useEdgeRouting(model: RenderModel, options: RoutingOptions, interactive: boolean, canvasId: string, enabled = true, paused = false) {
   const latest = useRef<Input>(), sequence = useRef(0), schedule = useRef<() => void>(() => {});
   const presentation = useRef<Omit<Result, 'stats'>>();
+  const pausedRef = useRef(paused); pausedRef.current = paused;
   const [result, setResult] = useState<Result>();
-  const expandedKey = JSON.stringify(options.expandedEdgeIds ?? []);
+  const expandedKey = useMemo(() => JSON.stringify(options.expandedEdgeIds ?? []), [options.expandedEdgeIds]);
   const preview = useMemo(() => {
     if (!enabled) return model.edges;
     const old = presentation.current;
@@ -36,6 +37,7 @@ export function useEdgeRouting(model: RenderModel, options: RoutingOptions, inte
   }, [enabled, result, model, canvasId, expandedKey]);
 
   useEffect(() => {
+    if (!enabled) return;
     let alive = true, worker: Worker | undefined, active: Input | undefined, timer: number | undefined;
     let sentAt = -Infinity, scheduledAt = 0, lastVersion = -1, refinements = 0, requestId = 0;
     let lastSent: Input | undefined;
@@ -44,7 +46,7 @@ export function useEdgeRouting(model: RenderModel, options: RoutingOptions, inte
     try { worker = new Worker(new URL('./edgeRoutingWorker.ts', import.meta.url), { type: 'module' }); } catch { /* Bounded same-router fallback. */ }
     const enqueue = () => {
       const job = latest.current;
-      if (!alive || active || job?.canvasId !== canvasId) return;
+      if (!alive || active || pausedRef.current || job?.canvasId !== canvasId) return;
       // Paths move immediately with the world transform. Only labels near the
       // viewport boundary need a worker update during a continuous pan.
       const interval = onlyViewportMoved(lastSent, job) ? 160 : job.interactive ? 48 : 24;
@@ -70,7 +72,7 @@ export function useEdgeRouting(model: RenderModel, options: RoutingOptions, inte
     };
     const run = () => {
       timer = undefined;
-      const job = latest.current; if (!alive || !job || job.canvasId !== canvasId || active) return;
+      const job = latest.current; if (!alive || !job || pausedRef.current || job.canvasId !== canvasId || active) return;
       if (lastVersion !== job.version) { refinements = 0; lastVersion = job.version; }
       const shown = presentation.current;
       const displayed = displayedRoutes(job.model, job.options.expandedEdgeIds, job.expandedKey, shown?.canvasId === canvasId ? shown : undefined);
@@ -94,15 +96,16 @@ export function useEdgeRouting(model: RenderModel, options: RoutingOptions, inte
       worker.onerror = () => { worker?.terminate(); worker = undefined; active = undefined; enqueue(); };
     }
     schedule.current = enqueue;
-    return () => { alive = false; window.clearTimeout(timer); worker?.terminate(); schedule.current = () => {}; };
-  }, [canvasId]);
+    return () => { alive = false; window.clearTimeout(timer); worker?.terminate(); latest.current = undefined; schedule.current = () => {}; };
+  }, [canvasId, enabled]);
 
   useEffect(() => {
     if (!enabled) return;
     latest.current = { model, options, interactive, canvasId, expandedKey, version: (latest.current?.version ?? 0) + 1 };
+    if (paused) return;
     // The timer is not canceled by every pointer event: continuous movement must not starve the worker.
     schedule.current();
-  }, [enabled, model, options, interactive, canvasId]);
+  }, [enabled, model, options, interactive, canvasId, paused]);
   return { edges: preview, sequence: result?.canvasId === canvasId ? result.sequence : 0,
     stats: result?.canvasId === canvasId && result.model === model && result.expandedKey === expandedKey ? result.stats : undefined };
 }

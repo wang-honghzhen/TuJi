@@ -1,10 +1,11 @@
 import type { RenderModel } from '../v3/layout';
 import type { EdgeRouteStyle, GraphEdge } from '../v3/types';
-import type { GranularityIndex, GranularityProjection, SubgraphRelation } from './canvasGranularity';
-import { layout, type Group, type Link, type Node, type WorldPoint } from './spatialGeometry/layout.mjs';
+import { projectedEdgeEndpoints, type GranularityIndex, type GranularityProjection, type ObservationScope, type SubgraphRelation } from './canvasGranularity';
+import { layout, type Group, type Link, type Node, type WorldLayout, type WorldNode, type WorldGroup, type WorldPoint } from './spatialGeometry/layout.mjs';
 import { createSpatialLineRouter, type RelationEndpoints } from './spatialGeometry/routes.mjs';
 import { planLayeredLines, routeOrthogonalTrunks } from './spatialGeometry/orthogonalTrunks.mjs';
 import { createPlanarDeckRouter } from './spatialGeometry/planarDeckRoutes';
+import { sphericalLines } from './spatialGeometry/sphericalBundles';
 
 export type SpatialMode = 'layered' | 'sphere';
 export interface SpatialLine {
@@ -12,6 +13,15 @@ export interface SpatialLine {
   branches?:PlatformBranch[];
   /** Boundary-to-boundary portion of an individually displayed planar crossing. */
   trunkPoints?:WorldPoint[];
+  /** Set on expanded original edges whose two endpoints belong to different subgraphs. */
+  crossSubgraph?:{ sourceGroupId:string; targetGroupId:string };
+  displayIds?: readonly [string, string];
+  motionPoints?: WorldPoint[];
+  /** Exact 3D cubic Bezier segments [p0, c1, c2, p3] for orthographic zero-error SVG `C` rendering. */
+  bezierSegments?: readonly [WorldPoint, WorldPoint, WorldPoint, WorldPoint][];
+  /** True when the curve sweeps through the hollow sphere core (used for Tier-2 hover dwell delay). */
+  inSphereCore?: boolean;
+  compacted?: boolean;
 }
 export interface PlatformBranch {
   nodeId:string; side:'source'|'target'; memberEdgeIds:string[]; points:WorldPoint[];
@@ -20,7 +30,13 @@ export interface PlatformBranch {
 const link=(e:GraphEdge):Link=>({id:e.edgeId,source:e.sourceNodeId,target:e.targetNodeId,directed:e.directed});
 
 /** Independent of all visibility, observation and expansion controls. */
-export function buildSpatialWorld(natural:RenderModel,index:GranularityIndex,mode:SpatialMode,rootName:string){
+export function buildSpatialWorld(
+  natural:RenderModel,
+  index:GranularityIndex,
+  mode:SpatialMode,
+  rootName:string,
+  options?:{ fixedLayerGap?:number },
+): SpatialWorld {
   const box=natural.bounds;
   const groups:Group[]=[{id:index.rootId,name:rootName,parent:null,depth:0,rect:{
     x:box.x-50,y:box.y-50,width:Math.max(100,box.width+100),height:Math.max(100,box.height+100)}}];
@@ -31,11 +47,24 @@ export function buildSpatialWorld(natural:RenderModel,index:GranularityIndex,mod
     else groups.push({id:block.id,name:block.name,parent:block.parentId,depth:block.depth+1,rect:block.rect});
   }
   const ids=new Set(nodes.map(n=>n.id));
-  const edges=Array.from(index.edgesById.values()).filter(e=>!e.removed&&ids.has(e.sourceNodeId)&&ids.has(e.targetNodeId)).map(link);
-  const shape=layout({groups,nodes,edges},mode==='sphere'?'sphere':'plane',2);
+  if(mode==='sphere')for(const group of groups)ids.add(group.id);
+  const edges=Array.from(index.edgesById.values()).filter(e=>!e.removed&&!e.membershipFor&&ids.has(e.sourceNodeId)&&ids.has(e.targetNodeId)).map(link);
+  const gapOption=mode==='layered'
+    ?{minMultiplier:2.5,maxMultiplier:5,targetSpanRatio:0.25,fixedGap:options?.fixedLayerGap}
+    :2;
+  const shape=layout({groups,nodes,edges},mode==='sphere'?'sphere':'plane',gapOption);
   return {shape,steppedDecks:mode==='layered',nodes:new Map(shape.nodes.map(n=>[n.id,n])),groups:new Map(shape.groups.map(g=>[g.id,g]))};
 }
-export type SpatialWorld=ReturnType<typeof buildSpatialWorld>;
+export interface SpatialWorld {
+  shape: WorldLayout;
+  steppedDecks: boolean;
+  nodes: Map<string, WorldNode>;
+  groups: Map<string, WorldGroup>;
+  nebula?: boolean;
+  /** Optional world-space center of a local 3D nebula (used during 3-stage focus transition before recentering to origin). */
+  nebulaCenter?: WorldPoint;
+  displayOffsets?: ReadonlyMap<string, { dx: number; dy: number }>;
+}
 
 export function spatialAnchor(world:SpatialWorld,id:string) {
   return world.nodes.get(id)?.p??world.groups.get(id)?.center;
@@ -45,6 +74,80 @@ interface EdgeGeometry {
   edge:GraphEdge;
   line:SpatialLine;
   crossing?:Link;
+}
+
+function averageWorldPoints(points: readonly WorldPoint[]): WorldPoint | undefined {
+  if (!points.length) return undefined;
+  let x = 0, y = 0, z = 0;
+  for (const p of points) { x += p.x; y += p.y; z += p.z; }
+  return { x: x / points.length, y: y / points.length, z: z / points.length };
+}
+
+function computeMemberCentroids(world: SpatialWorld, index: GranularityIndex, scene: GranularityProjection) {
+  const centroids = new Map<string, { source?: WorldPoint; target?: WorldPoint }>();
+  for (const r of scene.relations) {
+    const srcVis: WorldPoint[] = [], srcAll: WorldPoint[] = [];
+    const dstVis: WorldPoint[] = [], dstAll: WorldPoint[] = [];
+    for (const edgeId of r.memberEdgeIds) {
+      const e = index.edgesById.get(edgeId);
+      if (!e) continue;
+      for (const nodeId of [e.sourceNodeId, e.targetNodeId]) {
+        const p = spatialAnchor(world, nodeId);
+        if (!p) continue;
+        let owner: string | undefined = world.nodes.get(nodeId)?.owner ?? nodeId;
+        while (owner && owner !== r.sourceSubgraphId && owner !== r.targetSubgraphId) {
+          owner = index.parents.get(owner);
+        }
+        if (owner === r.sourceSubgraphId) {
+          srcAll.push(p);
+          if (scene.nodeIds.has(nodeId)) srcVis.push(p);
+        } else if (owner === r.targetSubgraphId) {
+          dstAll.push(p);
+          if (scene.nodeIds.has(nodeId)) dstVis.push(p);
+        }
+      }
+    }
+    const source = averageWorldPoints(srcVis.length ? srcVis : srcAll);
+    const target = averageWorldPoints(dstVis.length ? dstVis : dstAll);
+    if (source || target) centroids.set(r.id, { source, target });
+  }
+  return centroids;
+}
+
+function sampleLayeredArc(
+  from: WorldPoint,
+  to: WorldPoint,
+  canonicalReverse: boolean,
+  lane: number,
+  spacing: number,
+): WorldPoint[] {
+  const planarDist = Math.hypot(to.x - from.x, to.y - from.y);
+  const zDiff = Math.abs(to.z - from.z);
+  // Make cross-subgraph arcs clearly rise above flat intra-subgraph deck edges.
+  const zLift = zDiff > 1e-4
+    ? Math.min(spacing * 0.62, Math.max(spacing * 0.24, planarDist * 0.13))
+    : Math.min(spacing * 0.85, Math.max(spacing * 0.34, planarDist * 0.18));
+  const [ca, cb] = canonicalReverse ? [to, from] : [from, to];
+  const dx = cb.x - ca.x, dy = cb.y - ca.y;
+  const plen = Math.hypot(dx, dy) || 1;
+  const px = -dy / plen, py = dx / plen;
+  const bow = lane * Math.min(spacing * 0.34, Math.max(spacing * 0.12, planarDist * 0.12));
+  const ctrl: WorldPoint = {
+    x: (from.x + to.x) / 2 + px * bow,
+    y: (from.y + to.y) / 2 + py * bow,
+    z: Math.max(from.z, to.z) + zLift,
+  };
+  const steps = 14;
+  const points: WorldPoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, mt = 1 - t;
+    points.push({
+      x: mt * mt * from.x + 2 * mt * t * ctrl.x + t * t * to.x,
+      y: mt * mt * from.y + 2 * mt * t * ctrl.y + t * t * to.y,
+      z: mt * mt * from.z + 2 * mt * t * ctrl.z + t * t * to.z,
+    });
+  }
+  return points;
 }
 
 function createLineCache(world:SpatialWorld,index:GranularityIndex){
@@ -141,12 +244,13 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
     return branches;
   }
 
-  function original(e:GraphEdge):EdgeGeometry|undefined {
+  function original(e:GraphEdge,displayIds:readonly [string,string]):EdgeGeometry|undefined {
+    const [a,b]=displayIds;
     const known=originals.get(e);
-    if(known)return known;
-    const from=spatialAnchor(world,e.sourceNodeId),to=spatialAnchor(world,e.targetNodeId);
+    if(known?.line.displayIds?.[0]===a&&known.line.displayIds[1]===b)return known;
+    const from=spatialAnchor(world,a),to=spatialAnchor(world,b);
     const outside=index.edgeScopes.get(e.edgeId)==='outside';
-    let points:WorldPoint[],crossing:Link|undefined;
+    let points:WorldPoint[],crossing:Link|undefined,crossSubgraph:SpatialLine['crossSubgraph'];
     if(outside){
       const n=from??to;
       if(!n)return;
@@ -154,13 +258,18 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
       const stub={x:n.x+side*dist,y:n.y+dist*.15,z:n.z+dist*.12};
       points=from?[n,stub]:[stub,n];
     }else{
-      if(!from||!to)return;
+      if(!from||!to||a===b)return;
       const owner=(id:string)=>world.nodes.get(id)?.owner??id;
-      if(owner(e.sourceNodeId)!==owner(e.targetNodeId))crossing=link(e);
-      points=(!crossing&&localDeck()?.internal(e))||[from,to];
+      const srcGroup=owner(a),dstGroup=owner(b);
+      if(srcGroup!==dstGroup){
+        crossing={...link(e),source:a,target:b};
+        crossSubgraph={sourceGroupId:srcGroup,targetGroupId:dstGroup};
+      }
+      points=(!crossing&&!world.displayOffsets?.has(a)&&!world.displayOffsets?.has(b)&&
+        a===e.sourceNodeId&&b===e.targetNodeId&&localDeck()?.internal(e))||[from,to];
     }
     const geometry:EdgeGeometry={edge:e,crossing,line:{id:e.edgeId,kind:outside?'outside':'edge',points,
-      count:1,directed:e.directed,name:e.edgeContent||(outside?'画布外关系':'知识关系')}};
+      count:1,directed:e.directed,name:e.edgeContent||(outside?'画布外关系':'知识关系'),crossSubgraph,displayIds}};
     originals.set(e,geometry);
     return geometry;
   }
@@ -169,28 +278,16 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
     const r=index.relations.get(residual.id)??residual;
     const known=pairs.get(r);
     if(known)return known;
-    const source=world.groups.get(r.sourceSubgraphId),target=world.groups.get(r.targetSubgraphId);
-    const fromPoints:WorldPoint[]=[],toPoints:WorldPoint[]=[];
-    // Geometry of a residual relation uses the original members so revealing
-    // one member does not move its remaining semantic pair to a new centroid.
-    if(source?.shape==='sphere'&&target){
-      for(const id of r.memberEdgeIds){
-        const e=index.edgesById.get(id);
-        if(!e)continue;
-        const a=spatialAnchor(world,e.sourceNodeId),b=spatialAnchor(world,e.targetNodeId);
-        if(!a||!b)continue;
-        // A nested endpoint may now meet the rim of its folded ancestor.
-        let owner:string|undefined=world.nodes.get(e.sourceNodeId)?.owner??e.sourceNodeId;
-        while(owner && owner!==r.sourceSubgraphId && owner!==r.targetSubgraphId)owner=index.parents.get(owner);
-        const forward=owner===r.sourceSubgraphId;
-        fromPoints.push(forward?a:b);toPoints.push(forward?b:a);
-      }
-    }
-    const pair={id:r.id,from:r.sourceSubgraphId,to:r.targetSubgraphId,fromPoints,toPoints};
+    const pair={id:r.id,from:r.sourceSubgraphId,to:r.targetSubgraphId};
     pairs.set(r,pair);
     return pair;
   }
-  function routeMembers(crossings:EdgeGeometry[],coarse:ReturnType<typeof router.overview>,summaries:SpatialLine[]){
+  function routeMembers(
+    crossings:EdgeGeometry[],
+    coarse:ReturnType<typeof router.overview>,
+    summaries:SpatialLine[],
+    trunkOptions?:{visibleGroupIds?:ReadonlySet<string>;memberWeight?:number},
+  ){
     if(!memberDirectory){
       const relations=new Map<string,{sourceSubgraphId:string;targetSubgraphId:string}>();
       for(const [edgeId,pairId] of index.relationOfEdge){
@@ -202,6 +299,7 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
       memberDirectory={relations};
     }
     const seeds:SpatialLine[]=[];
+    const memberCentroids=new Map<string,{source?:WorldPoint;target?:WorldPoint}>();
     for(const {edge,line} of crossings){
       const pairId=index.relationOfEdge.get(edge.edgeId)!;
       const pair=index.relations.get(pairId)!,gates=coarse.get(pairId)?.gates;
@@ -209,12 +307,17 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
       const forward=memberDirectory.relations.get(line.id)!.sourceSubgraphId===pair.sourceSubgraphId;
       const points=forward?[gates[0].point,gates[1].point]:[gates[1].point,gates[0].point];
       seeds.push({...line,points});
+      const src=spatialAnchor(world,edge.sourceNodeId),dst=spatialAnchor(world,edge.targetNodeId);
+      if(src||dst)memberCentroids.set(line.id,{source:src,target:dst});
     }
     const occupied=summaries.map(l=>{
       const {sourceSubgraphId,targetSubgraphId}=index.relations.get(l.id)!;
       return {id:l.id,sourceSubgraphId,targetSubgraphId,points:l.points};
     });
-    const routes=routeOrthogonalTrunks(world,memberDirectory,seeds,'original',occupied);
+    const routes=routeOrthogonalTrunks(world,memberDirectory,seeds,'original',occupied,{
+      ...trunkOptions,
+      memberCentroids:memberCentroids.size?memberCentroids:undefined,
+    });
     return new Map(routes.map(l=>{
       const trunk=l.points,known=completeMembers.get(trunk);
       if(known)return [l.id,known];
@@ -232,52 +335,89 @@ function createLineCache(world:SpatialWorld,index:GranularityIndex){
 // Publishing a new world or membership index invalidates the entire geometry
 // cache. Switching granularity on a fixed world changes only port occupancy.
 const lineCaches=new WeakMap<SpatialWorld,ReturnType<typeof createLineCache>>();
-export function spatialLines(world:SpatialWorld,index:GranularityIndex,scene:GranularityProjection){
+export function spatialLines(world:SpatialWorld,index:GranularityIndex,scene:GranularityProjection,scope:ObservationScope='all',
+  compactedEdgeIds?:ReadonlySet<string>):SpatialLine[]{
+  if(world.shape.surface||world.nebula)return sphericalLines(world,index,scene);
   let cache=lineCaches.get(world);
   if(!cache||cache.index!==index){
     cache=createLineCache(world,index);
     lineCaches.set(world,cache);
   }
-  const layered=world.shape.groups[0]?.shape==='plane'&&!!index.relationOfEdge;
+  const neighborsLayered=scope==='neighbors';
   const lines:SpatialLine[]=[],inside:EdgeGeometry[]=[],crossings:Link[]=[];
   const memberCrossings:EdgeGeometry[]=[];
+  const foldedDirectCrossings = new Set<string>();
   const pairs=new Map(scene.relations.map(r=>[r.id,cache.endpoints(r)]));
   for(const e of scene.edges){
-    const geometry=cache.original(e);
+    const geometry=cache.original(e,projectedEdgeEndpoints(scene,e));
     if(!geometry)continue;
     if(geometry.line.kind==='outside')lines.push(geometry.line);
     else inside.push(geometry);
-    if(geometry.crossing){
-      const pairId=layered&&index.relationOfEdge.get(e.edgeId);
-      if(pairId){
-        memberCrossings.push(geometry);
-        if(!pairs.has(pairId))pairs.set(pairId,cache.endpoints(index.relations.get(pairId)!));
-      }else crossings.push(geometry.crossing);
+    if(geometry.crossing&&!neighborsLayered){
+        const [dispA,dispB]=geometry.line.displayIds??[e.sourceNodeId,e.targetNodeId];
+        const usesFoldedRep=dispA!==e.sourceNodeId||dispB!==e.targetNodeId;
+        if(usesFoldedRep){
+          // Route folded-representative single edges directly between visible anchors
+          // so ports never point at hidden interior node coordinates.
+          foldedDirectCrossings.add(e.edgeId);
+        }else{
+          const pairId=index.relationOfEdge.get(e.edgeId);
+          if(pairId){
+            memberCrossings.push(geometry);
+            if(!pairs.has(pairId))pairs.set(pairId,cache.endpoints(index.relations.get(pairId)!));
+          }else crossings.push(geometry.crossing);
+        }
     }
   }
   const detailed=crossings.length?cache.router.detailed(crossings):undefined;
-  for(const geometry of inside){
-    if(geometry.crossing&&detailed){
-      const points=detailed[geometry.crossing.id];
-      if(points&&points!==geometry.line.points)geometry.line={...geometry.line,points};
+  // Neighbor arcs & folded-representative single edges attach directly to visible anchors.
+  const parallelDirect = new Map<string, EdgeGeometry[]>();
+  if (neighborsLayered || foldedDirectCrossings.size > 0) {
+    for (const geometry of inside) {
+      if (!geometry.crossing) continue;
+      if (!neighborsLayered && !foldedDirectCrossings.has(geometry.line.id)) continue;
+      const [a,b]=geometry.line.displayIds!;
+      const key = a < b ? `${a}\0${b}` : `${b}\0${a}`;
+      const list = parallelDirect.get(key);
+      if (list) list.push(geometry); else parallelDirect.set(key, [geometry]);
     }
-    lines.push(geometry.line);
   }
+  for(const geometry of inside){
+    let outLine = geometry.line;
+    if(geometry.crossing&&detailed&&!foldedDirectCrossings.has(geometry.line.id)){
+      const points=detailed[geometry.crossing.id];
+      if(points&&points!==outLine.points)outLine={...outLine,points};
+    } else if ((neighborsLayered || foldedDirectCrossings.has(geometry.line.id)) && geometry.crossing) {
+      const [a,b]=geometry.line.displayIds!;
+      const key = a < b ? `${a}\0${b}` : `${b}\0${a}`;
+      const group = parallelDirect.get(key);
+      const from = spatialAnchor(world, a), to = spatialAnchor(world, b);
+      if (from && to) {
+        const idx = group ? group.indexOf(geometry) : 0;
+        const lane = group && group.length > 1 ? idx - (group.length - 1) / 2 : 0;
+        outLine = { ...outLine, points: sampleLayeredArc(from, to, a > b, lane, world.shape.spacing), compacted: compactedEdgeIds?.has(outLine.id) };
+      }
+    }
+    lines.push(outLine);
+  }
+  const visibleGroupIds = scope !== 'all' ? scene.groupIds : undefined;
   const descriptors=[...pairs.values()];
-  const coarse=layered?cache.router.rims(descriptors):cache.router.overview(descriptors);
+  const coarse=cache.router.rims(descriptors);
   const summaries:SpatialLine[]=[];
   for(const r of scene.relations){
     const path=coarse.get(r.id);
     if(!path)continue;
-    const line:SpatialLine={id:r.id,kind:'relation',points:path.points,count:r.relationCount,directed:r.directed,
+    const line:SpatialLine={id:r.id,kind:'relation',points:path.points,count:r.memberEdgeIds.length,directed:r.directed,
+      displayIds:[r.sourceSubgraphId,r.targetSubgraphId],
       name:[world.groups.get(r.sourceSubgraphId)?.name,r.directed?'→':'—',world.groups.get(r.targetSubgraphId)?.name,
         '·',r.relationCount+' 条关系',r.summary].filter(Boolean).join(' ')};
     summaries.push(line);
   }
-  if(world.shape.groups[0]?.shape!=='plane')return lines.concat(summaries);
-  const routed=layered?planLayeredLines(world,index,scene,summaries):summaries;
+  const memberCentroids=summaries.length?computeMemberCentroids(world,index,scene):undefined;
+  const memberWeight=scope!=='all'?0.55:0.25;
+  const routed=planLayeredLines(world,index,scene,summaries,{visibleGroupIds,memberCentroids,memberWeight});
   if(memberCrossings.length){
-    const completed=cache.routeMembers(memberCrossings,coarse,routed);
+    const completed=cache.routeMembers(memberCrossings,coarse,routed,{visibleGroupIds,memberWeight});
     for(let i=0;i<lines.length;i++)lines[i]=completed.get(lines[i].id)??lines[i];
   }
   if(!routed.length||!scene.nodeIds?.size)return lines.concat(routed);

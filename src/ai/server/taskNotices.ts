@@ -41,9 +41,14 @@ export function queueNotebookNotices(state: AppSnapshot, notebook: Workspace, ki
   const changes = kind === 'work'
     ? [...new Set([...before, ...after].map(note => note.id))].map(id => {
       const old = before.find(note => note.id === id), note = after.find(note => note.id === id);
+      const isArchived = !note && Boolean(notebook.archivedWorkNotes?.some(a => a.id === id));
       return { key: JSON.stringify(['note', notebook.id, id]), before: hash(noteValue(old)), after: hash(noteValue(note)),
-        data: note ? { notebookId: notebook.id, noteId: id, version: note.version, content: note.text, type: note.type, sourceRefs: note.sourceRefs, replaces: id }
-          : { notebookId: notebook.id, noteId: id, deleted: true }, sources: note?.sourceRefs ?? [] };
+        data: note
+          ? { notebookId: notebook.id, noteId: id, version: note.version, content: note.text, type: note.type, sourceRefs: note.sourceRefs, replaces: id }
+          : isArchived
+            ? { notebookId: notebook.id, noteId: id, archived: true }
+            : { notebookId: notebook.id, noteId: id, deleted: true },
+        sources: note?.sourceRefs ?? [] };
     })
     : [{ key: JSON.stringify(['requirements', notebook.id]), before: hash(before.map(noteValue)), after: hash(after.map(noteValue)),
       data: { notebookId: notebook.id, requirements: structuredClone(after), replaces: 'previous_user_requirements' }, sources: [] }];
@@ -89,7 +94,7 @@ export function taskNoticeEntry(notice: TaskNotice): PromptEntry {
   const data = JSON.parse(notice.content).user_edit.data;
   return { id: `record:${notice.id}:${notice.version}`, taskId: notice.taskId, noticeId: notice.id, category: 'progress', lifecycle: 'durable', representation: 'body',
     coverage: [{ taskId: notice.taskId!, recordId: notice.id, version: notice.version, start: 0, end: notice.content.length }],
-    ...(notice.kind === 'note_edit' ? { contextUpdate: { kind: 'note' as const, notebookId: data.notebookId, refId: data.noteId, version: data.version ?? 0, deleted: !!data.deleted } } : {}),
+    ...(notice.kind === 'note_edit' ? { contextUpdate: { kind: 'note' as const, notebookId: data.notebookId, refId: data.noteId, version: data.version ?? 0, deleted: !!data.deleted, ...(data.archived ? { archived: true } : {}) } } : {}),
     messages: [{ role: 'user', content: JSON.stringify({ task_progress: { recordId: notice.id, content: notice.content } }) }] };
 }
 /** Only the transaction immediately submitting the execution-model request can seal a batch. */

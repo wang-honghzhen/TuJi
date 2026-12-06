@@ -2,8 +2,8 @@ import { modeOf } from '@/v3/design';
 import { TEMPORARY_LIMIT, DESKTOP_TEMPORARY_CANVAS, GLOBAL_TEMPORARY_CANVAS, isDesktopTemporary, isIndependentTemporary,
   hasUnfinishedTask, touchTemporary, nextTemporaryNumber, normalizeTemporaryNumbers, temporaryMode as sessionTemporaryMode } from '../temporaryModes';
 import type { TemporaryMode } from '../domain';
-import { installPromptFork } from './promptFork';
-import { sessionGraphReferences } from './graphReferences';
+import { installPromptFork, stageReferencedSummaryIds } from './promptFork';
+import { canvasGraphReferences, sessionGraphReferences } from './graphReferences';
 import { ensureSessionContext, residentSessionTaskIds, type OrderedTaskSelection } from '../sessionContext';
 import { assembleCreatedSession, type SessionCreationAssembler } from './sessionCreationAssembler';
 import { copySelectedSummaries, snapshotEvidence } from './historyRepresentations';
@@ -13,15 +13,45 @@ import { SESSION_TITLE_LIMIT, TERMINAL_TASK_STATUSES } from '../domain';
 import { getCanvasPaths } from '@/v3/paths';
 import { requireValue, text } from './errors';
 import { Repository, hash, id, now } from './repository';
+import type { ColdSourceStore } from './coldStore';
 import { messageAttachments, withNoteProvenance, sectionBudgets } from '../memory';
 import { estimateTokens } from '../tokens';
 import { historyTurns, isCompletedHistoryTask } from '../history';
-import { writableNotebook, assertNotebookCapacity, editNotebookContent, deleteNotebookEntry } from './notebooks';
+import { writableNotebook, assertNotebookCapacity, editNotebookContent, deleteNotebookEntry, archiveNotebookEntries, restoreArchivedNotebookEntry } from './notebooks';
 import { notebookWorkspace } from '../notebook';
 import { resolveNoteReference } from '../noteReferences';
 import { queueNotebookNotices } from './taskNotices';
 
-function initializeInheritance(state: AppSnapshot, session: Session, selection: OrderedTaskSelection[]): void {
+function collectReferencedNoteVersions(source: Workspace, roots: Note[]): Note[] {
+  const keyOf = (noteId: string, version: number) => `${noteId}:${version}`;
+  const versions = source.noteVersions ?? [];
+  const visited = new Set<string>(roots.map(n => keyOf(n.id, n.version)));
+  const collected = new Map<string, Note>();
+  const queue: Note[] = [...roots];
+  for (const root of roots) {
+    const exact = versions.find(v => v.id === root.id && v.version === root.version);
+    if (exact) collected.set(keyOf(exact.id, exact.version), exact);
+  }
+  while (queue.length) {
+    const current = queue.pop()!;
+    for (const ref of current.sourceRefs) {
+      if (ref.kind !== 'note') continue;
+      const matches = typeof ref.version === 'number'
+        ? versions.filter(v => v.id === ref.id && v.version === ref.version)
+        : versions.filter(v => v.id === ref.id);
+      for (const v of matches) {
+        const key = keyOf(v.id, v.version);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        collected.set(key, v);
+        queue.push(v);
+      }
+    }
+  }
+  return copy([...collected.values()]);
+}
+
+function initializeInheritance(state: AppSnapshot, session: Session, selection: OrderedTaskSelection[], inheritNotes?: boolean): void {
   const workspace = state.workspaces.find(w => w.id === session.workspaceId)!;
   const context = ensureSessionContext(state, workspace);
   context.taskOrder = selection.map(t => t.taskId);
@@ -34,9 +64,48 @@ function initializeInheritance(state: AppSnapshot, session: Session, selection: 
     context.receiptedNoticeIds = [...new Set([...context.receiptedNoticeIds ?? [], ...source?.receiptedNoticeIds ?? []])];
   }
   const sources = [...new Set(selection.map(t => t.sessionId))];
-  if (session.mode !== 'temporary' && sources.length === 1) {
-    const source = state.workspaces.find(w => w.sessionId === sources[0])!;
-    workspace.workNotes = copy(source.workNotes); workspace.pinnedNotes = copy(source.pinnedNotes);
+  const isSingleParent = sources.length === 1;
+  const shouldCopyNotes = session.mode !== 'temporary' && (isSingleParent ? inheritNotes !== false : inheritNotes === true);
+  if (shouldCopyNotes && sources.length >= 1) {
+    if (isSingleParent) {
+      const parentSession = state.sessions.find(s => s.id === sources[0]);
+      const source = state.workspaces.find(w => w.sessionId === sources[0])!;
+      // Copy-on-Write: preserve original note.id & version AND copy referenced noteVersions closure
+      // so PromptFork stays valid on first turn with zero SOURCE_CHANGED errors!
+      workspace.workNotes = copy(source.workNotes).map(note => ({
+        ...note,
+        copiedFrom: note.copiedFrom ?? {
+          notebookId: source.id,
+          sessionId: sources[0],
+          sessionTitle: parentSession?.title,
+          noteId: note.id,
+          version: note.version,
+        },
+        authoredBySessionTitle: note.authoredBySessionTitle ?? parentSession?.title,
+      }));
+      workspace.archivedWorkNotes = copy(source.archivedWorkNotes ?? []);
+      workspace.pinnedNotes = copy(source.pinnedNotes);
+      const closure = collectReferencedNoteVersions(source, [...workspace.workNotes, ...(workspace.archivedWorkNotes ?? []), ...workspace.pinnedNotes]);
+      if (closure.length) workspace.noteVersions = closure;
+    } else {
+      // Multi-parent explicit opt-in: copy unique notes with fresh IDs and structured copiedFrom metadata.
+      const merged: Note[] = [];
+      for (const sid of sources) {
+        const parentSession = state.sessions.find(s => s.id === sid);
+        const source = state.workspaces.find(w => w.sessionId === sid);
+        if (!source) continue;
+        for (const note of source.workNotes) {
+          merged.push({
+            ...copy(note),
+            id: id('note:'),
+            version: 1,
+            copiedFrom: { notebookId: source.id, sessionId: sid, sessionTitle: parentSession?.title, noteId: note.id, version: note.version },
+            authoredBySessionTitle: note.authoredBySessionTitle ?? parentSession?.title,
+          });
+        }
+      }
+      workspace.workNotes = merged;
+    }
   }
 }
 
@@ -69,7 +138,7 @@ export interface InheritanceOutcome {
 }
 export interface InheritancePreview extends InheritanceMaterial, InheritanceOutcome {}
 export interface CreateSessionResult extends Session { inheritance: InheritanceOutcome }
-export interface CreateSessionInput { canvasId: string; mode?: SessionMode; title?: string; parentSessionId?: string; orderedTasks?: OrderedTaskSelection[]; expectedPreviewHash?: string; sourceSessionId?: string; temporaryMode?: TemporaryMode; expectedForkFingerprint?: string }
+export interface CreateSessionInput { canvasId: string; mode?: SessionMode; title?: string; parentSessionId?: string; orderedTasks?: OrderedTaskSelection[]; inheritNotes?: boolean; expectedPreviewHash?: string; sourceSessionId?: string; temporaryMode?: TemporaryMode; expectedForkFingerprint?: string }
 export interface UpdateSessionInput { sessionId: string; title?: string; lifecycle?: Session['lifecycle'] }
 export interface SaveNoteInput { sessionId: string; kind: 'pinned' | 'work'; text: string; sourceRefs?: SourceRef[];
   noteId?: string; expectedVersion?: number; type?: Note['type']; lifecycle?: Note['lifecycle']; taskId?: string; clientRequestId?: string }
@@ -82,9 +151,12 @@ function invalidateRequirementResponses(state: AppSnapshot, workspace: Workspace
   }
 }
 
-const sourceKey = (source: SourceRef) => JSON.stringify([source.kind, source.id, source.version, source.start ?? null, source.end ?? null, source.page ?? null, source.tracking ?? null]);
-const uniqueSources = (sources: SourceRef[]) => [...new Map(sources.map(source => [sourceKey(source), {
-  kind: source.kind, id: source.id, version: source.version, ...(source.tracking ? { tracking: source.tracking } : {}),
+const sourceKey = (source: SourceRef) => JSON.stringify([source.kind, source.id, source.version, source.versionKey ?? null, source.start ?? null, source.end ?? null, source.page ?? null, source.tracking ?? null]);
+const uniqueSources = (sources: SourceRef[]): SourceRef[] => [...new Map(sources.map(source => [sourceKey(source), {
+  kind: source.kind, id: source.id, version: source.version,
+  ...(source.versionKey ? { versionKey: source.versionKey } : {}),
+  ...(source.parseGeneration !== undefined ? { parseGeneration: source.parseGeneration } : {}),
+  ...(source.tracking ? { tracking: source.tracking } : {}),
   ...(source.start === undefined ? {} : { start: source.start, end: source.end }),
   ...(source.page === undefined ? {} : { page: source.page }),
 }])).values()];
@@ -108,7 +180,7 @@ function inheritedOf(state: AppSnapshot, workspace: Workspace): SnapshotMaterial
     .filter((snapshot): snapshot is SnapshotMaterial => Boolean(snapshot && !snapshot.revoked));
 }
 
-function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: OrderedTaskSelection[]): InheritanceMaterial {
+function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: OrderedTaskSelection[], cold?: ColdSourceStore): InheritanceMaterial {
   canvasExists(state, canvasId);
   requireValue(Array.isArray(orderedTasks) && orderedTasks.length <= 10000, '任务选择无效');
   requireValue(orderedTasks.every(t => t && typeof t.sessionId === 'string' && typeof t.taskId === 'string'), '任务选择无效');
@@ -128,21 +200,153 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
     const messages = sourceTaskIds.flatMap(taskId => copy(turns.find(t => t.taskId === taskId)!.messages.filter(m => m.status === 'complete')));
     const ids = new Set(sourceTaskIds), messageIds = new Set(messages.map(m => m.id));
     const localIds = new Set(state.tasks.filter(t => t.workspaceId === workspace.id).map(t => t.id));
-    const toolCalls = [...new Map([...state.toolCalls.filter(c => localIds.has(c.taskId)), ...memories.flatMap(m => m.toolCalls ?? [])]
-      .filter(c => ids.has(c.taskId) && ['completed', 'rejected'].includes(c.status)).map(c => [c.id, copy(c)])).values()];
+    const temporaryArtifactIds = new Set<string>([
+      ...state.artifacts.filter(a => a.temporary).map(a => a.id),
+      ...(cold ? cold.listCanvasSources(canvasId, true).filter(s => s.temporary).map(s => s.id) : []),
+    ]);
+    const rawToolCalls = [...new Map([...state.toolCalls.filter(c => localIds.has(c.taskId)), ...memories.flatMap(m => m.toolCalls ?? [])]
+      .filter(c => ids.has(c.taskId) && ['completed', 'rejected'].includes(c.status))
+      .map(c => [c.id, copy(c)] as const)).values()];
+    // Compute direct + transitive temporary-artifact taint across ALL live & snapshot tool calls
+    // (identical to taskArchive & historyAuth) so even cross-session indirect chains are redacted on fork!
+    const allTaintCalls = [...state.toolCalls, ...state.snapshots.flatMap(m => m.toolCalls ?? [])];
+    const taintedCallIds = new Set<string>();
+    const directTouchesTemp = (c: ToolCallRecord): boolean => {
+      if (c.result?.includes('"privateTemporaryOmitted":true')) return true;
+      if (!temporaryArtifactIds.size) return false;
+      for (const aid of c.attachmentRead?.artifactIds ?? []) if (temporaryArtifactIds.has(aid)) return true;
+      for (const entry of c.attachmentProtection?.entries ?? []) if (entry.artifactId && temporaryArtifactIds.has(entry.artifactId)) return true;
+      for (const s of c.resultSources ?? []) if (s.kind === 'artifact' && temporaryArtifactIds.has(s.id)) return true;
+      for (const img of c.resultImages ?? []) if (temporaryArtifactIds.has(img.artifactId)) return true;
+      for (const aid of temporaryArtifactIds) {
+        if (c.arguments?.includes(aid) || c.result?.includes(aid)) return true;
+      }
+      return false;
+    };
+    for (const c of allTaintCalls) if (directTouchesTemp(c)) taintedCallIds.add(c.id);
+    if (taintedCallIds.size) {
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const c of allTaintCalls) {
+          if (taintedCallIds.has(c.id)) continue;
+          for (const tid of taintedCallIds) {
+            if (c.arguments?.includes(tid) || c.result?.includes(tid)) {
+              taintedCallIds.add(c.id);
+              grew = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    const toolCalls = rawToolCalls.map(cloned => {
+      if (taintedCallIds.has(cloned.id)) {
+        cloned.arguments = '{}';
+        cloned.result = JSON.stringify({ status: 'omitted', bodyOmitted: true, privateTemporaryOmitted: true });
+        delete cloned.resultImages;
+        cloned.resultSources = [];
+        delete cloned.attachmentRead;
+        delete cloned.attachmentProtection;
+      }
+      return cloned;
+    });
     const operations = [...new Map(sourceTaskIds.flatMap(taskId => turns.find(t => t.taskId === taskId)!.operations).map(c => [c.id, copy(c)])).values()];
     const attachmentRefs = uniqueSources(messages.flatMap(m => messageAttachments(m, state)));
-    const artifacts = attachmentRefs.map(ref => {
-      const artifact = [...state.artifacts, ...memories.flatMap(m => m.artifacts ?? [])].find(a => a.id === ref.id && a.version === ref.version && a.status !== 'deleted');
-      requireValue(artifact, '所选任务的附件版本不可用', 'MISSING_DEPENDENCY'); return copy(artifact);
+    const excludedTempArtifactIds = new Set<string>();
+    const isTemporaryArtifactId = (artId: string) =>
+      state.artifacts.some(a => a.id === artId && a.temporary)
+      || Boolean(cold?.listCanvasSources(canvasId, true).some(s => s.id === artId && s.temporary));
+    const artifacts = attachmentRefs.flatMap(ref => {
+      // When `ref.versionKey` is missing (e.g. a legacy v3 task whose original g1 was lost), NEVER
+      // bind a newer parseGeneration (`g2+`) as fake historical evidence!
+      const matchArt = (a: Artifact) =>
+        a.id === ref.id && a.version === ref.version && a.status !== 'deleted' && !a.temporary
+        && (ref.versionKey ? a.versionKey === ref.versionKey : (a.parseGeneration ?? 1) <= 1);
+      let artifact = state.artifacts.find(matchArt)
+        ?? memories.flatMap(m => (m.artifacts ?? []).filter(a => !a.temporary)).find(matchArt);
+      if (!artifact && cold && ref.versionKey) {
+        // Hot state.artifacts may have advanced to a newer parseGeneration (e.g. g2) while
+        // completed tasks still hold the immutable prior generation (g1) in cold SQLite.
+        const ver = cold.getSourceVersion(ref.versionKey);
+        const coldSource = cold.listCanvasSources(canvasId, true).find(s => s.id === ref.id);
+        const authorized = Boolean(
+          ver && ver.sourceId === ref.id && ver.version === ref.version
+          && ver.canvasId === canvasId && ver.status !== 'deleted'
+          && !coldSource?.temporary
+          && (
+            cold.hasAuthorizedVersionHold(ref.versionKey, sourceTaskIds, [workspace.id], memories.map(m => m.id))
+            || (coldSource && coldSource.lifecycle !== 'deleted' && coldSource.currentVersionKey === ref.versionKey)
+          ),
+        );
+        if (authorized && ver) {
+          artifact = {
+            id: ver.sourceId,
+            workspaceId: coldSource?.workspaceId ?? workspace.id,
+            canvasId: ver.canvasId,
+            sourceId: ver.sourceId,
+            version: ver.version,
+            parseGeneration: ver.parseGeneration,
+            versionKey: ver.versionKey,
+            folderPath: coldSource?.folderPath ?? '/',
+            name: ver.name,
+            mimeType: ver.mimeType,
+            size: ver.size,
+            hash: ver.sourceHash,
+            status: ver.status,
+            ingestPhase: ver.ingestPhase,
+            capabilities: ver.capabilities,
+            brief: ver.brief,
+            lifecycle: coldSource?.lifecycle ?? 'active',
+            visualState: ver.visualState,
+            width: ver.width,
+            height: ver.height,
+            firstFrameOnly: ver.firstFrameOnly,
+            pages: ver.pages,
+            ocrPages: ver.ocrPages,
+            failedPages: ver.failedPages,
+            error: ver.error,
+            chunkCount: cold.getChunkIdsByArtifact({ id: ver.sourceId, version: ver.version, parseGeneration: ver.parseGeneration, versionKey: ver.versionKey, chunks: [] }).length,
+            chunks: [],
+            createdAt: ver.createdAt,
+          };
+        }
+      }
+      if (!artifact) {
+        // Temporary delivery-only files are intentionally excluded from child inheritance snapshots.
+        if (isTemporaryArtifactId(ref.id)) {
+          excludedTempArtifactIds.add(ref.id);
+          return [];
+        }
+        requireValue(artifact, '所选任务的附件版本不可用', 'MISSING_DEPENDENCY');
+      }
+      return [copy(artifact!)];
     });
+    for (const m of messages) {
+      for (const s of m.sourceRefs) {
+        if (s.kind === 'artifact' && isTemporaryArtifactId(s.id)) excludedTempArtifactIds.add(s.id);
+      }
+      if (excludedTempArtifactIds.size) {
+        if (m.attachments?.length) {
+          m.attachments = m.attachments.filter(a => !(a.kind === 'artifact' && excludedTempArtifactIds.has(a.id)));
+        }
+        if (m.sourceRefs.length) {
+          m.sourceRefs = m.sourceRefs.filter(s => !(s.kind === 'artifact' && excludedTempArtifactIds.has(s.id)));
+        }
+      }
+    }
     const progressEvents = [...new Map([...(workspace.progressEvents ?? []), ...memories.flatMap(m => m.progressEvents ?? [])]
       .filter(p => ids.has(p.taskId)).map(p => [p.id, copy(p)])).values()];
     const taskNotices = [...new Map([...(workspace.taskNotices ?? []), ...memories.flatMap(m => m.taskNotices ?? [])].filter(n => n.taskId && ids.has(n.taskId)).map(n => [n.id, copy(n)])).values()];
+    const extraSummaryRoots = [
+      ...stageReferencedSummaryIds(workspace.contextStage),
+      ...(workspace.promptFork?.requiredSummaries.map(s => s.id) ?? []),
+    ];
     const summaries = copySelectedSummaries([...(workspace.summaries ?? []), ...memories.flatMap(m => m.summaries ?? [])],
-      snapshotEvidence(messages, toolCalls, progressEvents, [], sourceTaskIds.at(-1) ?? '', state,taskNotices), artifacts);
+      snapshotEvidence(messages, toolCalls, progressEvents, [], sourceTaskIds.at(-1) ?? '', state,taskNotices), artifacts, extraSummaryRoots, cold);
     const boundIds = new Set([...messageIds, ...toolCalls.flatMap(c => [c.id, c.operationId, c.stepId]),
-      ...progressEvents.map(p => p.id),...taskNotices.map(n=>n.id), ...summaries.map(s => s.id), ...artifacts.flatMap(a => [a.id, ...a.chunks.map(c => c.id)])]);
+      ...progressEvents.map(p => p.id),...taskNotices.map(n=>n.id), ...summaries.map(s => s.id),
+      ...artifacts.flatMap(a => [a.id, ...(cold ? cold.getChunkIdsByArtifact(a) : a.chunks.map(c => c.id))])]);
     const completedStepGroups=[...new Map([
       ...state.steps.filter(s=>localIds.has(s.taskId)&&ids.has(s.taskId)&&s.purpose==='agent'&&s.status==='completed')
         .map(s=>({id:s.id,taskId:s.taskId,ordinal:s.ordinal,order:s.completedSequence??messages.find(m=>m.stepId===s.id)?.sequence
@@ -151,7 +355,26 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
     ].filter(g=>toolCalls.some(c=>c.stepId===g.id)||messages.some(m=>m.stepId===g.id)).map(g=>[g.id,copy(g)])).values()];
     const presentationParts = [...new Map([...state.presentationParts ?? [], ...memories.flatMap(m => m.presentationParts ?? [])]
       .filter(p => ids.has(p.taskId)).map(p => [p.id, copy(p)])).values()];
-    const sourceRefs = uniqueSources(messages.flatMap(m => [{kind:'message' as const,id:m.id,version:m.version}, ...m.sourceRefs]));
+    if (taintedCallIds.size) {
+      for (const part of presentationParts) {
+        for (const ev of part.events ?? []) {
+          for (const embedded of ev.calls ?? []) {
+            if (!taintedCallIds.has(embedded.id)) continue;
+            embedded.arguments = '{}';
+            embedded.result = JSON.stringify({ status: 'omitted', bodyOmitted: true, privateTemporaryOmitted: true });
+            delete embedded.resultImages;
+            embedded.resultSources = [];
+            delete embedded.attachmentRead;
+            delete embedded.attachmentProtection;
+          }
+        }
+      }
+    }
+    const sourceRefs = uniqueSources(
+      messages
+        .flatMap(m => [{ kind: 'message' as const, id: m.id, version: m.version }, ...m.sourceRefs])
+        .filter(s => !(s.kind === 'artifact' && excludedTempArtifactIds.has(s.id))),
+    );
     const sourceTaskStates = sourceTaskIds.map(taskId => ({ id:taskId, status:'completed' as const,
       instructionRevision:Math.max(1,...messages.filter(m => m.taskId === taskId).map(m => m.instructionRevision ?? 1)),
       rootUserMessageId:state.tasks.find(t=>t.id===taskId)?.rootUserMessageId??memories.flatMap(m=>m.sourceTaskStates??[]).find(t=>t.id===taskId)?.rootUserMessageId }));
@@ -163,7 +386,7 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
     parents.push({ id:'', createdAt:'', ...material, contentHash:hash(material) });
   }
   const messages = orderedTasks.flatMap(t => parents.find(p => p.sourceSessionId === t.sessionId)!.messages.filter(m => m.taskId === t.taskId));
-  const artifacts = [...new Map(parents.flatMap(p => p.artifacts ?? []).map(a => [`${a.id}:${a.version}`,a])).values()];
+  const artifacts = [...new Map(parents.flatMap(p => p.artifacts ?? []).map(a => [`${a.id}:${a.version}:${a.versionKey ?? ''}`, a])).values()];
   return { orderedTasks: copy(orderedTasks), messages, notes:[], artifacts, operations:parents.flatMap(p => p.operations), toolCalls:parents.flatMap(p => p.toolCalls ?? []),
     sourceRefs:uniqueSources(parents.flatMap(p => p.sourceRefs)), sourceTaskStates:parents.flatMap(p => p.sourceTaskStates),
     provenancePaths:parents.flatMap(p => p.provenancePaths), parents, possibleConflicts:[],
@@ -176,11 +399,12 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
 
 function covers(existing: SourceRef, source: SourceRef): boolean {
   return existing.kind === source.kind && existing.id === source.id && existing.version === source.version
+    && (source.kind !== 'artifact' || source.versionKey === undefined || existing.versionKey === source.versionKey)
     && (source.page === undefined ? existing.page === undefined : source.page === existing.page)
     && (source.start === undefined ? existing.start === undefined : (existing.start !== undefined && source.start >= existing.start && source.end! <= existing.end!));
 }
 
-function validateNoteSources(state: AppSnapshot, session: Session, sources: SourceRef[]): SourceRef[] {
+function validateNoteSources(state: AppSnapshot, session: Session, sources: SourceRef[], cold?: import('./coldStore').ColdSourceStore): SourceRef[] {
   requireValue(Array.isArray(sources) && sources.length <= 500, '笔记来源列表无效');
   const workspace = workspaceOf(state, session), memories = inheritedOf(state, workspace);
   const inheritedSources = memories.flatMap(memory => memory.sourceRefs);
@@ -191,7 +415,9 @@ function validateNoteSources(state: AppSnapshot, session: Session, sources: Sour
     getCanvasPaths(graph, canvas).forEach(row => graphRefs.add(row.id));
     graph.edges.filter(edge => !edge.removed && (graphRefs.has(edge.sourceNodeId) || graphRefs.has(edge.targetNodeId))).forEach(edge => graphRefs.add(edge.edgeId));
   }
-  for (const source of sources) {
+  const normalizedSources: SourceRef[] = [];
+  for (const rawSource of sources) {
+    let source = rawSource;
     requireValue(source && ['message', 'artifact', 'node', 'document', 'edge', 'note', 'snapshot'].includes(source.kind)
       && typeof source.id === 'string' && source.id.length > 0 && source.id.length <= 1000
       && (positiveInteger(source.version) || (typeof source.version === 'string' && source.version.length > 0 && source.version.length <= 1000)), '笔记来源的类型、ID 或版本无效');
@@ -200,11 +426,25 @@ function validateNoteSources(state: AppSnapshot, session: Session, sources: Sour
     requireValue(source.page === undefined || positiveInteger(source.page), '来源页码无效');
     requireValue(source.page === undefined || source.kind === 'artifact', '页码只能用于附件来源');
     requireValue(source.tracking === undefined || ['current','historical'].includes(source.tracking), '来源跟踪方式无效');
-    if (inheritedSources.some(existing => covers(existing, source))) continue;
+    // Non-artifact inherited sources can short-circuit via `covers`; artifacts ALWAYS pass through
+    // exact version resolution & private-temporary authorization so excluded private files or
+    // omitted `versionKey` refs never bypass isolation or silently drift to newer generations.
+    if (source.kind !== 'artifact' && inheritedSources.some(existing => covers(existing, source))) {
+      normalizedSources.push(source);
+      continue;
+    }
     if (source.kind === 'message') {
-      const message = [...state.messages.filter(message => message.workspaceId === workspace.id), ...memories.flatMap(memory => memory.messages)]
+      let message = [...state.messages.filter(message => message.workspaceId === workspace.id), ...memories.flatMap(memory => memory.messages)]
         .find(message => message.id === source.id && message.version === source.version);
-      requireValue(message, '消息来源不属于当前工作区或版本不存在', 'OUT_OF_SCOPE');
+      if (!message) {
+        // Unified Canvas Axiom: work notes may cite completed normal-session messages on the same canvas (historical).
+        const peerWs = new Set(state.sessions.filter(s => s.canvasId === session.canvasId && s.mode !== 'temporary').map(s => s.workspaceId));
+        message = state.messages.find(m =>
+          m.id === source.id && m.version === source.version
+          && peerWs.has(m.workspaceId) && m.status === 'complete'
+          && state.tasks.some(t => t.id === m.taskId && TERMINAL_TASK_STATUSES.includes(t.status)));
+      }
+      requireValue(message, '消息来源不属于当前画布或版本不存在', 'OUT_OF_SCOPE');
       if (source.end !== undefined) requireValue(source.end <= message.text.length, '消息来源片段范围不存在', 'VERSION_CONFLICT');
     } else if (source.kind === 'note') {
       const resolved = resolveNoteReference(state, session.id, source), note = resolved.note;
@@ -214,12 +454,113 @@ function validateNoteSources(state: AppSnapshot, session: Session, sources: Sour
     } else if (source.kind === 'snapshot') {
       requireValue(memories.some(memory => memory.id === source.id && memory.contentHash === source.version), '快照来源不属于当前工作区或版本不存在', 'OUT_OF_SCOPE');
     } else if (source.kind === 'artifact') {
+      const coldSource = cold?.listCanvasSources(session.canvasId, true).find(s => s.id === source.id);
+      const hotTemp = state.artifacts.find(a => a.id === source.id && a.temporary);
+      const isTemporary = Boolean(coldSource?.temporary || hotTemp?.temporary);
+      const tempOwnerWs = coldSource?.workspaceId ?? hotTemp?.workspaceId;
+      const ownTaskIds = new Set<string>(state.tasks.filter(t => t.workspaceId === workspace.id).map(t => t.id));
+      const allowedTaskIds = isTemporary
+        ? ownTaskIds
+        : new Set<string>([...ownTaskIds, ...memories.flatMap(m => m.sourceTaskIds)]);
+
+      // Normalize legacy versionKey-less artifact inputs against bound/inherited/held evidence so saved notes
+      // stay pinned to the exact bound generation (e.g. g1) instead of drifting to live g2 on preview,
+      // including legitimate `note_delivery` recipients whose temporary source session has not yet closed.
+      if (!source.versionKey) {
+        const isAuthorizedCandidateVk = (vk: string) =>
+          !isTemporary
+          || tempOwnerWs === workspace.id
+          || Boolean(cold?.hasAuthorizedVersionHold(vk, ownTaskIds, [workspace.id], workspace.snapshotIds));
+        const boundVks = new Set<string>();
+        for (const m of memories) {
+          for (const a of m.artifacts ?? []) {
+            if (a.id === source.id && a.version === source.version && a.versionKey && isAuthorizedCandidateVk(a.versionKey)) {
+              boundVks.add(a.versionKey);
+            }
+          }
+          for (const r of m.sourceRefs) {
+            if (r.kind === 'artifact' && r.id === source.id && r.version === source.version && r.versionKey && isAuthorizedCandidateVk(r.versionKey)) {
+              boundVks.add(r.versionKey);
+            }
+          }
+        }
+        for (const anchor of workspace.activeSources ?? []) {
+          if (anchor.sourceId === source.id && anchor.version === source.version && anchor.versionKey && isAuthorizedCandidateVk(anchor.versionKey)) {
+            boundVks.add(anchor.versionKey);
+          }
+        }
+        for (const msg of state.messages) {
+          if (msg.workspaceId !== workspace.id) continue;
+          for (const r of [...(msg.attachments ?? []), ...msg.sourceRefs]) {
+            if (r.kind === 'artifact' && r.id === source.id && r.version === source.version && r.versionKey && isAuthorizedCandidateVk(r.versionKey)) {
+              boundVks.add(r.versionKey);
+            }
+          }
+        }
+        if (isTemporary && cold) {
+          for (const vk of cold.listSourceVersionKeysForSource(source.id)) {
+            const ver = cold.getSourceVersion(vk);
+            if (ver && ver.version === source.version && ver.status !== 'deleted' && ver.canvasId === session.canvasId
+              && cold.hasAuthorizedVersionHold(vk, ownTaskIds, [workspace.id], workspace.snapshotIds)) {
+              boundVks.add(vk);
+            }
+          }
+        }
+        if (boundVks.size > 1) {
+          requireValue(false, '该附件存在多个候选解析版本，请显式指定 versionKey', 'SOURCE_VERSION_AMBIGUOUS');
+        }
+        if (boundVks.size === 1) {
+          source = { ...source, versionKey: [...boundVks][0] };
+        }
+      }
+
       const attached = new Set([...workspace.artifactIds, ...state.tasks.filter(task => task.workspaceId === workspace.id).flatMap(task => task.inputBindings.artifactIds)]);
-      const artifact = [...state.artifacts.filter(value => value.workspaceId === workspace.id), ...memories.flatMap(memory => memory.artifacts ?? [])].find(value => value.id === source.id && value.version === source.version && value.status !== 'deleted');
-      for (const memory of memories) for (const file of memory.artifacts ?? []) attached.add(file.id);
-      requireValue(artifact && attached.has(source.id), '附件来源未附加到当前工作区或版本不存在', 'OUT_OF_SCOPE');
-      if (source.start !== undefined) requireValue(artifact.chunks.some(chunk => source.start! >= chunk.start && source.end! <= chunk.end && (source.page === undefined || source.page === chunk.page)), '附件片段未解析或范围不存在', 'VERSION_CONFLICT');
-      if (source.page !== undefined) requireValue(artifact.chunks.some(chunk => chunk.page === source.page), '附件页未成功解析', 'VERSION_CONFLICT');
+      let artifact = [
+        ...state.artifacts.filter(value => value.workspaceId === workspace.id || (!value.temporary && value.canvasId === session.canvasId)),
+        ...memories.flatMap(memory => (memory.artifacts ?? []).filter(value => !value.temporary || value.workspaceId === workspace.id)),
+      ].find(value =>
+        value.id === source.id && value.version === source.version && value.status !== 'deleted'
+        && (!isTemporary || value.workspaceId === workspace.id)
+        && (!source.versionKey || value.versionKey === source.versionKey));
+      for (const memory of memories) {
+        for (const file of memory.artifacts ?? []) {
+          if (!file.temporary || file.workspaceId === workspace.id) attached.add(file.id);
+        }
+      }
+      if (!artifact && cold && source.versionKey) {
+        const ver = cold.getSourceVersion(source.versionKey);
+        const exactHold = cold.hasAuthorizedVersionHold(source.versionKey, allowedTaskIds, [workspace.id], workspace.snapshotIds);
+        const authorized = Boolean(
+          ver && ver.sourceId === source.id && ver.version === source.version
+          && ver.canvasId === session.canvasId && ver.status !== 'deleted'
+          && (!isTemporary || tempOwnerWs === workspace.id || exactHold)
+          && (
+            exactHold
+            || (coldSource && coldSource.lifecycle !== 'deleted' && !coldSource.temporary && coldSource.currentVersionKey === source.versionKey)
+          ),
+        );
+        if (authorized && ver) {
+          artifact = {
+            id: ver.sourceId, workspaceId: coldSource?.workspaceId ?? workspace.id, canvasId: ver.canvasId,
+            sourceId: ver.sourceId, version: ver.version, parseGeneration: ver.parseGeneration, versionKey: ver.versionKey,
+            name: ver.name, mimeType: ver.mimeType, size: ver.size, hash: ver.sourceHash, status: ver.status,
+            visualState: ver.visualState, pages: ver.pages, chunks: [], createdAt: ver.createdAt,
+            ...(isTemporary ? { temporary: true } : {}),
+          };
+          attached.add(ver.sourceId);
+        }
+      }
+      requireValue(artifact && (attached.has(source.id) || (!artifact.temporary && artifact.canvasId === session.canvasId)), '附件来源不属于当前画布或版本不存在', 'OUT_OF_SCOPE');
+      if (!source.versionKey && artifact.versionKey) {
+        source = { ...source, versionKey: artifact.versionKey };
+      }
+      const coveredByInherited = !isTemporary && inheritedSources.some(existing => covers(existing, source));
+      if (!coveredByInherited) {
+        const chunks = cold ? cold.getChunksByArtifact(artifact) : artifact.chunks;
+        if (source.start !== undefined) requireValue(chunks.some(chunk => source.start! >= chunk.start && source.end! <= chunk.end && (source.page === undefined || source.page === chunk.page)), '附件片段未解析或范围不存在', 'VERSION_CONFLICT');
+        if (source.page !== undefined) requireValue(chunks.some(chunk => chunk.page === source.page)
+          || source.start === undefined && artifact.visualState === 'available' && source.page <= (artifact.pages ?? 0), '附件页未成功解析', 'VERSION_CONFLICT');
+      }
     } else {
       requireValue(graph && graphRefs.has(source.id), '图内容来源不在当前画布范围', 'OUT_OF_SCOPE');
       const value = source.kind === 'node' ? graph.nodes[source.id] : source.kind === 'document' ? graph.documents[source.id] : graph.edges.find(edge => edge.edgeId === source.id && !edge.removed);
@@ -229,15 +570,47 @@ function validateNoteSources(state: AppSnapshot, session: Session, sources: Sour
         requireValue(source.end <= content.length, '图内容来源片段范围不存在', 'VERSION_CONFLICT');
       }
     }
+    normalizedSources.push(source);
   }
-  return uniqueSources(sources);
+  return uniqueSources(normalizedSources);
 }
 
+
+/** Monotonically allocate canvas-level session handle (`h1`, `h2`, ...); never reused. */
+export function ensureSessionCanvasRef(state: AppSnapshot, session: Session): string | undefined {
+  if (session.mode === 'temporary') return undefined;
+  if (session.canvasRef) {
+    const table = canvasGraphReferences(state, session.canvasId, false);
+    if (table && !Object.hasOwn(table.aliases, session.canvasRef)) {
+      table.aliases[session.canvasRef] = session.id;
+    }
+    return session.canvasRef;
+  }
+  const hasCanvas = state.graph?.canvases.some(canvas => canvas.canvasId === session.canvasId);
+  if (!hasCanvas) return undefined;
+  const table = canvasGraphReferences(state, session.canvasId, true)!;
+  const existingAlias = Object.entries(table.aliases).find(([alias, raw]) => alias.startsWith('h') && raw === session.id)?.[0];
+  if (existingAlias) {
+    session.canvasRef = existingAlias;
+    return existingAlias;
+  }
+  let alias: string;
+  do {
+    alias = `h${table.next.h++}`;
+  } while (Object.hasOwn(table.aliases, alias));
+  table.aliases[alias] = session.id;
+  session.canvasRef = alias;
+  return alias;
+}
 
 /** Organization edges carry no memory; repair the current session graph only. */
 export function reconcileSessionRoots(repo: Repository): void {
   for (const canvas of repo.state.graph?.canvases ?? []) {
-    const sessions = repo.state.sessions.filter(session => session.mode !== 'temporary' && session.canvasId === canvas.canvasId && session.lifecycle !== 'deleted');
+    const allNormal = repo.state.sessions
+      .filter(session => session.mode !== 'temporary' && session.canvasId === canvas.canvasId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    for (const s of allNormal) ensureSessionCanvasRef(repo.state, s);
+    const sessions = allNormal.filter(session => session.lifecycle !== 'deleted');
     if (!sessions.length) continue;
     const ids = new Set(sessions.map(session => session.id));
     const children = new Set(repo.state.inheritanceEdges.filter(edge => ids.has(edge.parentSessionId) && ids.has(edge.childSessionId)).map(edge => edge.childSessionId));
@@ -245,6 +618,7 @@ export function reconcileSessionRoots(repo: Repository): void {
     let root = roots.find(session => session.mode === modeOf(canvas));
     if (!root) {
       root = { id: id('session:'), canvasId: canvas.canvasId, workspaceId: id('workspace:'), mode: modeOf(canvas), title: `新建会话${repo.state.sessions.filter(s => s.canvasId === canvas.canvasId).length + 1}（发送第一条消息后改名）`, titleSource: 'pending', lifecycle: 'active', createdAt: now() };
+      ensureSessionCanvasRef(repo.state, root);
       repo.state.sessions.push(root);
       repo.state.workspaces.push({ id: root.workspaceId, sessionId: root.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] });
       repo.event(root.workspaceId, 'session.root_repaired', { sessionId: root.id, canvasId: canvas.canvasId });
@@ -358,7 +732,7 @@ export class SessionService {
 
       }
     }
-    const preview = buildPreview(state, canvasId, orderedTasks);
+    const preview = buildPreview(state, canvasId, orderedTasks, this.repo.cold);
     // Capture all assembly inputs before reserving new identities or installing projections.
     const dependencyFingerprint = hash([preview.contentHash, mode, temporaryMode, payload.sourceSessionId, ...(parent ? [parent.id] : []),
       state.provider, state.graph, state.directoryVersions, state.canvasGraphReferences, state.sessionReferences,
@@ -369,15 +743,25 @@ export class SessionService {
       lifecycle: 'active', createdAt: now(),
       ...(mode === 'temporary' ? { temporaryContext: { revision: 1, mode:temporaryMode, scope: 'canvas', number: nextTemporaryNumber(state.sessions, temporaryMode!),
         sourceSessionId: temporaryMode!=='minimal' ? payload.sourceSessionId??orderedTasks[0]?.sessionId : undefined } } : {}) };
+    ensureSessionCanvasRef(state, session);
     touchTemporary(session);
     const workspace: Workspace = { id: session.workspaceId, sessionId: session.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] };
     workspace.readRetention={version:1,revision:0,receipts:{}};
     const source = preview.parents.length===1 ? state.sessions.find(s => s.id === preview.parents[0].sourceSessionId) : undefined;
-    if(source){source.referenceFamilyId??=source.id;session.referenceFamilyId=source.referenceFamilyId;sessionGraphReferences(state,source.id,true);}
+    // Temporary sessions keep their own isolated session reference table so `tmp:*` never mutates parent counters.
+    if(source && session.mode !== 'temporary'){source.referenceFamilyId??=source.id;session.referenceFamilyId=source.referenceFamilyId;sessionGraphReferences(state,source.id,true);}
+    if(source && session.mode === 'temporary'){sessionGraphReferences(state,source.id,true);}
     if (source) workspace.canvasView = copy(state.workspaces.find(w => w.id === source.workspaceId)?.canvasView);
     for (const material of preview.parents) {
       const snapshot = { ...copy(material), id: id('snapshot:'), createdAt: now() };
       state.snapshots.push(snapshot); workspace.snapshotIds.push(snapshot.id);
+      for (const art of snapshot.artifacts ?? []) {
+        const vk = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
+        try {
+          this.repo.cold.addHold('snapshot', snapshot.id, 'version', vk);
+          if (art.hash) this.repo.cold.addHold('snapshot', snapshot.id, 'object', art.hash);
+        } catch { /* Best-effort snapshot hold. */ }
+      }
       if (session.mode !== 'temporary') state.inheritanceEdges.push({ id: id('inheritance:'), canvasId, parentSessionId: material.sourceSessionId, childSessionId: session.id,
         snapshotIds: [snapshot.id], createdAt: now() });
     }
@@ -391,9 +775,9 @@ export class SessionService {
       state.inheritanceEdges.push({ id: id('inheritance:'), canvasId, parentSessionId: parent.id, childSessionId: session.id, snapshotIds: [], createdAt: now(), structuralOnly: true });
     }
     state.sessions.push(session); state.workspaces.push(workspace);
-    initializeInheritance(state, session, orderedTasks);
+    initializeInheritance(state, session, orderedTasks, payload.inheritNotes);
     if(source&&preview.parents[0]){
-      installPromptFork(state,workspace,source,preview.parents[0],temporaryMode==='branch');
+      installPromptFork(state,workspace,source,preview.parents[0],temporaryMode==='branch',payload.inheritNotes,this.repo.cold);
     }
     assembleCreatedSession(state, session, this.creationAssembler);
     const outcome = inheritanceOutcome(state, session, dependencyFingerprint);
@@ -429,18 +813,49 @@ export class SessionService {
       if(payload.mode==='branch')requireValue(!hasUnfinishedTask(state,source!.id),'来源会话任务尚未结束，暂不能创建分支','SOURCE_BUSY');
       const orderedTasks=payload.mode==='branch'?residentSessionTaskIds(state,source!.id).map(taskId=>({sessionId:source!.id,taskId})):payload.orderedTasks??[];
       requireValue(orderedTasks.every(t=>t.sessionId===source?.id),'临时会话只能选择当前来源任务','SINGLE_SOURCE_REQUIRED');
-      const preview=buildPreview(state,session.canvasId,orderedTasks);
+      const preview=buildPreview(state,session.canvasId,orderedTasks,this.repo.cold);
       const oldIds=new Set(workspace.snapshotIds);state.snapshots=state.snapshots.filter(s=>!oldIds.has(s.id));
+      const releasedVersions = new Set<string>();
+      const releasedObjects = new Set<string>();
+      for (const sid of oldIds) {
+        for (const held of this.repo.cold.listHeldTargets('snapshot', sid)) {
+          if (held.targetKind === 'version') {
+            releasedVersions.add(held.targetKey);
+            const sv = this.repo.cold.getSourceVersion(held.targetKey);
+            if (sv?.sourceHash) releasedObjects.add(sv.sourceHash);
+          } else if (held.targetKind === 'object') {
+            releasedObjects.add(held.targetKey);
+          }
+        }
+        this.repo.cold.removeHolds('snapshot', sid);
+      }
       const artifacts=[...workspace.artifactIds];
       for(const key of Object.keys(workspace))if(!['id','sessionId'].includes(key))delete (workspace as unknown as Record<string,unknown>)[key];
       Object.assign(workspace,{workNotes:[],pinnedNotes:[],snapshotIds:[],artifactIds:artifacts});
-      for(const material of preview.parents){const snapshot={...copy(material),id:id('snapshot:'),createdAt:now()};state.snapshots.push(snapshot);workspace.snapshotIds.push(snapshot.id);}
+      for(const material of preview.parents){
+        const snapshot={...copy(material),id:id('snapshot:'),createdAt:now()};state.snapshots.push(snapshot);workspace.snapshotIds.push(snapshot.id);
+        for (const art of snapshot.artifacts ?? []) {
+          const vk = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
+          try {
+            this.repo.cold.addHold('snapshot', snapshot.id, 'version', vk);
+            if (art.hash) this.repo.cold.addHold('snapshot', snapshot.id, 'object', art.hash);
+          } catch { /* Best-effort snapshot hold. */ }
+        }
+      }
+      for (const vk of releasedVersions) this.repo.cold.deleteSourceVersionData(vk);
+      const unheldObjects = [...releasedObjects].filter(h => !this.repo.cold.hasAnyHold('object', h));
+      if (unheldObjects.length) {
+        const previousCleanup = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
+        const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []), ...unheldObjects])];
+        this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
+      }
       const number = sessionTemporaryMode(session) === payload.mode ? session.temporaryContext?.number
         : nextTemporaryNumber(state.sessions, payload.mode, session.id);
       session.temporaryContext={mode:payload.mode,sourceSessionId:source?.id,revision:payload.expectedRevision+1,scope:'canvas',number};touchTemporary(session);
-      session.referenceFamilyId=source?(source.referenceFamilyId??=source.id):undefined;
+      session.referenceFamilyId=undefined;
+      if(source)sessionGraphReferences(state,source.id,true);
       initializeInheritance(state,session,orderedTasks);
-      if(source&&preview.parents[0])installPromptFork(state,workspace,source,preview.parents[0],payload.mode==='branch');
+      if(source&&preview.parents[0])installPromptFork(state,workspace,source,preview.parents[0],payload.mode==='branch',undefined,this.repo.cold);
       assembleCreatedSession(state,session,this.creationAssembler);
       this.repo.event(workspace.id,'temporary.mode_changed',{mode:payload.mode,revision:session.temporaryContext.revision});return copy(session);
     });
@@ -453,10 +868,103 @@ export class SessionService {
       requireValue(session.mode === 'temporary', '只能通过此入口关闭临时会话');
       const workspace = workspaceOf(state, session), tasks = new Set(state.tasks.filter(t => t.sessionId === sessionId).map(t => t.id));
       const snapshots = new Set(workspace.snapshotIds);
-      const previousCleanup = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
-      const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []),
-        ...state.artifacts.filter(a => a.workspaceId === workspace.id).map(a => a.hash)])];
-      this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
+      // Capture released version/object targets before dropping holds so any deleted shared source whose
+      // LAST hold lived in this temporary session is reclaimed immediately upon close.
+      const releasedVersions = new Set<string>();
+      const releasedObjects = new Set<string>();
+      const collectTargets = (holderKind: string, holderId: string) => {
+        for (const held of this.repo.cold.listHeldTargets(holderKind, holderId)) {
+          if (held.targetKind === 'version') {
+            releasedVersions.add(held.targetKey);
+            const sv = this.repo.cold.getSourceVersion(held.targetKey);
+            if (sv?.sourceHash) releasedObjects.add(sv.sourceHash);
+          } else if (held.targetKind === 'object') {
+            releasedObjects.add(held.targetKey);
+          }
+        }
+      };
+      // Release task_binding, snapshot & workspace holds and private history FTS inside the same atomic commit.
+      for (const tid of tasks) {
+        collectTargets('task_binding', tid);
+        this.repo.cold.removeHolds('task_binding', tid);
+      }
+      for (const sid of snapshots) {
+        collectTargets('snapshot', sid);
+        this.repo.cold.removeHolds('snapshot', sid);
+      }
+      collectTargets('workspace', workspace.id);
+      this.repo.cold.removeHolds('workspace', workspace.id);
+      this.repo.cold.deleteHistoryFtsBySession(sessionId);
+
+      const cleanupHashes: string[] = [];
+      const nextArtifacts: AppSnapshot['artifacts'] = [];
+      for (const art of state.artifacts) {
+        if (art.workspaceId !== workspace.id) { nextArtifacts.push(art); continue; }
+        // Explicitly promoted canvas sources survive temporary session close untouched.
+        if (!art.temporary) { nextArtifacts.push(art); continue; }
+        // Temporary artifacts cited in a bound normal session's delivery note stay private to that notebook,
+        // even if the temporary session later re-parsed a newer unreferenced generation (e.g. g2 while g1 is held).
+        const currentVersionKey = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
+        const allVersionKeys = [...new Set([currentVersionKey, ...this.repo.cold.listSourceVersionKeysForSource(art.id)])];
+        const heldEntries = allVersionKeys
+          .map(vk => ({ vk, holder: this.repo.cold.findNoteDeliveryHolder(vk), ver: this.repo.cold.getSourceVersion(vk) }))
+          .filter((entry): entry is { vk: string; holder: string; ver: ReturnType<ColdSourceStore['getSourceVersion']> } =>
+            Boolean(entry.holder && state.workspaces.some(w => w.id === entry.holder)))
+          .sort((a, b) => (b.ver?.parseGeneration ?? 0) - (a.ver?.parseGeneration ?? 0));
+        if (heldEntries.length) {
+          const deliveryHolder = heldEntries[0].holder;
+          const heldVersion = heldEntries[0].ver;
+          art.workspaceId = deliveryHolder;
+          if (heldVersion && !this.repo.cold.hasAnyHold('version', currentVersionKey)) {
+            art.version = heldVersion.version;
+            art.parseGeneration = heldVersion.parseGeneration;
+            art.versionKey = heldVersion.versionKey;
+            art.status = heldVersion.status;
+            art.ingestPhase = heldVersion.ingestPhase;
+          }
+          const coldSource = this.repo.cold.listCanvasSources(undefined, true).find(s => s.id === art.id);
+          if (coldSource) {
+            const keepCurrent = this.repo.cold.hasAnyHold('version', coldSource.currentVersionKey);
+            this.repo.cold.upsertCanvasSource({
+              ...coldSource,
+              workspaceId: deliveryHolder,
+              ...(heldVersion && !keepCurrent ? {
+                currentVersion: heldVersion.version,
+                currentParseGeneration: heldVersion.parseGeneration,
+                currentVersionKey: heldVersion.versionKey,
+              } : {}),
+              updatedAt: now(),
+            });
+          }
+          for (const vk of allVersionKeys) {
+            if (!this.repo.cold.hasAnyHold('version', vk)) {
+              this.repo.cold.deleteSourceVersionData(vk);
+            }
+          }
+          nextArtifacts.push(art);
+          continue;
+        }
+        cleanupHashes.push(art.hash);
+        const coldSources = this.repo.cold.listCanvasSources(undefined, true).filter(s => s.id === art.id && s.temporary);
+        for (const s of coldSources) {
+          this.repo.cold.removeHolds('canvas_source', s.id);
+          this.repo.cold.upsertCanvasSource({ ...s, lifecycle: 'deleted', updatedAt: now() });
+        }
+        for (const vk of allVersionKeys) {
+          this.repo.cold.deleteSourceVersionData(vk);
+        }
+      }
+      for (const vk of releasedVersions) {
+        this.repo.cold.deleteSourceVersionData(vk);
+      }
+      for (const objHash of releasedObjects) {
+        if (!this.repo.cold.hasAnyHold('object', objHash)) cleanupHashes.push(objHash);
+      }
+      if (cleanupHashes.length) {
+        const previousCleanup = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
+        const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []), ...cleanupHashes])];
+        this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
+      }
       state.sessions = state.sessions.filter(s => s.id !== sessionId);
       state.workspaces = state.workspaces.filter(w => w.id !== workspace.id);
       state.snapshots = state.snapshots.filter(s => !snapshots.has(s.id));
@@ -469,9 +977,10 @@ export class SessionService {
       state.changes = state.changes.filter(c => c.workspaceId !== workspace.id || c.status==='committed'||c.status==='reverted');
       state.contextManifests = state.contextManifests.filter(m => !tasks.has(m.taskId));
       state.presentationParts = state.presentationParts?.filter(p => !tasks.has(p.taskId));
-      state.artifacts = state.artifacts.filter(a => a.workspaceId !== workspace.id);
+      state.artifacts = nextArtifacts;
       state.events = state.events.filter(e => e.workspaceId !== workspace.id);
       if (state.sessionReferences&&!state.sessions.some(s=>s.referenceFamilyId===sessionId)) delete state.sessionReferences[sessionId];
+      this.repo.markColdMutation();
       this.repo.event('system', 'temporary.closed', { sessionId });
     });
     return { ok: true };
@@ -500,6 +1009,9 @@ export class SessionService {
       if (payload.title !== undefined) { const title = text(payload.title, '会话标题', 1000).trim(); requireValue(title && Array.from(title).length <= SESSION_TITLE_LIMIT, `会话名称须为 1–${SESSION_TITLE_LIMIT} 个字符`); session.title = title; session.titleSource = 'manual'; }
       if (payload.lifecycle !== undefined) {
         requireValue(['active', 'archived', 'deleted'].includes(payload.lifecycle), '会话状态无效');
+        if (session.mode === 'temporary' && payload.lifecycle !== 'active') {
+          requireValue(false, '临时会话不能通过此入口归档或删除，请使用关闭临时会话', 'INVALID_SESSION_LIFECYCLE');
+        }
         if (payload.lifecycle !== 'active') requireValue(!state.tasks.some(task => task.sessionId === session.id && task.status !== 'completed'), '请先完成当前任务，再归档或删除会话', 'SESSION_BUSY');
         session.lifecycle = payload.lifecycle;
         reconcileSessionRoots(this.repo);
@@ -547,7 +1059,7 @@ export class SessionService {
       const existing = payload.noteId === undefined ? undefined : notes.find(note => note.id === payload.noteId);
       if (payload.noteId !== undefined) requireValue(existing, '笔记不存在或不属于当前工作区与笔记区', 'NOT_FOUND');
       requireValue(!existing || !(payload.sourceRefs ?? []).some(source => source.kind === 'note' && source.id === existing.id), '笔记不能把自己的旧版本作为来源', 'INVALID_SOURCE');
-      const sources = withNoteProvenance(state, validateNoteSources(state, session, payload.sourceRefs ?? []), session.id);
+      const sources = withNoteProvenance(state, validateNoteSources(state, session, payload.sourceRefs ?? [], this.repo.cold), session.id);
       if (existing) requireValue(positiveInteger(payload.expectedVersion) && payload.expectedVersion === existing.version, '笔记已被修改，请刷新后重试', 'VERSION_CONFLICT');
       else requireValue(payload.expectedVersion === undefined, '新笔记不能指定旧版本', 'VERSION_CONFLICT');
       if (existing && payload.kind === 'work') {
@@ -610,6 +1122,27 @@ export class SessionService {
       queueNotebookNotices(state,workspace,'work',beforeNotes);
       this.repo.event(workspace.id, 'workspace.note_saved', { noteId: payload.id });
       return { ok: true };
+    });
+  }
+
+  noteArchive(payload: { sessionId: string; noteId: string; expectedVersion?: number }) {
+    return this.repo.transaction(state => {
+      const workspace = writableNotebook(state, text(payload.sessionId, '会话 ID', 1000));
+      const noteId = text(payload.noteId, '笔记 ID', 1000);
+      const archived = archiveNotebookEntries(state, workspace, [{ id: noteId, expectedVersion: payload.expectedVersion }], this.repo.cold);
+      this.repo.event(workspace.id, 'workspace.note_archived', { noteId });
+      return copy(archived[0]);
+    });
+  }
+
+  noteRestore(payload: { sessionId: string; noteId: string }) {
+    return this.repo.transaction(state => {
+      const workspace = writableNotebook(state, text(payload.sessionId, '会话 ID', 1000));
+      const noteId = text(payload.noteId, '笔记 ID', 1000);
+      const restored = restoreArchivedNotebookEntry(state, workspace, noteId, this.repo.cold);
+      this.repo.markColdMutation();
+      this.repo.event(workspace.id, 'workspace.note_restored', { noteId, version: restored.version });
+      return copy(restored);
     });
   }
 

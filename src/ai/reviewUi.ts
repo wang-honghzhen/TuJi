@@ -20,7 +20,7 @@ export const useReviewUi = create<{
   link: (canvasId, ids) => set(s => ({ linked: { ...s.linked, [canvasId]: ids } })),
   box: boxCanvasId => set({ boxCanvasId }) }));
 
-export function reviewRefsInArea(state: AppSnapshot, canvasId: string, refs: string[]): Set<string> {
+export function reviewRefsInArea(state: Pick<AppSnapshot, 'graph'>, canvasId: string, refs: string[]): Set<string> {
   const canvas = state.graph?.canvases.find(c => c.canvasId === canvasId);
   if (!canvas || !state.graph) return new Set(refs);
   const paths = getCanvasPaths(state.graph, canvas), included = new Set(refs);
@@ -28,7 +28,7 @@ export function reviewRefsInArea(state: AppSnapshot, canvasId: string, refs: str
   for (const edge of state.graph.edges) if (included.has(edge.sourceNodeId) && included.has(edge.targetNodeId)) included.add(edge.edgeId);
   return included;
 }
-export function reviewUnitsAtRefs(state: AppSnapshot, canvasId: string, refs: string[], includeForeign = false): string[] {
+export function reviewUnitsAtRefs(state: Pick<AppSnapshot, 'graph' | 'changes' | 'reviewChanges'>, canvasId: string, refs: string[], includeForeign = false): string[] {
   if (!state.graph?.canvases.some(c => c.canvasId === canvasId)) return [];
   const included = reviewRefsInArea(state, canvasId, refs);
   return expandReviewSelection(state, reviewEntries(state).filter(({ change, unit }) => unit.state === 'pending' && (change.review!.canvasId === canvasId || includeForeign && change.affectedCanvasIds.includes(canvasId))

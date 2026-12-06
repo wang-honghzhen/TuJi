@@ -1,11 +1,13 @@
 import { create } from 'zustand';
-import type { ApiError, AppSnapshot, CanvasTargetGroup, ModelSelection, Session, Task } from './domain';
+import type { ApiError, AppSnapshot, Artifact, CanvasTargetGroup, ModelSelection, Session, Task } from './domain';
+import type { CanvasSource } from './sources';
 import { reconcileGraph } from '@/v3/graphReconciliation';
 import { reconcileReadingProgress } from './presentationReading';
 
 export interface InputDraft {
   text: string;
   artifactIds: string[];
+  artifactBindings?: Array<{ id: string; version?: number; parseGeneration?: number; versionKey?: string }>;
   targetGroups?: CanvasTargetGroup[];
   progressSelection?: import('./domain').ProgressSelection[];
   pendingMessageId?: string;
@@ -84,9 +86,13 @@ async function getConnectionToken(force = false): Promise<string> {
 
 /** Long-running host actions: parsing/OCR, backups and restores are bounded by the server, not here. */
 const LONG_ACTIONS = new Set(['artifact.upload', 'document.export', 'document.import']);
+const NO_SNAPSHOT_REFRESH = new Set([
+  'context.preview', 'inheritance.preview', 'document.export', 'presentation.claimAutoFocus', 'settings.background.read',
+  'source.list', 'source.preview', 'artifact.preview', 'changes.review.preview',
+]);
 const COMMAND_TIMEOUT_MS = 120_000, LONG_COMMAND_TIMEOUT_MS = 3_600_000;
 
-async function request<T>(url: string, init?: RequestInit, timeoutMs = COMMAND_TIMEOUT_MS): Promise<T> {
+async function requestWithHeaders<T>(url: string, init?: RequestInit, timeoutMs = COMMAND_TIMEOUT_MS): Promise<{ body: T; headers: Headers }> {
   const token = await getConnectionToken();
   // A request that never settles must not leave a component busy forever.
   const controller = new AbortController();
@@ -111,17 +117,72 @@ async function request<T>(url: string, init?: RequestInit, timeoutMs = COMMAND_T
     const error = body as ApiError;
     throw new ApiRequestError(error, response.status);
   }
-  return body as T;
+  return { body: body as T, headers: response.headers };
+}
+
+async function request<T>(url: string, init?: RequestInit, timeoutMs = COMMAND_TIMEOUT_MS): Promise<T> {
+  return (await requestWithHeaders<T>(url, init, timeoutMs)).body;
+}
+
+/** Stream a local File directly as raw binary to the two-phase ingest endpoint without base64 bloat. */
+export async function uploadSourceStream(
+  sessionId: string,
+  file: File,
+  options: { folderPath?: string; idempotencyKey?: string; temporary?: boolean; signal?: AbortSignal } = {},
+): Promise<Artifact> {
+  const token = await getConnectionToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'X-Qixue-Token': token,
+    'X-Qixue-Session-Id': encodeURIComponent(sessionId),
+    'X-Qixue-Filename': encodeURIComponent(file.name),
+    'X-Qixue-Mime': encodeURIComponent(file.type || 'application/octet-stream'),
+  };
+  if (options.folderPath) headers['X-Qixue-Folder'] = encodeURIComponent(options.folderPath);
+  if (options.idempotencyKey) headers['X-Qixue-Idempotency-Key'] = encodeURIComponent(options.idempotencyKey);
+  if (options.temporary) headers['X-Qixue-Temporary'] = 'true';
+  const response = await fetch('/api/qixue/sources/upload', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: options.signal,
+    headers,
+    body: file,
+  });
+  const body: unknown = await response.json().catch(() => ({ error: `上传返回 ${response.status}` }));
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) connectionToken = '';
+    throw new ApiRequestError(body as ApiError, response.status);
+  }
+  await useAiStore.getState().refresh().catch(() => undefined);
+  return body as Artifact;
 }
 
 /** Apply one committed transaction: only the records it changed are replaced, and every untouched
  *  record keeps its identity — which is what lets the conversation rows skip re-rendering. */
-function applyUpdate(update: { lastSeq: number; records: Array<{ collection: string; id: string; record?: unknown }>; meta?: Record<string, unknown> }) {
+function applyUpdate(update: {
+  lastSeq: number;
+  publicRevision?: number;
+  records: Array<{ collection: string; id: string; record?: unknown }>;
+  meta?: Record<string, unknown>;
+  canvasSources?: CanvasSource[];
+}) {
   const current = useAiStore.getState().snapshot;
   // A delta is only meaningful on top of a snapshot we already have.
   if (!current) { void useAiStore.getState().refresh().catch(() => undefined); return; }
-  if (update.lastSeq <= current.lastSeq) return;
-  let snapshot: AppSnapshot = { ...current, lastSeq: Math.max(current.lastSeq, update.lastSeq) };
+  const currentRev = current.publicRevision;
+  const nextRev = update.publicRevision;
+  if (nextRev !== undefined && currentRev !== undefined) {
+    if (nextRev <= currentRev) return;
+  } else if (update.lastSeq <= current.lastSeq) {
+    return;
+  }
+  let snapshot: AppSnapshot = {
+    ...current,
+    lastSeq: Math.max(current.lastSeq, update.lastSeq),
+    ...(nextRev !== undefined ? { publicRevision: Math.max(currentRev ?? 0, nextRev) } : {}),
+    ...(update.canvasSources ? { canvasSources: update.canvasSources } : {}),
+  };
   const byCollection = new Map<string, Array<{ id: string; record?: unknown }>>();
   for (const item of update.records) {
     const bucket = byCollection.get(item.collection); if (bucket) bucket.push(item); else byCollection.set(item.collection, [item]);
@@ -154,43 +215,59 @@ function applyUpdate(update: { lastSeq: number; records: Array<{ collection: str
   }
   if (update.meta) snapshot = { ...snapshot, ...update.meta } as AppSnapshot;
   if (snapshot.graph && snapshot.graph !== current.graph) snapshot.graph = reconcileGraph(current.graph, snapshot.graph);
-  const active = { ...useAiStore.getState().activeSessionByCanvas };
-  for (const canvasId of Object.keys(active)) {
-    if (!snapshot.sessions.some(session => session.id === active[canvasId] && session.mode !== 'temporary' && session.lifecycle !== 'deleted')) delete active[canvasId];
+  publishSnapshot(snapshot, current);
+}
+
+function publishSnapshot(snapshot: AppSnapshot, previous: AppSnapshot | null) {
+  const { activeSessionByCanvas } = useAiStore.getState();
+  let active = activeSessionByCanvas;
+  for (const [canvasId, sessionId] of Object.entries(activeSessionByCanvas)) {
+    if (snapshot.sessions.some(s => s.id === sessionId && s.mode !== 'temporary' && s.lifecycle !== 'deleted')) continue;
+    if (active === activeSessionByCanvas) active = { ...active };
+    delete active[canvasId];
   }
-  reconcileReadingProgress(snapshot);
-  useAiStore.setState({ snapshot, activeSessionByCanvas: active, enteredSessionByCanvas: { ...active } });
+  if (snapshot.tasks !== previous?.tasks) reconcileReadingProgress(snapshot);
+  // The desktop panel forwards a new session map over IPC. Publish it only when a session changed.
+  useAiStore.setState(active === activeSessionByCanvas ? { snapshot } : { snapshot, activeSessionByCanvas: active, enteredSessionByCanvas: active });
 }
 
 function acceptSnapshot(snapshot: AppSnapshot) {
   const current = useAiStore.getState().snapshot;
   // A late HTTP response must not overwrite newer streamed state.
-  if (current && snapshot.lastSeq < current.lastSeq) return;
-  if (snapshot.graph) snapshot.graph = reconcileGraph(current?.graph, snapshot.graph);
-  const active = { ...useAiStore.getState().activeSessionByCanvas };
-  const viableSessions = snapshot.sessions.filter((session) => session.mode !== 'temporary' && session.lifecycle !== 'deleted');
-  for (const [canvasId, sessionId] of Object.entries(active)) {
-    if (!viableSessions.some((session) => session.id === sessionId)) delete active[canvasId];
+  if (current) {
+    if (snapshot.publicRevision !== undefined && current.publicRevision !== undefined) {
+      if (snapshot.publicRevision < current.publicRevision) return;
+    } else if (snapshot.lastSeq < current.lastSeq) {
+      return;
+    }
   }
-  reconcileReadingProgress(snapshot);
-  useAiStore.setState({ snapshot, activeSessionByCanvas: active, enteredSessionByCanvas: { ...active } });
+  if (snapshot.graph) snapshot.graph = reconcileGraph(current?.graph, snapshot.graph);
+  publishSnapshot(snapshot, current);
+}
+
+function markConnected() {
+  reconnectAttempt = 0;
+  const { connection, error } = useAiStore.getState();
+  if (connection !== 'connected' || error !== null) useAiStore.setState({ connection: 'connected', error: null });
 }
 
 async function openStream(myGeneration: number) {
   if (!subscriptions || myGeneration !== generation) return;
   try {
     const token = await getConnectionToken();
-    const snapshot = await request<AppSnapshot>('/api/qixue/snapshot');
+    const { body: snapshot, headers } = await requestWithHeaders<AppSnapshot>('/api/qixue/snapshot');
     if (!subscriptions || myGeneration !== generation) return;
     acceptSnapshot(snapshot);
     stream?.close();
     const after = useAiStore.getState().snapshot?.lastSeq ?? 0;
-    stream = new EventSource(`/api/qixue/events?after=${after}&token=${encodeURIComponent(token)}`);
+    const rev = headers.get('X-Qixue-Snapshot-Rev');
+    const revQuery = rev && /^\d+$/.test(rev) ? `&rev=${rev}` : '';
+    stream = new EventSource(`/api/qixue/events?after=${after}&token=${encodeURIComponent(token)}${revQuery}`);
+    stream.addEventListener('synced', markConnected);
     stream.addEventListener('update', (event) => {
       try {
         applyUpdate(JSON.parse((event as MessageEvent<string>).data) as { lastSeq: number; records: Array<{ collection: string; id: string; record?: unknown }>; meta?: Record<string, unknown> });
-        reconnectAttempt = 0;
-        useAiStore.setState({ connection: 'connected', error: null });
+        markConnected();
       } catch {
         useAiStore.setState({ error: '收到无效的增量状态，正在重新同步。' });
         void useAiStore.getState().refresh().catch(() => undefined);
@@ -199,17 +276,13 @@ async function openStream(myGeneration: number) {
     stream.addEventListener('snapshot', (event) => {
       try {
         acceptSnapshot(JSON.parse((event as MessageEvent<string>).data) as AppSnapshot);
-        reconnectAttempt = 0;
-        useAiStore.setState({ connection: 'connected', error: null });
+        markConnected();
       } catch {
         useAiStore.setState({ error: '收到无效的会话状态，正在重新同步。' });
         void useAiStore.getState().refresh().catch(() => undefined);
       }
     });
-    stream.onopen = () => {
-      reconnectAttempt = 0;
-      useAiStore.setState({ connection: 'connected', error: null });
-    };
+    stream.onopen = markConnected;
     stream.onerror = () => {
       stream?.close();
       stream = undefined;
@@ -269,7 +342,11 @@ export const useAiStore = create<AiStore>((set, get) => ({
       targetGroups: (draft.targetGroups ?? []).filter(group => group.groupId !== groupId) } } }; }),
   requestCanvasSelection: (canvasId, refs, source = 'user', partId) => set(state => ({ canvasSelectionRequest: {
     canvasId, sessionId: state.activeSessionByCanvas[canvasId], refs: [...new Set(refs)], source, partId, sequence: ++canvasSelectionSequence } })),
-  setReplyTargetRefs: (canvasId, refs) => set((state) => ({ replyTargetRefsByCanvas: { ...state.replyTargetRefsByCanvas, [canvasId]: [...refs] } })),
+  setReplyTargetRefs: (canvasId, refs) => set(state => {
+    const previous = state.replyTargetRefsByCanvas[canvasId];
+    if (previous?.length === refs.length && refs.every((id, i) => id === previous[i])) return state;
+    return { replyTargetRefsByCanvas: { ...state.replyTargetRefsByCanvas, [canvasId]: [...refs] } };
+  }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   clearError: () => set({ error: null }),
   refresh: async () => {
@@ -304,7 +381,7 @@ export const useAiStore = create<AiStore>((set, get) => ({
       const result = await request<T>('/api/qixue/command', { method: 'POST', body: JSON.stringify({ action, payload: payload ?? {} }) },
         LONG_ACTIONS.has(action) ? LONG_COMMAND_TIMEOUT_MS : COMMAND_TIMEOUT_MS);
       // Do not report an acknowledged mutation as failed merely because its state refresh disconnects.
-      if (!['context.preview', 'inheritance.preview', 'document.export', 'presentation.claimAutoFocus', 'settings.background.read'].includes(action)) await get().refresh().catch(() => undefined);
+      if (!NO_SNAPSHOT_REFRESH.has(action)) await get().refresh().catch(() => undefined);
       return result;
     } catch (error) {
       if (options?.reportError !== false) set({ error: error instanceof Error ? error.message : '操作失败。' });
@@ -323,7 +400,7 @@ export function sessionTasks(snapshot: AppSnapshot | null, sessionId?: string): 
 
 export const ACTIVE_TASK_STATUSES: Task['status'][] = ['queued', 'running', 'waiting_resource', 'waiting_user', 'waiting_retry', 'waiting_reconcile', 'waiting_presentation', 'paused'];
 export function activeTask(snapshot: AppSnapshot | null, sessionId?: string): Task | undefined {
-  return sessionTasks(snapshot, sessionId).find((task) => ACTIVE_TASK_STATUSES.includes(task.status));
+  return snapshot?.tasks.find(task => task.sessionId === sessionId && ACTIVE_TASK_STATUSES.includes(task.status));
 }
 
 export function getDraft(sessionId?: string): InputDraft {

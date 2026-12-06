@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { createServer } from 'vite';
 import { buildAiRuntime, projectRoot } from './build-ai.mjs';
 import { createCredentialStorage } from './credential-storage.mjs';
+import { attachDesktopShutdownProtocol } from '../desktop/shutdown-protocol.mjs';
 
 const runtimeFile = await buildAiRuntime();
 if (process.argv.includes('--desktop')) {
@@ -12,14 +13,10 @@ if (process.argv.includes('--desktop')) {
   const electron = require('electron');
   const environment = { ...process.env, QIXUE_USE_VITE: '1' };
   delete environment.ELECTRON_RUN_AS_NODE;
-  const child = spawn(electron, [path.join(projectRoot, 'desktop')], { cwd: projectRoot, env: environment, stdio: ['pipe', 'inherit', 'inherit'], windowsHide: true });
+  const child = spawn(electron, [path.join(projectRoot, 'desktop')], { cwd: projectRoot, env: environment, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   child.on('error', error => { console.error(`桌面启动失败：${error.message}`); process.exitCode = 1; });
   child.on('exit', code => { process.exitCode = code ?? 1; });
-  let stopping = false;
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
-    if (stopping) return; stopping = true; child.stdin.end('QIXUE_SHUTDOWN\n');
-    const timeout = setTimeout(() => child.kill(), 5000); timeout.unref(); child.once('exit', () => clearTimeout(timeout));
-  });
+  attachDesktopShutdownProtocol(child);
 } else {
   const require = createRequire(import.meta.url);
   const directory = path.resolve(process.env.QIXUE_DATA_DIR ?? path.join(projectRoot, '.local', 'data'));

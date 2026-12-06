@@ -38,7 +38,7 @@ export function validateImageDimensions(header: ReturnType<typeof imageHeader>, 
   return header;
 }
 export async function renderArtifactImages(artifact: Artifact, directory: string, limits: AttachmentLimits,
-  options: { pages?: unknown; crop?: unknown; signal?: AbortSignal } = {}): Promise<ImageAssetRef[]> {
+  options: { pages?: unknown; crop?: unknown; signal?: AbortSignal; onVisualAsset?: (asset: { assetId: string; sourceHash: string; byteSize: number; page?: number }) => void } = {}): Promise<ImageAssetRef[]> {
   requireValue(/^[a-f0-9]{64}$/.test(artifact.hash), '原文件对象地址无效', 'IMAGE_UNAVAILABLE');
   const original=await fs.readFile(path.join(directory,'objects',artifact.hash));
   requireValue(createHash('sha256').update(original).digest('hex')===artifact.hash,'原文件校验失败','IMAGE_UNAVAILABLE');
@@ -75,7 +75,8 @@ export async function renderArtifactImages(artifact: Artifact, directory: string
       const bytes=await target.encode('png'),assetId=createHash('sha256').update(bytes).digest('hex');
       await fs.mkdir(path.join(directory,'visual'),{recursive:true});
       await fs.writeFile(path.join(directory,'visual',`${assetId}.png`),bytes,{flag:'wx'}).catch(e=>{if(e.code!=='EEXIST')throw e;});
-      result.push({assetId,mimeType:'image/png',width,height,artifactId:artifact.id,version:artifact.version,...(pdf?{page:pageNumber}:{}),...(crop?{crop}: {})});
+      options.onVisualAsset?.({ assetId, sourceHash: artifact.hash, byteSize: bytes.byteLength, ...(pdf ? { page: pageNumber } : {}) });
+      result.push({assetId,mimeType:'image/png',width,height,artifactId:artifact.id,version:artifact.version,...(artifact.versionKey?{versionKey:artifact.versionKey}:{}),...(pdf?{page:pageNumber}:{}),...(crop?{crop}: {})});
     }
   }finally{await loading?.destroy();}
   return result;
@@ -85,6 +86,7 @@ export function uploadedImageRef(artifact: Artifact, maxEdge: number): ImageAsse
   if (artifact.status !== 'ready' || !mimeType.startsWith('image/') || !width || !height) return;
   const scale = Math.min(1, maxEdge / Math.max(width, height));
   return { source: 'upload', assetId: hash, artifactId: artifact.id, version: artifact.version,
+    ...(artifact.versionKey ? { versionKey: artifact.versionKey } : {}),
     width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)),
     mimeType: mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/png' };
 }

@@ -1,6 +1,9 @@
 import { renderArtifactImages, imageAssetData } from './artifactImages';
-import { resolveAttachment, authorizedAttachments } from './attachmentCatalog';
-import { ATTACHMENT_TOOLS, attachmentRead } from './attachmentReads';
+import { activeSessionSources, attachmentKey, authorizedAttachments, protectedAttachmentEntries, residentAttachmentTasks, resolveAttachment } from './attachmentCatalog';
+import { ATTACHMENT_TOOLS, attachmentRead, selectedArtifact } from './attachmentReads';
+import { runIsolatedRegexSearch, runIsolatedTableQuery } from './tableQueryClient';
+import type { RegexSearchWorkerMatch } from './tableQueryWorker';
+import type { OpaqueTableResult, StructuredTableQuery } from '../sources';
 import { attachmentLimits, attachmentBatchError } from '../attachments';
 import { canvasDirectory } from '@/v3/canvas';
 import { graphTargetName } from '../toolDescriptions';
@@ -26,7 +29,7 @@ import { prepareAutomaticContext,prepareInitialContext } from './automaticCompac
 import { buildAutomaticContext } from './automaticContext';
 import { canvasIndex } from './canvasView';
 import { captureReviewUnits,decideReview,planReview,protectReviewWrites,registerReview,reviewAffectedWorkspaces,reviewPatchDeltas,settleReviewLayout } from './changeReview';
-import { compactConversationHistory } from './conversationHistory';
+import { compactConversationHistory, needsConversationCompaction } from './conversationHistory';
 import { directContextRead } from './directContextReads';
 import { directGraphRead } from './directGraph';
 import { graphWriteUsage } from './directoryEvidence';
@@ -51,11 +54,13 @@ import { generationLayoutIds } from './generationLayout';
 import { activePlacementProtection, manualMoveBasis, visibleDragDistance } from './manualLayout';
 import { minimalPreview,runMinimalChat } from './minimalChat';
 import { assertCompleteNodeRead,completeNodeEvidence,prepareNodeReadAdvances } from './nodeReadEvidence';
-import { deleteNotebookEntry,mutateNotebook,writableNotebook,writeAiNote } from './notebooks';
+import { archiveNotebookEntries,deleteNotebookEntry,mutateNotebook,writableNotebook,writeAiNote } from './notebooks';
+import { findAuthorizedMessage } from './historyAuth';
 import { buildPartIndex } from './partIndex';
-import { prefixMetrics,promptRouteSignature,wirePrefixSnapshot,type WirePrefixSnapshot } from './promptPrefix';
+import { prefixMetrics,promptRouteSignature,sessionPromptCacheKey,wirePrefixSnapshot,type WirePrefixSnapshot } from './promptPrefix';
 import { callModel,ProviderError,type ModelResponse } from './providers';
 import { acknowledgeReadDelivery } from './readDelivery';
+import { stampStoredPageOrigins } from './readPageEvidence';
 import { markPresented } from './readPresentation';
 import { hash,id,now,Repository,storableManifest } from './repository';
 import { commitRetention,synchronizeRetentionStage } from './retentionCommit';
@@ -65,7 +70,7 @@ import { bindSubgraphVersions,subgraphKey } from './subgraphVersions';
 import { submittedTextFieldBindings } from './canvasReadEvidence';
 import { claimTaskNotices, commitTaskNoticeBatch, migratePendingTaskNotices, queueNotebookNotices } from './taskNotices';
 import { isDataRead } from './toolContextKinds';
-import { taskFinishTool,toolDefinitions,validateToolArguments,validateToolCallArguments } from './tools';
+import { legacyContextToolDefinitions,taskFinishTool,toolDefinitions,validateToolArguments,validateToolCallArguments } from './tools';
 import { withoutToolVersions } from './toolVersionProtocol';
 import { bindToolVersions,captureToolVersions } from './toolVersions';
 import { migrateRetiredCanvasNotices } from './retiredCanvasNotices';
@@ -124,6 +129,13 @@ export class Runtime {
     private readonly layoutPlanner: typeof planRelationshipLayout = planRelationshipLayout) {
     migrateRetiredCanvasNotices(repo);
     if(repo.state.canvasVersionProtocol?.version!==1)return;
+    const s = repo.state;
+    const needsRecovery =
+      s.workspaces.some(w => w.taskNotices?.some(n => !n.delivered) || (w.contextStage && !w.contextStage.recoveryRequired))
+      || s.toolCalls.some(call => isWebTool(call.name) && call.status === 'prepared' && Boolean(call.startedAt))
+      || s.tasks.some(task => !isTerminal(task) && (task.interaction?.kind === 'structure' || !['paused', 'waiting_user'].includes(task.status)))
+      || needsConversationCompaction(s);
+    if (!needsRecovery) return;
     repo.transaction(state => {
       migratePendingTaskNotices(state);
       // A process restart cannot establish whether an in-flight paid read succeeded.
@@ -179,14 +191,28 @@ export class Runtime {
     this.requireSessionTools(session);
     const members = isMinimalSession(session) ? new Set<string>() : memberIds(this.graph(), session.canvasId);
     const { targetIds: targets, targetGroups } = normalizeInputTargets(isMinimalSession(session) ? { targetIds: [] } : input, members);
-    const attached = strings(input.artifactIds ?? [], '附件');
+    const attachedFromIds = strings(input.artifactIds ?? [], '附件');
+    const attachedFromBindings = (input.artifactBindings ?? []).map(b => b.id);
+    const attached = [...new Set([...attachedFromIds, ...attachedFromBindings])];
     const workspace = this.repo.state.workspaces.find(w => w.id === session.workspaceId)!;
     const versions: Record<string, number> = {};
+    const versionKeys: Record<string, string> = {};
+    const resolvedArtifacts: AppSnapshot['artifacts'][number][] = [];
     for (const ref of attached) {
-      const artifact = this.repo.state.artifacts.find(a => a.id === ref && a.workspaceId === workspace.id && a.status !== 'deleted');
-      requireValue(artifact, '附件不在本工作区或已经删除', 'OUT_OF_SCOPE'); versions[ref] = artifact.version;
+      const explicitBinding = input.artifactBindings?.find(b => b.id === ref);
+      const artifact = this.repo.state.artifacts.find(a =>
+        a.id === ref && a.status !== 'deleted'
+        && (explicitBinding?.version !== undefined ? a.version === explicitBinding.version : true)
+        && (explicitBinding?.versionKey ? a.versionKey === explicitBinding.versionKey : true)
+        && (session.mode === 'temporary'
+          ? (a.workspaceId === workspace.id || (!a.temporary && a.canvasId === session.canvasId))
+          : (!a.temporary && (a.workspaceId === workspace.id || a.canvasId === session.canvasId))));
+      requireValue(artifact, '附件不在当前画布或工作区，或已经删除', 'OUT_OF_SCOPE');
+      versions[ref] = artifact.version;
+      versionKeys[ref] = artifact.versionKey ?? `${artifact.id}@v${artifact.version}#g${artifact.parseGeneration ?? 0}`;
+      resolvedArtifacts.push(artifact);
     }
-    const attachmentError=attachmentBatchError([...new Set(attached)].map(id=>this.repo.state.artifacts.find(a=>a.id===id)!),attachmentLimits(this.repo.state),session);
+    const attachmentError=attachmentBatchError(resolvedArtifacts,attachmentLimits(this.repo.state),session);
     requireValue(!attachmentError,attachmentError??'', 'ATTACHMENT_LIMIT');
     let amended = false;
     const result = this.repo.transaction(state => {
@@ -210,6 +236,7 @@ export class Runtime {
         }
         task.inputBindings.artifactIds = [...new Set([...task.inputBindings.artifactIds, ...attached])];
         Object.assign(task.inputBindings.artifactVersions, versions);
+        task.inputBindings.artifactVersionKeys = { ...(task.inputBindings.artifactVersionKeys ?? {}), ...versionKeys };
         if (task.interaction) {
           // A supplement answers whatever the task was waiting for: the pending question or the
           // budget acknowledgement is superseded, and a structure plan is invalidated outright.
@@ -228,18 +255,44 @@ export class Runtime {
         task = { id: id('task:'), sessionId: session.id, workspaceId: workspace.id, canvasId: session.canvasId,
           rootUserMessageId: `user:${session.id}:${requestId}`, clientRequestId: requestId, instructionRevision: 1, appliedInstructionRevision: 0,
           status: 'queued', createdAt: now(), updatedAt: now(), modelSelection: input.modelSelection ? structuredClone(input.modelSelection) : undefined,
-          inputBindings: { targetIds: targets, targetGroups: targetGroups ? structuredClone(targetGroups) : undefined, artifactIds: attached, artifactVersions: versions },
+          inputBindings: { targetIds: targets, targetGroups: targetGroups ? structuredClone(targetGroups) : undefined, artifactIds: attached, artifactVersions: versions, artifactVersionKeys: versionKeys },
           readHashes: {},
           ...defaultTaskBudget(state.provider), usedTokens: 0, stepCount: 0, fencingToken: 0,
           relatedTaskId: input.intent === 'amend' ? input.targetTaskId : undefined };
         state.tasks.push(task); this.repo.event(workspace.id, 'task.created', { taskId: task.id, intent: input.intent }, task.id);
         if (input.intent === 'amend' && input.targetTaskId) this.message(task, 'system', '原任务已结束，本条补充已保存为关联的新任务。', 'status');
       }
+      const attachedRefs = resolvedArtifacts.map(art => ({
+        kind: 'artifact' as const,
+        id: art.id,
+        version: art.version,
+        ...(art.parseGeneration !== undefined ? { parseGeneration: art.parseGeneration } : {}),
+        versionKey: versionKeys[art.id],
+      }));
       state.messages.push({ id: `user:${session.id}:${requestId}`, workspaceId: workspace.id, taskId: task.id, role: 'user', text: body,
         version: 1, status: 'complete', phase: amended ? 'amendment' : 'request', createdAt: now(), relatedOperationIds: [], targetRefs: targets, targetGroups,
         targetNames:Object.fromEntries(targets.map(ref=>[ref,graphTargetName(state,ref,session.canvasId)])),
-        sourceRefs: attached.map(ref => ({ kind: 'artifact' as const, id: ref, version: versions[ref] })), instructionRevision: task.instructionRevision });
-      state.messages.at(-1)!.attachments = attached.map(ref => ({ kind: 'artifact' as const, id: ref, version: versions[ref] }));
+        sourceRefs: attachedRefs, instructionRevision: task.instructionRevision });
+      state.messages.at(-1)!.attachments = structuredClone(attachedRefs);
+      // Persist working-desk anchors and transactional task_binding holds for attached sources.
+      for (const art of resolvedArtifacts) {
+        const versionKey = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
+        const anchors = workspace.activeSources ??= [];
+        const existingAnchor = anchors.find(a => a.versionKey === versionKey || (a.sourceId === art.id && a.version === art.version));
+        const ts = now();
+        if (existingAnchor) { existingAnchor.anchorTaskId = task.id; existingAnchor.lastUsedAt = ts; }
+        else anchors.push({ sourceId: art.id, version: art.version, parseGeneration: art.parseGeneration, versionKey, anchorTaskId: task.id, via: art.workspaceId === workspace.id ? 'uploaded' : 'user_mentioned', addedAt: ts, lastUsedAt: ts });
+        try {
+          this.repo.cold.addHold('task_binding', task.id, 'object', art.hash);
+          this.repo.cold.addHold('task_binding', task.id, 'version', versionKey);
+        } catch { /* Best-effort hold for legacy in-memory artifacts without cold table backing. */ }
+      }
+      if (session.mode !== 'temporary' && body) {
+        this.repo.cold.upsertHistoryFts({
+          canvasId: session.canvasId, sessionId: session.id, taskId: task.id,
+          recordId: `user:${session.id}:${requestId}`, kind: 'message', text: body,
+        });
+      }
       registerSessionTask(state, session.id, task.id);
       claimTaskNotices(state, workspace.id, task.id);
       if (input.progressSelection?.length) { const message=state.messages.at(-1)!;message.progressSelection = normalizeProgressSelection(state, session.id, input.progressSelection);message.selectedProgress=selectedProgressPayload(state,session.id,message.progressSelection); }
@@ -335,17 +388,74 @@ export class Runtime {
     requireValue(this.repo.state.canvasVersionProtocol?.version===1,'旧会话需要先执行画布版本迁移。','CONTEXT_MIGRATION_REQUIRED');
     const task=this.getTask(taskId);requireValue(!isTerminal(task),'任务已完成，请发送新消息。');
     this.requireSessionTools(this.getSession(task.sessionId));
-    this.repo.transaction(()=>{
+    this.repo.transaction(state=>{
       this.endIdle(task);delete task.pauseRequested;delete task.pauseReturnStatus;task.error=undefined;task.retryCount=0;task.noProgressCount=0;
       if(task.presentation)task.presentation.playbackPaused=false;
       this.continueBudget(task);
       if(task.interaction?.kind==='budget'){task.interaction=undefined;if(task.contextCapacity)task.contextCapacity.blockedPlan=undefined;}
+      // Re-validate prepared tool calls against current authorized artifact / note / proposal availability.
+      // Independent minimal sessions use virtual canvas IDs without a graph canvas table, so guard hasCanvas!
+      const notebook = notebookWorkspace(state, state.sessions.find(s => s.id === task.sessionId));
+      const hasCanvas = Boolean(state.graph?.canvases.some(c => c.canvasId === task.canvasId));
+      const codec = hasCanvas && state.graph ? graphReferenceCodec(state.graph, canvasGraphReferences(state, task.canvasId, true)!,
+        sessionGraphReferences(state, task.sessionId, true)!, [], { state, canvasId: task.canvasId, sessionId: task.sessionId }) : undefined;
+      for (const call of state.toolCalls.filter(c => c.taskId === task.id && c.status === 'prepared')) {
+        try {
+          const parsed = JSON.parse(call.arguments) as Record<string, unknown>;
+          const decodedRaw = codec ? translateGraphPayload(parsed, ref => codec.decode(ref, undefined, false)) as Record<string, unknown> : parsed;
+          let decoded = decodedRaw;
+          try {
+            decoded = bindToolVersions(state, task, call, decodedRaw);
+          } catch {
+            this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间目标来源或版本绑定已失效，请基于当前状态重新规划。');
+            continue;
+          }
+          const sid = typeof decoded.sourceId === 'string' ? decoded.sourceId : typeof decoded.artifactId === 'string' ? decoded.artifactId : undefined;
+          if (sid) {
+            try {
+              resolveAttachment(state, task, sid, decoded.version, decoded.versionKey, this.repo.cold);
+            } catch {
+              this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间目标资料已被删除、更新或不再授权，请基于当前资料重新规划。');
+              continue;
+            }
+          }
+          if (notebook) {
+            const hasLiveOrArchivedNote = (nid: string) =>
+              notebook.workNotes.some(n => n.id === nid) || (notebook.archivedWorkNotes ?? []).some(n => n.id === nid);
+            const hasLiveNote = (nid: string) => notebook.workNotes.some(n => n.id === nid);
+            const singleNoteId = typeof decoded.noteId === 'string' ? decoded.noteId
+              : (call.name === 'workspace_delete_work_notes' && typeof decoded.id === 'string' ? decoded.id : undefined);
+            if (singleNoteId) {
+              const ok = call.name === 'workspace_read_work_note' ? hasLiveOrArchivedNote(singleNoteId) : hasLiveNote(singleNoteId);
+              if (!ok) {
+                this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间目标笔记已被归档或删除，请基于当前笔记重新规划。');
+                continue;
+              }
+            }
+            const batchNoteIds = [
+              ...(Array.isArray(decoded.noteIds) ? decoded.noteIds : []),
+              ...(Array.isArray(decoded.archiveNoteIds) ? decoded.archiveNoteIds : []),
+            ].filter((x): x is string => typeof x === 'string');
+            if (batchNoteIds.some(nid => !hasLiveNote(nid))) {
+              this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间批量操作中的目标笔记已被归档或删除，请基于当前笔记重新规划。');
+              continue;
+            }
+          }
+          if (call.name === 'graph_apply_changes' && typeof decoded.changeSetId === 'string'
+            && !state.changes.some(c => c.id === decoded.changeSetId && c.taskId === task.id && c.status === 'proposed')) {
+            this.rejectQueuedTool(call, 'STALE_PREPARED_CALL', '暂停期间提案已失效，请重新读取画布并规划。');
+            continue;
+          }
+        } catch { /* Malformed arguments will be validated normally on execution. */ }
+      }
       task.status=task.interaction?'waiting_user':'queued';
       this.repo.event(task.workspaceId,'task.resumed',{},task.id);
     });this.kick();return task;
   }
   redoTask(taskId: string) {
     const prior = this.getTask(taskId); requireValue(isTerminal(prior), '请先结束当前任务');
+    const activeTask = this.repo.state.tasks.find(t => t.sessionId === prior.sessionId && !isTerminal(t));
+    requireValue(!activeTask, '当前会话已有未完成或已暂停的任务，请先完成、取消或继续该任务后再重做', 'SESSION_BUSY');
     const root = this.repo.state.messages.find(m => m.id === prior.rootUserMessageId)!;
     const result = this.send({ sessionId: prior.sessionId, text: `明确重新执行并先核对当前图与已执行差异。原请求：${root.text}`,
       clientMessageId: id(), intent: 'new', targetIds: prior.inputBindings.targetIds, targetGroups: prior.inputBindings.targetGroups ?? root.targetGroups,
@@ -360,7 +470,7 @@ export class Runtime {
   }
   private toolMode(task: Task, state = this.repo.state) {
     const session = state.sessions.find(s => s.id === task.sessionId);
-    return { attachments:authorizedAttachments(state,task).length>0, design: state.graph?.canvases.find(canvas => canvas.canvasId === task.canvasId)?.mode === 'design', notes: !!notebookWorkspace(state, session), web:webAccessEnabled(state.provider) };
+    return { attachments: true, design: state.graph?.canvases.find(canvas => canvas.canvasId === task.canvasId)?.mode === 'design', notes: !!notebookWorkspace(state, session), web:webAccessEnabled(state.provider) };
   }
   stopTemporary(sessionId: string) {
     requireValue(this.getSession(sessionId).mode === 'temporary', '只能停止临时会话');
@@ -501,7 +611,7 @@ export class Runtime {
       ...state.steps.filter(step=>visibleTasks.has(step.taskId)).map(step=>({prefix:'o' as const,id:step.id})),
       ...[...(workspace.progressEvents??[]),...inherited.flatMap(s=>s.progressEvents??[])]
         .filter(p=>visibleTasks.has(p.taskId)).map(p=>({prefix:'s' as const,id:p.id})),
-      ...effectiveArtifacts(state, task).flatMap(({ artifact }) => artifact?.chunks ?? []).map(chunk => ({ prefix: 'c' as const, id: chunk.id })),
+      ...effectiveArtifacts(state, task).flatMap(({ artifact }) => artifact ? this.repo.cold.getChunkIdsByArtifact(artifact) : []).map(chunkId => ({ prefix: 'c' as const, id: chunkId })),
       // A mounted summary page is addressed by a composed id; give it a number of its own so
       // the raw handle identity never has to travel inside the prompt.
       ...visibleNotices.map(n=>({prefix:'s' as const,id:n.id})),
@@ -523,10 +633,16 @@ export class Runtime {
       seedPayloadReferences(sessionReferences,{sources:notice.sourceRefs},seededReferences);
       try{seedPayloadReferences(sessionReferences,JSON.parse(notice.content),seededReferences);}catch{/* Preserve malformed notice text without guessing identities. */}
     }
-    const codec = graphReferenceCodec(state.graph!, references, sessionReferences);
-    // Allocate stable addresses for this canvas scope independently of which tree
-    // nodes fit in this request. Allocation is neither content delivery nor permission.
+    const codec = graphReferenceCodec(state.graph!, references, sessionReferences, [], { state, canvasId: task.canvasId, sessionId: task.sessionId });
+    // Allocate stable canvas addresses for graph objects AND canvas sources (`fN`), and isolated
+    // `tmp:fN` session addresses for temporary artifacts (allocation grants neither delivery nor permission).
     for (const ref of index.knownRefs) codec.encode(ref);
+    for (const { ref } of effectiveArtifacts(state, task)) codec.encode(ref.id, 'artifact', true);
+    for (const art of state.artifacts) {
+      if (art.status === 'deleted') continue;
+      if (!art.temporary && art.canvasId === task.canvasId) codec.encode(art.id, 'artifact', true);
+      else if (art.temporary && art.workspaceId === workspace.id) codec.encode(art.id, 'artifact', true);
+    }
     return { index, workspace, codec, references, sessionReferences };
   }
   preview(task: Task, protocol: ProtocolMessage[] | undefined = task.checkpoint?.protocol): ContextManifest {
@@ -590,7 +706,7 @@ export class Runtime {
     const tools = state.provider.supportsTools ? toolDefinitions({ write: this.canWrite(task, state), graph: this.previewReadScope(state, task).size > 0, ...this.toolMode(task, state) }) : [];
     {
       const reading=this.canvasReadingState(task,state);
-      const manifest=buildAutomaticContext(state,task,tools,reading.codec.encode,build);
+      const manifest=buildAutomaticContext(state,task,tools,reading.codec.encode,{...build,cold:this.repo.cold});
       this.manifestReadDependencies.set(manifest,{...manifest.canvasReadHashes});
       let continuation=this.privateContinuations.get(task.sessionId);
       const fork=owner(state,task).promptFork;
@@ -607,7 +723,8 @@ export class Runtime {
           if(prior){message.responseItems=structuredClone(prior.responseItems);message.reasoningContent=prior.reasoningContent;}
         }
       }
-      const sample=inputTokenSample({...state.provider,...task.modelSelection},{messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools});
+      const promptCacheKey=sessionPromptCacheKey(state,task.sessionId);
+      const sample=inputTokenSample({...state.provider,...task.modelSelection},{messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools,promptCacheKey});
       const estimate=this.inputEstimator(task.sessionId).estimate(sample);
       this.inputTokenSamples.set(manifest,sample);
       manifest.requestTokens=estimate.tokens;
@@ -615,7 +732,7 @@ export class Runtime {
         ...(estimate.matchedInputTokens===undefined?{}:{matchedInputTokens:estimate.matchedInputTokens})});
       if(manifest.stageDraft?.lastRequest){manifest.stageDraft.lastRequest.tokens=estimate.tokens;manifest.stageDraft.lastRequest.rawTokens=estimate.rawTokens;}
       if(manifest.memory)manifest.memory.occupancy=estimate.tokens/inputCapacity(state);
-      const prefix=wirePrefixSnapshot({...state.provider,...task.modelSelection},{messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools},
+      const prefix=wirePrefixSnapshot({...state.provider,...task.modelSelection},{messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools,promptCacheKey},
         manifest.contextMetrics!.stableMessageCount!,manifest.stageDraft!.generation);
       Object.assign(manifest.contextMetrics!,prefixMetrics(prefix,this.wirePrefixes.get(task.sessionId),manifest.contextMetrics?.rebuildReason));
       if(manifest.capacityEstimateError){delete manifest.error;delete manifest.capacityEstimateError;}
@@ -692,22 +809,37 @@ export class Runtime {
       try { finishText(JSON.parse(call.arguments)); closingSteps.add(call.stepId); }
       catch { /* An invalid finish cannot supersede a question or any other action. */ }
     }
-    for (let index = 0; index < pending.length; index++) {
-      if(this.parkPause(task))return true;
-      const call = pending[index];
+    const callIds = pending.map(c => c.id);
+    const taskId = task.id;
+    for (let index = 0; index < callIds.length; index++) {
+      const liveTask = this.getTask(taskId);
+      if(this.parkPause(liveTask))return true;
+      const callId = callIds[index];
+      let call = this.repo.state.toolCalls.find(c => c.id === callId);
+      if (!call) continue;
       if (call.name === 'interaction_ask' && closingSteps.has(call.stepId) && call.status === 'prepared') {
-        this.repo.transaction(() => this.rejectQueuedTool(call,'TASK_FINISH_PENDING','同一回复已选择结束任务，无需等待回答。'));
+        this.repo.transaction(() => {
+          const target = this.repo.state.toolCalls.find(c => c.id === callId);
+          if (target) this.rejectQueuedTool(target,'TASK_FINISH_PENDING','同一回复已选择结束任务，无需等待回答。');
+        });
+        call = this.repo.state.toolCalls.find(c => c.id === callId)!;
       }
       if (call.status === 'waiting') return true;
       if (call.status === 'prepared') {
         await new Promise<void>(resolve=>setImmediate(resolve));
-        if(this.parkPause(task))return true;
-        const result = await this.executeTool(task, call, closingSteps.has(call.stepId));
+        const refreshedTask = this.getTask(taskId);
+        if(this.parkPause(refreshedTask))return true;
+        const refreshedCall = this.repo.state.toolCalls.find(c => c.id === callId);
+        if (!refreshedCall || refreshedCall.status !== 'prepared') continue;
+        const result = await this.executeTool(refreshedTask, refreshedCall, closingSteps.has(refreshedCall.stepId));
         if ('waiting' in result && result.waiting) return true;
       }
-      if (call.result !== undefined) this.repo.transaction(() => {
-        task.checkpoint!.protocol.push({ role: 'tool', content: call.result!, toolCallId: call.providerCallId });
-        this.repo.event(task.workspaceId, 'checkpoint.saved', { toolCallId: call.id }, task.id);
+      const settledCall = this.repo.state.toolCalls.find(c => c.id === callId);
+      if (settledCall?.result !== undefined) this.repo.transaction(() => {
+        const currentTask = this.getTask(taskId);
+        const currentCall = this.repo.state.toolCalls.find(c => c.id === callId)!;
+        currentTask.checkpoint!.protocol.push({ role: 'tool', content: currentCall.result!, toolCallId: currentCall.providerCallId });
+        this.repo.event(currentTask.workspaceId, 'checkpoint.saved', { toolCallId: currentCall.id }, currentTask.id);
       });
     }
     return false;
@@ -728,9 +860,11 @@ export class Runtime {
         return;
       }
       while (true) {
-        const task = this.getTask(taskId); this.guardRun(task);
+        let task = this.getTask(taskId); this.guardRun(task);
         if(this.parkPause(task))return;
         if (await this.appendReadyTools(task)) return;
+        // Re-fetch task after tool execution because a failed tool savepoint rolls back repo.state.
+        task = this.getTask(taskId);
         if(isTerminal(task)){
           this.repo.transaction(state=>{
             // Include the sealed final response without submitting a new request, confirming
@@ -775,88 +909,108 @@ export class Runtime {
         {
           this.requireSessionTools(this.getSession(task.sessionId));
           manifest=await prepareAutomaticContext({repo:this.repo,task,caller:this.modelCaller,signal:this.active.get(taskId)!.controller.signal,
+            resolveImage:image=>imageAssetData(this.repo.artifactDirectory!,image),
+            forkContext:beforeManifest=>{
+              const planned=this.referencePlans.get(beforeManifest);
+              if(!planned||!this.repo.state.graph)return;
+              const tools=this.repo.state.provider.supportsTools?toolDefinitions({write:this.canWrite(task,this.repo.state),graph:this.previewReadScope(this.repo.state,task).size>0,...this.toolMode(task,this.repo.state)}):[];
+              const codec=graphReferenceCodec(this.repo.state.graph,planned.canvas,planned.session, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
+              return {tools,promptCacheKey:sessionPromptCacheKey(this.repo.state,task.sessionId),encode:codec.encode};
+            },
             guard:()=>this.guard(task,revision),build:(options={})=>this.previewState(this.repo.state,task,undefined,options)});
         }
         this.requireSessionTools(this.getSession(task.sessionId));
         if(manifest.stageDraft&&!synchronizeRetentionStage(this.repo.state,task,manifest.stageDraft))continue;
         if (manifest.error) {
-          this.repo.transaction(state => { state.contextManifests.push(storableManifest(manifest)); this.message(task, 'system', manifest.error!, 'status'); this.waitBudget(task, 'context_capacity', manifest.error!, ['调整上下文设置后继续']); }); return;
+          this.repo.transaction(state => {
+            const liveTask = this.getTask(taskId);
+            state.contextManifests.push(storableManifest(manifest));
+            this.message(liveTask, 'system', manifest.error!, 'status');
+            this.waitBudget(liveTask, 'context_capacity', manifest.error!, ['调整上下文设置后继续']);
+          }); return;
         }
         if (task.stepCount + (task.memoryCalls ?? 0) >= task.maxSteps) {
-          this.repo.transaction(() => this.waitBudget(task, 'calls', '记忆整理已用尽本轮调用预算，请检查上下文或增加任务预算。')); return;
+          this.repo.transaction(() => this.waitBudget(this.getTask(taskId), 'calls', '记忆整理已用尽本轮调用预算，请检查上下文或增加任务预算。')); return;
         }
         if (task.usedTokens + manifest.requestTokens + this.repo.state.provider.maxOutputTokens > task.maxTokens) {
-          this.repo.transaction(() => this.waitBudget(task, 'tokens', '本次请求将超过剩余任务用量预算，请检查上下文或增加任务预算。', ['继续'], { requiredTokens: manifest.requestTokens + this.repo.state.provider.maxOutputTokens, remainingTokens: task.maxTokens - task.usedTokens })); return;
+          this.repo.transaction(() => {
+            const liveTask = this.getTask(taskId);
+            this.waitBudget(liveTask, 'tokens', '本次请求将超过剩余任务用量预算，请检查上下文或增加任务预算。', ['继续'], { requiredTokens: manifest.requestTokens + this.repo.state.provider.maxOutputTokens, remainingTokens: liveTask.maxTokens - liveTask.usedTokens });
+          }); return;
         }
         const stepId = id('step:'), messageId = id('msg:');
         const tools = toolDefinitions({ write: this.canWrite(task), graph: this.allowedRead(task).size > 0, ...this.toolMode(task) });
         const baseProtocol:ProtocolMessage[] = protocol.length ? protocol : this.repo.state.messages.filter(m => m.taskId === task.id && m.role === 'user').map(m => ({ role: 'user' as const, content: m.text }));
         if(manifest.stageDraft&&manifest.stageDraft.generation!==owner(this.repo.state,task).contextStage?.generation){for(const m of baseProtocol){delete m.responseItems;delete m.reasoningContent;}}
+        const promptCacheKey = sessionPromptCacheKey(this.repo.state, task.sessionId);
         const submittedPrefix=manifest.stageDraft?wirePrefixSnapshot({...this.repo.state.provider,...task.modelSelection},
-          {messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools},manifest.contextMetrics!.stableMessageCount!,manifest.stageDraft.generation):undefined;
+          {messages:manifest.messages as Parameters<ModelCaller>[2]['messages'],tools,promptCacheKey},manifest.contextMetrics!.stableMessageCount!,manifest.stageDraft.generation):undefined;
         if(submittedPrefix)Object.assign(manifest.contextMetrics!,prefixMetrics(submittedPrefix,this.wirePrefixes.get(task.sessionId),manifest.contextMetrics?.rebuildReason));
         const submitted=this.repo.transaction(state => {
-          if(manifest.stageDraft&&!synchronizeRetentionStage(state,task,manifest.stageDraft))return false;
-          const planned = this.referencePlans.get(manifest)!, existing = canvasGraphReferences(state, task.canvasId);
+          const liveTask = state.tasks.find(t => t.id === taskId);
+          if (!liveTask) return false;
+          this.guardRun(liveTask, revision);
+          if(manifest.stageDraft&&!synchronizeRetentionStage(state,liveTask,manifest.stageDraft))return false;
+          const planned = this.referencePlans.get(manifest)!, existing = canvasGraphReferences(state, liveTask.canvasId);
           if(existing && (!Object.entries(existing.aliases).every(([alias, real]) => planned.canvas.aliases[alias] === real)
             || !Object.keys(existing.next).every(prefix => planned.canvas.next[prefix as keyof typeof planned.canvas.next] >= existing.next[prefix as keyof typeof existing.next])))return false;
-          const session = sessionGraphReferences(state, task.sessionId, true)!;
+          const session = sessionGraphReferences(state, liveTask.sessionId, true)!;
           if(!Object.entries(session.aliases).every(([alias, real]) => planned.session.aliases[alias] === real)
             || !Object.keys(session.next).every(prefix => planned.session.next[prefix as keyof typeof planned.session.next] >= session.next[prefix as keyof typeof session.next]))return false;
-          Object.defineProperty(state.canvasGraphReferences, task.canvasId, { value: planned.canvas, enumerable: true, writable: true, configurable: true });
+          Object.defineProperty(state.canvasGraphReferences, liveTask.canvasId, { value: planned.canvas, enumerable: true, writable: true, configurable: true });
           Object.assign(session, planned.session);
-          const maintenance=manifest.stageDraft?.metrics&&manifest.stageDraft.generation!==owner(state,task).contextStage?.generation
+          const maintenance=manifest.stageDraft?.metrics&&manifest.stageDraft.generation!==owner(state,liveTask).contextStage?.generation
             ?{generation:manifest.stageDraft.generation,...manifest.stageDraft.metrics,
-              exitedTaskIds:(owner(state,task).sessionContext?.residentTaskIds??[]).filter(id=>!manifest.stageDraft!.residentTaskIds?.includes(id)),
+              exitedTaskIds:(owner(state,liveTask).sessionContext?.residentTaskIds??[]).filter(id=>!manifest.stageDraft!.residentTaskIds?.includes(id)),
               directory:{entries:manifest.stageDraft.directoryAreas?.cache.entries.length??0,
-                evictedIds:(owner(state,task).contextStage?.directoryAreas?.cache.entries??[]).map(e=>e.id)
+                evictedIds:(owner(state,liveTask).contextStage?.directoryAreas?.cache.entries??[]).map(e=>e.id)
                   .filter(id=>!manifest.stageDraft!.directoryAreas?.cache.entries.some(e=>e.id===id))},
               attachments:manifest.contextMetrics?.summaryRegions,
-              historicalSummaryCounts:{...owner(state,task).sessionContext?.historicalSummaryCounts}}:undefined;
-          manifest.stepId = stepId; state.contextManifests.push(storableManifest(manifest)); task.appliedInstructionRevision = revision; task.stepCount++;
-          if (task.contextCapacity?.organizing) task.contextCapacity.grantedStep = task.stepCount;
-          if(manifest.stageDraft)commitRetention(state,task,manifest.stageDraft);
-          state.steps.push({ id: stepId, taskId: task.id, runId: task.activeRunId!, ordinal: task.stepCount, purpose: 'agent', status: 'streaming',
-            inputInstructionRevision: revision, contextManifestId: manifest.id, provider: state.provider.protocol, model: task.modelSelection?.model ?? state.provider.model, createdAt: now() });
-          state.messages.push({ id: messageId, taskId: task.id, workspaceId: task.workspaceId, role: 'assistant', text: '', version: 1, status: 'streaming',
+              historicalSummaryCounts:{...owner(state,liveTask).sessionContext?.historicalSummaryCounts}}:undefined;
+          manifest.stepId = stepId; state.contextManifests.push(storableManifest(manifest)); liveTask.appliedInstructionRevision = revision; liveTask.stepCount++;
+          if (liveTask.contextCapacity?.organizing) liveTask.contextCapacity.grantedStep = liveTask.stepCount;
+          if(manifest.stageDraft)commitRetention(state,liveTask,manifest.stageDraft);
+          state.steps.push({ id: stepId, taskId: liveTask.id, runId: liveTask.activeRunId!, ordinal: liveTask.stepCount, purpose: 'agent', status: 'streaming',
+            inputInstructionRevision: revision, contextManifestId: manifest.id, provider: state.provider.protocol, model: liveTask.modelSelection?.model ?? state.provider.model, createdAt: now() });
+          state.messages.push({ id: messageId, taskId: liveTask.id, workspaceId: liveTask.workspaceId, role: 'assistant', text: '', version: 1, status: 'streaming',
             phase: 'progress', createdAt: now(), targetRefs: [], relatedOperationIds: [], sourceRefs: [], instructionRevision: revision, stepId });
           
           if(manifest.stageDraft){
-            const status=owner(state,task).inheritanceStatus;
-            if(status&&task.stepCount===1&&!state.steps.some(s=>s.taskId!==task.id&&state.tasks.some(t=>t.id===s.taskId&&t.sessionId===task.sessionId))){
+            const status=owner(state,liveTask).inheritanceStatus;
+            if(status&&liveTask.stepCount===1&&!state.steps.some(s=>s.taskId!==liveTask.id&&state.tasks.some(t=>t.id===s.taskId&&t.sessionId===liveTask.sessionId))){
               status.reused=status.eligible&&!manifest.contextMetrics?.rebuildReason;
               if(status.eligible&&!status.reused)status.reason=manifest.contextMetrics?.rebuildReason??'提示词容量或协议不兼容';
             }
-            owner(state,task).frozenReads=planFrozenReads(state,task,manifest.stageDraft).reads;
+            owner(state,liveTask).frozenReads=planFrozenReads(state,liveTask,manifest.stageDraft).reads;
             delete manifest.stageDraft.frozenReadDrafts;
-            const previousGeneration=owner(state,task).contextStage?.generation;
-            owner(state,task).contextStage=manifest.stageDraft;
-            commitTaskNoticeBatch(state,task,manifest.stageDraft);
+            const previousGeneration=owner(state,liveTask).contextStage?.generation;
+            owner(state,liveTask).contextStage=manifest.stageDraft;
+            commitTaskNoticeBatch(state,liveTask,manifest.stageDraft);
             if(previousGeneration!==manifest.stageDraft.generation){
-              const fresh=manifest.stageDraft.baselineObservations??[];owner(state,task).observations=(owner(state,task).observations??[]).filter(o=>!o.structureOnly&&!fresh.some(n=>n.callId&&n.callId===o.callId)).concat(fresh);
+              const fresh=manifest.stageDraft.baselineObservations??[];owner(state,liveTask).observations=(owner(state,liveTask).observations??[]).filter(o=>!o.structureOnly&&!fresh.some(n=>n.callId&&n.callId===o.callId)).concat(fresh);
             }
-            owner(state,task).observations=retainedDirectoryObservations(manifest.stageDraft,owner(state,task).observations??[]);
+            owner(state,liveTask).observations=retainedDirectoryObservations(manifest.stageDraft,owner(state,liveTask).observations??[]);
             // Incremental update bodies are observations only after this exact prompt is submitted.
             for(const observation of manifest.stageDraft.baselineObservations??[])
-              if(!owner(state,task).observations?.some(o=>o.id===observation.id))(owner(state,task).observations??=[]).push(observation);
-            const source=notebookWorkspace(state,state.sessions.find(s=>s.id===task.sessionId));
-            const session=state.sessions.find(s=>s.id===task.sessionId)!;
-            if(source)task.notebookBinding={id:source.id,revision:session.temporaryContext?.revision??1};
+              if(!owner(state,liveTask).observations?.some(o=>o.id===observation.id))(owner(state,liveTask).observations??=[]).push(observation);
+            const source=notebookWorkspace(state,state.sessions.find(s=>s.id===liveTask.sessionId));
+            const session=state.sessions.find(s=>s.id===liveTask.sessionId)!;
+            if(source)liveTask.notebookBinding={id:source.id,revision:session.temporaryContext?.revision??1};
             // Publish the chosen prompt with this submission, so task exits and range
             // changes reach the navigation immediately, even during a long-running task.
-            settleSessionContext(state,task.sessionId,manifest.stageDraft);
+            settleSessionContext(state,liveTask.sessionId,manifest.stageDraft);
           }
           // The graph can change after request construction. Bind exactly what this request contains.
-          rememberGraphReadHashes(task,this.manifestReadDependencies.get(manifest)??{});
-          task.responseReadHashes={stepId,hashes:{...this.manifestReadDependencies.get(manifest)},observations:structuredClone(manifest.canvasChecks??[]),
+          rememberGraphReadHashes(liveTask,this.manifestReadDependencies.get(manifest)??{});
+          liveTask.responseReadHashes={stepId,hashes:{...this.manifestReadDependencies.get(manifest)},observations:structuredClone(manifest.canvasChecks??[]),
             mutationLayoutVersion:manifest.mutationLayoutVersion,textFieldBindings:manifest.textFieldBindings&&{...manifest.textFieldBindings}};
-          task.checkpoint = { stepId, operationIds: task.checkpoint?.operationIds ?? [], protocol: baseProtocol, instructionRevision: revision, lastSeq: state.lastSeq };
-          this.repo.event(task.workspaceId, 'task.input_applied', { instructionRevision: revision }, task.id);
-          if(maintenance)this.repo.event(task.workspaceId,'context.maintenance',maintenance,task.id,stepId);
-          if(manifest.contextMetrics?.prefixBreakReason==='unexpected_mutation')this.repo.event(task.workspaceId,'context.prefix_changed',{
+          liveTask.checkpoint = { stepId, operationIds: liveTask.checkpoint?.operationIds ?? [], protocol: baseProtocol, instructionRevision: revision, lastSeq: state.lastSeq };
+          this.repo.event(liveTask.workspaceId, 'task.input_applied', { instructionRevision: revision }, liveTask.id);
+          if(maintenance)this.repo.event(liveTask.workspaceId,'context.maintenance',maintenance,liveTask.id,stepId);
+          if(manifest.contextMetrics?.prefixBreakReason==='unexpected_mutation')this.repo.event(liveTask.workspaceId,'context.prefix_changed',{
             reason:'unexpected_mutation',generation:manifest.contextMetrics.generation,firstChangedMessageIndex:manifest.contextMetrics.firstChangedMessageIndex,
-          },task.id,stepId);
-          state.messages.find(message => message.id === messageId)!.sequence = this.repo.event(task.workspaceId, 'step.started', { stepId }, task.id, stepId).globalSeq;
+          },liveTask.id,stepId);
+          state.messages.find(message => message.id === messageId)!.sequence = this.repo.event(liveTask.workspaceId, 'step.started', { stepId }, liveTask.id, stepId).globalSeq;
           return true;
         });
         if(!submitted)continue;
@@ -883,7 +1037,7 @@ export class Runtime {
             state.lastSeq++; }); };
         try {
           const remainingTime = Math.max(1, (task.maxDurationMs ?? 1800000) - (Date.now() - Date.parse(task.startedAt!)));
-          result = await this.modelCaller({ ...this.repo.state.provider, ...task.modelSelection, timeoutMs: Math.min(this.repo.state.provider.timeoutMs, remainingTime) }, this.repo.credential, { messages: manifest.messages as Parameters<ModelCaller>[2]['messages'], tools }, {            signal: active.controller.signal, resolveImage:image=>imageAssetData(this.repo.artifactDirectory!,image),
+          result = await this.modelCaller({ ...this.repo.state.provider, ...task.modelSelection, timeoutMs: Math.min(this.repo.state.provider.timeoutMs, remainingTime) }, this.repo.credential, { messages: manifest.messages as Parameters<ModelCaller>[2]['messages'], tools, promptCacheKey }, {            signal: active.controller.signal, resolveImage:image=>imageAssetData(this.repo.artifactDirectory!,image),
             onDelta: delta => {
               const current = this.repo.state.tasks.find(t => t.id === taskId); if (!current || current.instructionRevision !== revision || current.fencingToken !== active.fence) return;
               if (!delta) return;
@@ -926,19 +1080,31 @@ export class Runtime {
             continue;
           }
           if (cause instanceof ProviderError && cause.retryable && (current.retryCount ?? 0) < 3) {
-            current.retryCount = (current.retryCount ?? 0) + 1;
-            current.modelRetryHint = cause.code === 'tool_arguments' ? { code: 'tool_arguments', instructionRevision: revision } : undefined;
-            this.repo.transaction(() => { current.status = 'waiting_retry'; this.repo.event(task.workspaceId, 'task.waiting_retry', { attempt: current.retryCount }, task.id); });
-            const delay = Math.max(250 * 2 ** current.retryCount, cause.retryAfterMs ?? 0);
-            if (Date.now() + delay - Date.parse(current.startedAt!) > (current.maxDurationMs ?? 1800000)) {
-              this.repo.transaction(() => this.waitBudget(current, 'time', '提供方建议的重试时间已超过本任务剩余时间预算。')); return;
+            let nextRetryCount = (current.retryCount ?? 0) + 1;
+            const retryHint = cause.code === 'tool_arguments' ? { code: 'tool_arguments' as const, instructionRevision: revision } : undefined;
+            this.repo.transaction(() => {
+              const live = this.getTask(taskId);
+              live.retryCount = (live.retryCount ?? 0) + 1;
+              nextRetryCount = live.retryCount;
+              live.modelRetryHint = retryHint;
+              live.status = 'waiting_retry';
+              this.repo.event(live.workspaceId, 'task.waiting_retry', { attempt: live.retryCount }, live.id);
+            });
+            const delay = Math.max(250 * 2 ** nextRetryCount, cause.retryAfterMs ?? 0);
+            const liveCheck = this.getTask(taskId);
+            if (Date.now() + delay - Date.parse(liveCheck.startedAt!) > (liveCheck.maxDurationMs ?? 1800000)) {
+              this.repo.transaction(() => this.waitBudget(this.getTask(taskId), 'time', '提供方建议的重试时间已超过本任务剩余时间预算。')); return;
             }
             // No graph lock is held during backoff; release the scheduling claim and requeue.
-            for (const resource of active.resources) if (this.claims.get(resource) === task.id) this.claims.delete(resource);
+            for (const resource of active.resources) if (this.claims.get(resource) === taskId) this.claims.delete(resource);
             active.resources = []; this.kick();
             await new Promise<void>(resolve => { const timer = setTimeout(resolve, delay); active.controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
             if (this.shuttingDown || this.getTask(taskId).status === 'paused') return;
-              this.repo.transaction(() => { current.status = current.pauseRequested?'paused':'queued'; current.updatedAt = now(); }); return;
+            this.repo.transaction(() => {
+              const live = this.getTask(taskId);
+              live.status = live.pauseRequested ? 'paused' : 'queued';
+              live.updatedAt = now();
+            }); return;
           }
           throw cause;
         }
@@ -981,6 +1147,12 @@ export class Runtime {
           step.transport = result.transport;
           current.usedTokens += (result.inputTokens ?? manifest.requestTokens) + (result.outputTokens ?? estimateTokens(result.text));
           const message = state.messages.find(m => m.id === messageId)!; message.text = result.text; message.status = 'complete';
+          if (state.sessions.find(s => s.id === current.sessionId)?.mode !== 'temporary' && result.text.trim()) {
+            this.repo.cold.upsertHistoryFts({
+              canvasId: current.canvasId, sessionId: current.sessionId, taskId: current.id,
+              recordId: message.id, kind: 'message', text: result.text,
+            });
+          }
           current.checkpoint!.protocol.push({ role: 'assistant', content: result.text, toolCalls: result.toolCalls.length ? result.toolCalls : undefined, responseItems: result.responseItems, reasoningContent: result.reasoningContent, stepId });
           for (const call of result.toolCalls) state.toolCalls.push({ id: id('tool:'), providerCallId: call.id, taskId: current.id, stepId,
             operationId: id('op:'), name: call.name, arguments: call.arguments, argumentVersion: 2, status: 'prepared', createdAt: now() });
@@ -1030,6 +1202,13 @@ export class Runtime {
     const message = this.message(task, 'assistant', body, 'final', [], operations);
     message.stepId = call.stepId;
     message.presentationCallId = call.id;
+    if (this.repo.state.sessions.find(s => s.id === task.sessionId)?.mode !== 'temporary' && body.trim()) {
+      this.repo.cold.upsertHistoryFts({
+        canvasId: task.canvasId, sessionId: task.sessionId, taskId: task.id,
+        recordId: message.id, kind: 'message', text: body,
+      });
+      this.repo.markColdMutation();
+    }
     // Complete the protocol even if the model emitted more calls after its final answer.
     // A restart must never execute tools that were queued behind a successful finish.
     for (const other of this.repo.state.toolCalls) {
@@ -1053,18 +1232,22 @@ export class Runtime {
   }
 
   private scopedToolResult(state: AppSnapshot, task: Task, call: ToolCallRecord, rawArgs: Record<string,unknown>,
-    preparedImages?: import('../attachments').ImageAssetRef[]): Record<string,unknown> | Waiting {
+    preparedImages?: import('../attachments').ImageAssetRef[], preparedTableResult?: OpaqueTableResult,
+    preparedRegexMatches?: { matches: RegexSearchWorkerMatch[]; queriedVersionKeys: string[] }): Record<string,unknown> | Waiting {
     const references = canvasGraphReferences(state, task.canvasId, true)!;
     const sessionReferences = sessionGraphReferences(state, task.sessionId, true)!;
-    const codec = graphReferenceCodec(this.graph(), references, sessionReferences);
+    const codec = graphReferenceCodec(this.graph(), references, sessionReferences, [], { state, canvasId: task.canvasId, sessionId: task.sessionId });
     const args = translateGraphPayload(rawArgs, ref => codec.decode(ref)) as Record<string, unknown>;
     // Storage keeps real ids, exactly like a result does: the model may have written short
     // references, and every reader of a saved call — the UI, previews, later requests — needs
     // the record identity. The prompt re-encodes them when it renders the call again.
     call.arguments = JSON.stringify(args);
-    const result = this.tool(task, call, args, preparedImages);
+    const result = this.tool(task, call, args, preparedImages, preparedTableResult, preparedRegexMatches);
     if ('waiting' in result && result.waiting) return result;
-    const updated = graphReferenceCodec(this.graph(), references, sessionReferences);
+    const updated = graphReferenceCodec(this.graph(), references, sessionReferences, [], { state, canvasId: task.canvasId, sessionId: task.sessionId });
+    // Restored archive payloads (`context_restore_records`) are immutable historical data:
+    // NEVER feed historical aliases back into the live canvas alias allocator (`missing = false`)!
+    const allowAllocateCanvasAlias = call.name !== 'context_restore_records';
     return translateGraphPayload(result, (ref, hint) => {
       // Stored results keep real ids. Attachment, note, handle, message and tool-call ids are
       // addressed by a short reference only in prompts, so they never enter saved receipts.
@@ -1076,7 +1259,7 @@ export class Runtime {
       // Only canvas identities are aliased in stored results; other ids stay raw in
       // storage and are given short references only when the prompt is built.
       const kind = hint && ['node', 'document', 'edge'].includes(hint) ? hint : derived;
-      return kind ? updated.encode(ref, kind, true) : ref;
+      return kind ? updated.encode(ref, kind, allowAllocateCanvasAlias) : ref;
     }) as Record<string, unknown>;
   }
 
@@ -1089,20 +1272,119 @@ export class Runtime {
     // failure in a later step of the same call cannot leave a half-applied effect behind.
     let preparationError: unknown;
     let preparedImages:import('../attachments').ImageAssetRef[]|undefined;
-    if(call.name==='workspace_view_artifact')try{
+    let preparedTableResult: OpaqueTableResult | undefined;
+    let preparedRegexMatches: { matches: RegexSearchWorkerMatch[]; queriedVersionKeys: string[] } | undefined;
+    if(call.name==='workspace_view_artifact' || call.name==='workspace_view_source')try{
       this.guard(task);
-      const codec=graphReferenceCodec(this.graph(),canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!);
+      const codec=graphReferenceCodec(this.graph(),canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
       const raw=translateGraphPayload(rawArgs,ref=>codec.decode(ref)) as Record<string,unknown>;
       const args=bindToolVersions(this.repo.state,task,call,raw);
-      const definition=toolDefinitions({write:false,graph:true}).find(t=>t.name===call.name)!;validateToolCallArguments(call.name,withoutToolVersions(call.name,args),definition.parameters);
+      const definition=[...toolDefinitions({write:false,graph:true}),...legacyContextToolDefinitions()].find(t=>t.name===call.name);
+      if (definition) validateToolCallArguments(call.name,withoutToolVersions(call.name,args),definition.parameters);
       requireValue(this.repo.artifactDirectory,'附件目录未配置','IMAGE_UNAVAILABLE');
-      preparedImages=await renderArtifactImages(resolveAttachment(this.repo.state,task,args.artifactId,args.version),this.repo.artifactDirectory,attachmentLimits(this.repo.state),{...args,signal:this.active.get(task.id)?.controller.signal});
+      const targetArtifact = resolveAttachment(this.repo.state,task,args.sourceId ?? args.artifactId,args.version,args.versionKey,this.repo.cold);
+      const createdVisuals: Array<{ assetId: string; sourceHash: string }> = [];
+      preparedImages=await renderArtifactImages(targetArtifact,this.repo.artifactDirectory,attachmentLimits(this.repo.state),{
+        ...args,
+        signal:this.active.get(task.id)?.controller.signal,
+        onVisualAsset: asset => { createdVisuals.push({ assetId: asset.assetId, sourceHash: asset.sourceHash }); },
+      });
+      if (createdVisuals.length) {
+        this.repo.transaction(() => {
+          for (const v of createdVisuals) this.repo.cold.recordVisualAsset(v.assetId, v.sourceHash, targetArtifact.versionKey);
+        });
+      }
+    }catch(error){preparationError=error;}
+
+    if(call.name==='workspace_query_table')try{
+      this.guard(task);
+      const codec=graphReferenceCodec(this.graph(),canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
+      const raw=translateGraphPayload(rawArgs,ref=>codec.decode(ref)) as Record<string,unknown>;
+      const args=bindToolVersions(this.repo.state,task,call,raw);
+      const definition=toolDefinitions({write:false,graph:true}).find(t=>t.name===call.name);
+      if (definition) validateToolCallArguments(call.name,withoutToolVersions(call.name,args),definition.parameters);
+      const targetArtifact = resolveAttachment(this.repo.state,task,args.sourceId ?? args.artifactId,args.version,args.versionKey,this.repo.cold);
+      const versionKey = targetArtifact.versionKey ?? `${targetArtifact.id}@v${targetArtifact.version}#g${targetArtifact.parseGeneration ?? 0}`;
+      const sheet = typeof args.sheet === 'string' ? args.sheet : undefined;
+      const tableData = this.repo.cold.getTable(versionKey, sheet);
+      requireValue(tableData, sheet ? `未找到名为 "${sheet}" 的工作表` : '该资料不包含可查询的结构化表格数据', 'TABLE_NOT_FOUND');
+      const query: StructuredTableQuery = {
+        sheet,
+        select: Array.isArray(args.select) ? args.select as string[] : undefined,
+        where: Array.isArray(args.where) ? args.where as StructuredTableQuery['where'] : undefined,
+        groupBy: Array.isArray(args.groupBy) ? args.groupBy as string[] : undefined,
+        aggregates: Array.isArray(args.aggregates) ? args.aggregates as StructuredTableQuery['aggregates'] : undefined,
+        orderBy: Array.isArray(args.orderBy) ? args.orderBy as StructuredTableQuery['orderBy'] : undefined,
+        limit: typeof args.limit === 'number' ? args.limit : undefined,
+        offset: typeof args.offset === 'number' ? args.offset : undefined,
+      };
+      preparedTableResult = await runIsolatedTableQuery(tableData, query, { versionKey, signal: this.active.get(task.id)?.controller.signal });
+    }catch(error){preparationError=error;}
+
+    if((call.name==='workspace_search_sources' || call.name==='workspace_search_artifacts') && rawArgs.regex === true)try{
+      this.guard(task);
+      const codec=graphReferenceCodec(this.graph(),canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
+      const raw=translateGraphPayload(rawArgs,ref=>codec.decode(ref)) as Record<string,unknown>;
+      const args=bindToolVersions(this.repo.state,task,call,raw);
+      const definition=[...toolDefinitions({write:false,graph:true}),...legacyContextToolDefinitions()].find(t=>t.name===call.name);
+      if (definition) validateToolCallArguments(call.name,withoutToolVersions(call.name,args),definition.parameters);
+      requireValue(typeof args.query === 'string' && args.query.trim(), '检索关键词不能为空', 'INVALID_ARGUMENT');
+      const limit = args.limit === undefined ? 8 : Number(args.limit);
+      requireValue(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100, '检索最多返回100项', 'INVALID_ARGUMENT');
+      const scope = call.name === 'workspace_search_sources'
+        ? (args.scope === 'canvas' || args.scope === 'task' ? args.scope : 'active')
+        : (args.taskId !== undefined ? 'task' : 'active');
+      const taskIds = args.taskId === undefined ? undefined : [String(args.taskId)];
+      const activeSet = new Set(activeSessionSources(this.repo.state, task).map(f => attachmentKey(f.entry)));
+      const sourceIdArg = args.sourceId ?? args.artifactId;
+      let catalog: ReturnType<typeof authorizedAttachments>;
+      if (scope === 'task' && taskIds) catalog = authorizedAttachments(this.repo.state, task, taskIds);
+      else if (scope === 'canvas' || sourceIdArg !== undefined) catalog = authorizedAttachments(this.repo.state, task);
+      else {
+        const resident = new Set(residentAttachmentTasks(this.repo.state, task));
+        const protectedKeys = new Set(protectedAttachmentEntries(this.repo.state, task, false).map(attachmentKey));
+        catalog = authorizedAttachments(this.repo.state, task).filter(f =>
+          activeSet.has(attachmentKey(f.entry)) || f.entry.owners.some(o => resident.has(o.taskId)) || protectedKeys.has(attachmentKey(f.entry)));
+      }
+      if (sourceIdArg !== undefined) {
+        catalog = catalog.filter(f => f.ref.id === sourceIdArg
+          && (args.version === undefined || f.ref.version === args.version)
+          && (args.versionKey === undefined || f.ref.versionKey === args.versionKey || f.artifact?.versionKey === args.versionKey));
+        requireValue(catalog.length > 0, '资料不在授权范围', 'OUT_OF_SCOPE');
+      }
+      let searchFiles = catalog.flatMap(f => {
+        if (!f.artifact) return [];
+        const chunks = f.artifact.chunks.length ? f.artifact.chunks : this.repo.cold.getChunksByArtifact(f.artifact);
+        return [{ ...f.artifact, chunks }];
+      });
+      const startPage = args.startPage !== undefined ? Number(args.startPage) : undefined;
+      const endPage = args.endPage !== undefined ? Number(args.endPage) : undefined;
+      if (startPage !== undefined || endPage !== undefined) {
+        searchFiles = searchFiles
+          .filter(f => f.mimeType === 'application/pdf')
+          .map(f => selectedArtifact(this.repo.state, task, { ...args, sourceId: f.id, artifactId: f.id, version: f.version, versionKey: f.versionKey }, this.repo.cold));
+      }
+      const sectionId = typeof args.sectionId === 'string' && args.sectionId ? args.sectionId : undefined;
+      if (sectionId) {
+        searchFiles = searchFiles.map(f => ({ ...f, chunks: f.chunks.filter(c => c.sectionId === sectionId) }));
+      }
+      const queriedVersionKeys = [...new Set(searchFiles.map(f => {
+        const vk = f.versionKey ?? `${f.id}@v${f.version}#g${f.parseGeneration ?? 0}`;
+        return `${vk}:${f.status}:${f.chunks.length}`;
+      }))];
+      const chunkInputs = searchFiles.flatMap(f => {
+        if (!['ready', 'partial'].includes(f.status)) return [];
+        const vk = f.versionKey ?? `${f.id}@v${f.version}#g${f.parseGeneration ?? 0}`;
+        return f.chunks.map(c => ({ artifactId: f.id, version: f.version, versionKey: vk, chunkId: c.id, ordinal: c.ordinal, text: c.text }));
+      });
+      const matches = await runIsolatedRegexSearch(String(args.query), chunkInputs, limit, { signal: this.active.get(task.id)?.controller.signal });
+      preparedRegexMatches = { matches, queriedVersionKeys };
     }catch(error){preparationError=error;}
 
     if (call.name === 'graph_propose_changes') {
       try {
         this.guard(task);
-        const codec = graphReferenceCodec(this.graph(), canvasGraphReferences(this.repo.state, task.canvasId, true)!, sessionGraphReferences(this.repo.state, task.sessionId, true)!);
+        const codec = graphReferenceCodec(this.graph(), canvasGraphReferences(this.repo.state, task.canvasId, true)!, sessionGraphReferences(this.repo.state, task.sessionId, true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
         const args = translateGraphPayload(rawArgs, ref => codec.decode(ref)) as Record<string, unknown>;
         const definition = toolDefinitions({ write: this.canWrite(task), graph: true, ...this.toolMode(task) }).find(t => t.name === call.name);
         requireValue(definition, '当前任务不允许写图', 'READ_ONLY');
@@ -1110,113 +1392,164 @@ export class Runtime {
         this.proposalPlans.set(call.id, await this.prepareProposal(task, args, call.stepId));
       } catch (error) { preparationError = error; }
     }
-    try { this.repo.transaction(state => {
-      const revision = state.steps.find(step => step.id === call.stepId)?.inputInstructionRevision;
-      this.guardRun(task, revision);
+    const taskId = task.id;
+    const callId = call.id;
+    try {
+      // Phase 1: record tool.started if not yet stamped (separate commit so a rollback in Phase 2
+      // cleanly reverts ONLY tool side effects without losing start metadata).
       if (call.sequence === undefined) {
-        call.startedAt = now(); call.sequence = this.repo.event(task.workspaceId, 'tool.started', { toolCallId: call.id, name: call.name }, task.id, call.stepId).globalSeq;
+        this.repo.transaction(state => {
+          const liveTask = this.getTask(taskId);
+          const liveCall = state.toolCalls.find(c => c.id === callId)!;
+          const revision = state.steps.find(step => step.id === liveCall.stepId)?.inputInstructionRevision;
+          this.guardRun(liveTask, revision);
+          if (liveCall.sequence === undefined) {
+            liveCall.startedAt = now();
+            liveCall.sequence = this.repo.event(liveTask.workspaceId, 'tool.started', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId).globalSeq;
+          }
+        });
       }
+      // Phase 2: atomic tool execution. Any thrown error rolls back ALL in-memory & SQLite mutations!
       try {
-        if (!finishing) {
-          this.guard(task, revision);
-          requireValue(state.graph, '画布不可用，本次调用未执行', 'NOT_FOUND');
-        }
-        if (preparationError) throw preparationError;
-        result = finishing ? this.finishTask(task, call, rawArgs) : this.scopedToolResult(state, task, call, rawArgs, preparedImages);
-        if ('waiting' in result && result.waiting) { call.status = 'waiting'; return; }
+        this.repo.transaction(state => {
+          const liveTask = this.getTask(taskId);
+          const liveCall = state.toolCalls.find(c => c.id === callId)!;
+          const revision = state.steps.find(step => step.id === liveCall.stepId)?.inputInstructionRevision;
+          this.guardRun(liveTask, revision);
+          if (!finishing) {
+            this.guard(liveTask, revision);
+            requireValue(state.graph, '画布不可用，本次调用未执行', 'NOT_FOUND');
+          }
+          if (preparationError) throw preparationError;
+          result = finishing ? this.finishTask(liveTask, liveCall, rawArgs) : this.scopedToolResult(state, liveTask, liveCall, rawArgs, preparedImages, preparedTableResult, preparedRegexMatches);
+          if ('waiting' in result && result.waiting) { liveCall.status = 'waiting'; return; }
 
-        if(isDataRead(call.name)&&result&&typeof result==='object')Object.assign(result,{originResultId:call.id});
-        call.originResultId??=call.id;
-        call.status = 'completed';
-        call.result=JSON.stringify({...result,blockId:call.id});
-        this.repo.event(task.workspaceId, 'tool.completed', { toolCallId: call.id, name: call.name }, task.id, call.stepId);
+          if (isDataRead(liveCall.name) && result && typeof result === 'object') Object.assign(result, { originResultId: liveCall.id });
+          liveCall.originResultId ??= liveCall.id;
+          liveCall.status = 'completed';
+          liveCall.result = JSON.stringify({ ...result, blockId: liveCall.id });
+          stampStoredPageOrigins(liveCall);
+          this.repo.event(liveTask.workspaceId, 'tool.completed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
+        });
       } catch (cause) {
-        if (cause instanceof DomainError && ['RUN_INVALID','INSTRUCTION_CHANGED'].includes(cause.code) || !closing && scopeConflict(cause)) throw cause;
-        call.status = 'rejected'; call.result = JSON.stringify({ status: 'error', code: cause instanceof DomainError ? cause.code : 'TOOL_ERROR', message: cause instanceof Error ? cause.message : '工具执行失败',
-          ...(cause instanceof DomainError && cause.details !== undefined ? {details:cause.details} : {}) });
-        if(cause instanceof CanvasObjectsUnavailable)call.unavailableRead=unavailableReadReceipt(call,task.canvasId);
-        result = JSON.parse(call.result); this.repo.event(task.workspaceId, 'tool.failed', { toolCallId: call.id, name: call.name }, task.id, call.stepId);
+        if (cause instanceof DomainError && ['RUN_INVALID', 'INSTRUCTION_CHANGED'].includes(cause.code) || !closing && scopeConflict(cause)) throw cause;
+        // Phase 3: Phase 2 has cleanly rolled back. Commit ONLY the rejection receipt on fresh state.
+        this.repo.transaction(state => {
+          const liveTask = this.getTask(taskId);
+          const liveCall = state.toolCalls.find(c => c.id === callId);
+          if (!liveCall) return;
+          liveCall.status = 'rejected';
+          liveCall.result = JSON.stringify({
+            status: 'error',
+            code: cause instanceof DomainError ? cause.code : 'TOOL_ERROR',
+            message: cause instanceof Error ? cause.message : '工具执行失败',
+            ...(cause instanceof DomainError && cause.details !== undefined ? { details: cause.details } : {}),
+          });
+          if (cause instanceof CanvasObjectsUnavailable) liveCall.unavailableRead = unavailableReadReceipt(liveCall, liveTask.canvasId);
+          result = JSON.parse(liveCall.result);
+          this.repo.event(liveTask.workspaceId, 'tool.failed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
+        });
       }
-    }); } finally { this.proposalPlans.delete(call.id); } return result;
+    } finally { this.proposalPlans.delete(callId); } return result;
   }
   /** Network I/O never holds the repository transaction. Every receipt keeps the original call id. */
   private async executeWebTool(task: Task, call: ToolCallRecord, closing: boolean): Promise<Record<string, unknown>> {
     if (call.status !== 'prepared') return JSON.parse(call.result ?? '{}');
+    const taskId = task.id, callId = call.id;
     const revision = this.repo.state.steps.find(step => step.id === call.stepId)?.inputInstructionRevision ?? task.instructionRevision;
     let unsubscribe: (() => void) | undefined;
-    const finish = (result: Record<string, unknown>, rejected = false) => this.repo.transaction(() => {
-      call.originResultId = call.id; call.status = rejected ? 'rejected' : 'completed';
-      call.result = JSON.stringify({ ...result, originResultId: call.id, blockId: call.id });
-      this.repo.event(task.workspaceId, rejected ? 'tool.failed' : 'tool.completed', { toolCallId: call.id, name: call.name }, task.id, call.stepId);
+    const finish = (result: Record<string, unknown>, rejected = false) => this.repo.transaction(state => {
+      const liveTask = this.getTask(taskId);
+      const liveCall = state.toolCalls.find(c => c.id === callId);
+      if (!liveCall) return result;
+      liveCall.originResultId = liveCall.id; liveCall.status = rejected ? 'rejected' : 'completed';
+      liveCall.result = JSON.stringify({ ...result, originResultId: liveCall.id, blockId: liveCall.id });
+      this.repo.event(liveTask.workspaceId, rejected ? 'tool.failed' : 'tool.completed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
       return result;
     });
     try {
-      this.guard(task, revision);
+      this.guard(this.getTask(taskId), revision);
       const args = JSON.parse(call.arguments) as Record<string, unknown>;
-      const definition = toolDefinitions({ write: false, graph: false, ...this.toolMode(task) }).find(t => t.name === call.name);
+      const definition = toolDefinitions({ write: false, graph: false, ...this.toolMode(this.getTask(taskId)) }).find(t => t.name === call.name);
       requireValue(definition, '当前设置或模式没有开放联网工具', 'TOOL_NOT_ALLOWED');
       validateToolArguments(args, definition.parameters); webRequest(call.name, args);
-      const limits = directReadBudgets(this.repo.state, task, call), budget = Math.min(limits.pageBudget, limits.availableTokens);
+      const limits = directReadBudgets(this.repo.state, this.getTask(taskId), call), budget = Math.min(limits.pageBudget, limits.availableTokens);
       if (budget < WEB_MIN_READ_TOKENS) return finish(readCapacityReceipt(call, args, budget, WEB_MIN_READ_TOKENS, { limits, usePageBudget: true, minimumOnly: true }));
-      const remainingTime = (task.maxDurationMs ?? 1800000) - (Date.now() - Date.parse(task.startedAt ?? now()));
+      const liveInitial = this.getTask(taskId);
+      const remainingTime = (liveInitial.maxDurationMs ?? 1800000) - (Date.now() - Date.parse(liveInitial.startedAt ?? now()));
       requireValue(remainingTime > 0, '任务已达到运行时间预算', 'WEB_TIMEOUT');
-      const controller = new AbortController(), active = this.active.get(task.id)!;
+      const controller = new AbortController(), active = this.active.get(taskId)!;
       active.controller = controller;
-      const fence = task.fencingToken;
+      const fence = liveInitial.fencingToken;
       const invalidate = () => {
-        const current = this.repo.state.tasks.find(t => t.id === task.id);
+        const current = this.repo.state.tasks.find(t => t.id === taskId);
         if (this.shuttingDown || !current || current.status !== 'running' || current.pauseRequested
           || current.fencingToken !== fence || current.instructionRevision !== revision
-          || !this.repo.state.sessions.some(s => s.id === task.sessionId && s.lifecycle === 'active')) controller.abort();
+          || !this.repo.state.sessions.some(s => s.id === current.sessionId && s.lifecycle === 'active')) controller.abort();
       };
       unsubscribe = this.repo.subscribe(invalidate);
-      this.repo.transaction(() => {
-        this.guard(task, revision);
-        call.startedAt = now(); call.sequence ??= this.repo.event(task.workspaceId, 'tool.started', { toolCallId: call.id, name: call.name }, task.id, call.stepId).globalSeq;
+      this.repo.transaction(state => {
+        const liveTask = this.getTask(taskId);
+        const liveCall = state.toolCalls.find(c => c.id === callId)!;
+        this.guard(liveTask, revision);
+        liveCall.startedAt = now(); liveCall.sequence ??= this.repo.event(liveTask.workspaceId, 'tool.started', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId).globalSeq;
       });
       invalidate();
       const data = await this.webCaller(this.repo.state.provider, this.repo.credential, call.name, args,
         { signal: controller.signal, timeoutMs: Math.min(60000, remainingTime), connection: this.repo.webConnection });
-      this.guard(task, revision);
+      this.guard(this.getTask(taskId), revision);
       requireValue(!controller.signal.aborted, '联网读取已中断，未保留返回数据', 'WEB_INTERRUPTED');
       return this.repo.transaction(state => {
-        this.guard(task, revision);
+        const liveTask = this.getTask(taskId);
+        const liveCall = state.toolCalls.find(c => c.id === callId);
+        this.guard(liveTask, revision);
+        requireValue(liveCall && liveCall.status === 'prepared', '联网调用状态已变更', 'RUN_INVALID');
         requireValue(webAccessEnabled(state.provider), '联网功能已关闭', 'TOOL_NOT_ALLOWED');
-        try { return finish(freezeWebRead(state, task, call, data)); }
+        try {
+          const frozen = freezeWebRead(state, liveTask, liveCall, data);
+          liveCall.originResultId = liveCall.id; liveCall.status = 'completed';
+          liveCall.result = JSON.stringify({ ...frozen, originResultId: liveCall.id, blockId: liveCall.id });
+          this.repo.event(liveTask.workspaceId, 'tool.completed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
+          return frozen;
+        }
         catch (error) {
-          // Packing validates before storing a snapshot. Keep resource failures local
-          // so a rollback cannot detach the executor's task/call references.
           if (!(error instanceof DomainError)) throw error;
-          return finish({ status: 'error', code: error.code, message: error.message }, true);
+          const errRes = { status: 'error', code: error.code, message: error.message };
+          liveCall.originResultId = liveCall.id; liveCall.status = 'rejected';
+          liveCall.result = JSON.stringify({ ...errRes, originResultId: liveCall.id, blockId: liveCall.id });
+          this.repo.event(liveTask.workspaceId, 'tool.failed', { toolCallId: liveCall.id, name: liveCall.name }, liveTask.id, liveCall.stepId);
+          return errRes;
         }
       });
     } catch (cause) {
       // Record only an interruption if the run changed. In particular, never commit late content.
       let invalid: unknown;
-      try { this.guard(task, revision); } catch (error) { invalid = error; }
+      try { this.guard(this.getTask(taskId), revision); } catch (error) { invalid = error; }
       const error = invalid ? new DomainError('联网读取已中断，未保留返回数据；如仍需要，请重新调用。', 'WEB_INTERRUPTED')
         : cause instanceof DomainError ? cause : new DomainError('联网工具执行失败', 'WEB_TOOL_ERROR');
       const result = { status: 'error', code: error.code, message: error.message };
-      if (this.repo.state.toolCalls.some(c => c === call && c.status === 'prepared')) finish(result, true);
+      if (this.repo.state.toolCalls.some(c => c.id === callId && c.status === 'prepared')) finish(result, true);
       if (invalid && !(closing && scopeConflict(invalid))) throw invalid;
       return result;
     } finally { unsubscribe?.(); }
   }
-  private tool(task: Task, call: ToolCallRecord, args: Record<string, unknown>, images?: import('../attachments').ImageAssetRef[]): Record<string, unknown> | Waiting {
+  private tool(task: Task, call: ToolCallRecord, args: Record<string, unknown>, images?: import('../attachments').ImageAssetRef[], preparedTableResult?: OpaqueTableResult, preparedRegexMatches?: { matches: RegexSearchWorkerMatch[]; queriedVersionKeys: string[] }): Record<string, unknown> | Waiting {
     const graph = this.graph(), readScope = this.allowedRead(task);
-    const definition = toolDefinitions({ write: this.canWrite(task), graph: readScope.size > 0, ...this.toolMode(task) }).find(tool => tool.name === call.name);
+    const activeDefinitions = toolDefinitions({ write: this.canWrite(task), graph: readScope.size > 0, ...this.toolMode(task) });
+    const definition = activeDefinitions.find(tool => tool.name === call.name)
+      ?? legacyContextToolDefinitions().find(tool => tool.name === call.name);
     requireValue(definition, '当前模式或任务没有开放该工具', 'TOOL_NOT_ALLOWED');
     validateToolCallArguments(call.name, withoutToolVersions(call.name,args), definition.parameters);
     args=bindToolVersions(this.repo.state,task,call,args);
-    if(ATTACHMENT_TOOLS.has(call.name))return attachmentRead(this.repo.state,task,call,args,images);
+    if(ATTACHMENT_TOOLS.has(call.name))return attachmentRead(this.repo.state,task,call,args,images,this.repo.cold,preparedTableResult,preparedRegexMatches);
     if (call.name === 'br') return { status: 'ok' };
     {
       if(call.name==='graph_read_design_references'){assertDesignQuery(this.repo.state,task);return graphQueryRead(this.repo.state,task,call,args);}
       if(call.name==='graph_search_node_content'||call.name==='graph_read_dependencies')return graphQueryRead(this.repo.state,task,call,args);
-      if(['context_view','context_read_children','context_read_summary_tree','context_read_pages','context_read_task','context_read_steps','context_restore_records'].includes(call.name))return directContextRead(this.repo.state,task,call,args);
+      if(['workspace_read_work_note','context_view','context_read_children','context_read_summary_tree','context_read_pages','context_read_task','context_read_steps','context_restore_records','context_search_history'].includes(call.name))return directContextRead(this.repo.state,task,call,args,this.repo.cold);
       if(['graph_read_directory','graph_read_subgraph','graph_read','graph_neighbors','graph_search','graph_read_node_content','graph_read_directory_content','graph_read_node_edges','graph_read_object_field','graph_read_subgraph_edges','graph_read_between_subgraphs'].includes(call.name)){
         if(call.name==='graph_read_object_field'){
-          const codec=graphReferenceCodec(graph,canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!);
+          const codec=graphReferenceCodec(graph,canvasGraphReferences(this.repo.state,task.canvasId,true)!,sessionGraphReferences(this.repo.state,task.sessionId,true)!, [], { state: this.repo.state, canvasId: task.canvasId, sessionId: task.sessionId });
           return directGraphRead(this.repo.state,task,call,args,value=>translateGraphPayload(value,codec.encode));
         }
         return directGraphRead(this.repo.state,task,call,args);
@@ -1230,11 +1563,31 @@ export class Runtime {
       const refs = withNoteProvenance(this.repo.state, this.validateSources(task, args.sourceRefs, call.stepId), task.sessionId);
       const value = text(args.text, '工作笔记', 12000);
       requireValue(['goal', 'constraint', 'finding', 'result', 'question', 'next'].includes(String(args.type)), '笔记类型无效');
+      const archiveNoteIds = args.archiveNoteIds ? strings(args.archiveNoteIds, '待归档笔记', 50) : undefined;
+      const expectedArchiveVersions = args.expectedArchiveVersions as Record<string, number> | undefined;
       const result = writeAiNote(this.repo.state, task, { noteId: args.noteId as string | undefined, expectedVersion: args.expectedVersion as number | undefined,
-        text: value, type: args.type as 'finding', lifecycle: 'multi_task', sourceRefs: refs, receiptId: call.operationId });
+        text: value, type: args.type as 'finding', lifecycle: 'multi_task', sourceRefs: refs, receiptId: call.operationId,
+        archiveNoteIds, expectedArchiveVersions }, this.repo.cold);
+      if (archiveNoteIds?.length || this.getSession(task.sessionId).mode === 'temporary') this.repo.markColdMutation();
       call.noteWriteAcknowledgement = { notebookId: writableNotebook(this.repo.state, task.sessionId).id, noteId: result.noteId, version: result.version };
       this.repo.event(writableNotebook(this.repo.state, task.sessionId).id, 'notes.updated', result, task.id, call.stepId);
       return result;
+    }
+    if (call.name === 'workspace_archive_work_notes') {
+      const workspace = writableNotebook(this.repo.state, task.sessionId);
+      const session = this.getSession(task.sessionId);
+      if (session.mode === 'temporary') {
+        requireValue(task.notebookBinding?.id === workspace.id
+          && task.notebookBinding.revision === session.temporaryContext?.revision, '来源选择已变化，本次归档未执行', 'SOURCE_CHANGED');
+      }
+      const noteIds = [...new Set(strings(args.noteIds, '待归档笔记', 50))];
+      requireValue(noteIds.length > 0, '请指定至少一条要归档的笔记');
+      const expectedVersions = (args.expectedArchiveVersions ?? {}) as Record<string, number>;
+      const targets = noteIds.map(nid => ({ id: nid, expectedVersion: expectedVersions[nid] }));
+      const archived = archiveNotebookEntries(this.repo.state, workspace, targets, this.repo.cold, task.sessionId);
+      this.repo.markColdMutation();
+      this.repo.event(workspace.id, 'notes.archived', { noteIds: archived.map(n => n.id) }, task.id, call.stepId);
+      return { status: 'ok', archivedNoteIds: archived.map(n => n.id), count: archived.length };
     }
     if (call.name === 'workspace_delete_work_notes') {
       const workspace = writableNotebook(this.repo.state, task.sessionId);
@@ -1259,7 +1612,7 @@ export class Runtime {
         throw new DomainError('本次请求后已追加新的任务笔记，或旧请求缺少系统绑定；本次未追加，请核对最新记录。',
           'VERSION_CONFLICT',400,{reason:'version_mismatch',
             currentVersion:task.handoff?.version??0,executed:false,nextAction:'review_latest_progress_before_retry',
-            ...(progress?{readWith:{tool:'context_read_children',arguments:{summaryId:progress.id}}}:{}),
+            ...(progress?{readWith:{tool:'context_restore_records',arguments:{recordIds:[progress.id]}}}:{}),
             instruction:'已发生的读取、核验及提交不因笔记追加失败而撤销。核对最新任务笔记与后续实际结果后，重试追加仍需记录的内容，无需重写此前笔记；系统自动绑定版本，无需填写。无法重试时仍按实际证据汇报，不能照抄旧笔记。'});
       }
       const sourceRefs=args.sourceRefs?this.validateSources(task,args.sourceRefs,call.stepId):[];
@@ -1270,8 +1623,16 @@ export class Runtime {
             nextAction:'shorten_progress_preserving_required_sources'});
       }
       task.handoff = { text: body, version: (task.handoff?.version ?? 0) + 1 };
-      (owner(this.repo.state,task).progressEvents??=[]).push({id:`progress:${call.operationId}`,taskId:task.id,text:body,
-        version:task.handoff.version,sequence:call.sequence??this.repo.state.lastSeq,createdAt:now(),sourceRefs});
+      const progressEntry = {id:`progress:${call.operationId}`,taskId:task.id,text:body,
+        version:task.handoff.version,sequence:call.sequence??this.repo.state.lastSeq,createdAt:now(),sourceRefs};
+      (owner(this.repo.state,task).progressEvents??=[]).push(progressEntry);
+      if (this.getSession(task.sessionId).mode !== 'temporary' && body.trim()) {
+        this.repo.cold.upsertHistoryFts({
+          canvasId: task.canvasId, sessionId: task.sessionId, taskId: task.id,
+          recordId: progressEntry.id, kind: 'progress', text: body,
+        });
+        this.repo.markColdMutation();
+      }
       return { status: 'ok', version: task.handoff.version };
     }
     if (call.name === 'ui_present' || call.name === 'ui_focus') {
@@ -1313,9 +1674,17 @@ export class Runtime {
     const historyMessageKeys = new Set(history.flatMap(turn => turn.messages.map(message => `${message.id}:${message.version}`)));
     const historyNoteKeys = new Set(history.flatMap(turn => turn.notes.map(note => `${note.id}:${note.version}`)));
     const notebook = notebookWorkspace(this.repo.state, this.getSession(task.sessionId));
-    const sharedNotes = notebook && notebook.id !== workspace.id ? [...notebook.workNotes, ...(notebook.noteVersions ?? [])] : [];
-    const allowedNotes = [...workspace.workNotes, ...workspace.pinnedNotes, ...sharedNotes,
-      ...memories.flatMap(memory => memory.notes).filter(note => historyNoteKeys.has(`${note.id}:${note.version}`))];
+    const sharedNotes = notebook && notebook.id !== workspace.id
+      ? [...notebook.workNotes, ...(notebook.archivedWorkNotes ?? []), ...(notebook.noteVersions ?? [])]
+      : [];
+    const allowedNotes = [
+      ...workspace.workNotes,
+      ...(workspace.archivedWorkNotes ?? []),
+      ...(workspace.noteVersions ?? []),
+      ...workspace.pinnedNotes,
+      ...sharedNotes,
+      ...memories.flatMap(memory => memory.notes).filter(note => historyNoteKeys.has(`${note.id}:${note.version}`)),
+    ];
     const memoryMessages = memories.flatMap(memory => memory.messages);
     const referenceMessages = [...this.repo.state.messages.filter(message => message.workspaceId === task.workspaceId), ...memoryMessages];
     const visibleSources = (sources: import('../domain').SourceRef[], visiting = new Set<string>()): boolean => sources.every(source => {
@@ -1324,11 +1693,14 @@ export class Runtime {
       const next = new Set(visiting); next.add(key);
       if (source.kind === 'message') {
         const message = referenceMessages.find(message => message.id === source.id && message.version === source.version);
-        return Boolean(message && visibleSources(message.sourceRefs, next));
+        if (message) return visibleSources(message.sourceRefs, next);
+        // Same-canvas completed normal-session message (read-only historical citation).
+        const crossMessage = findAuthorizedMessage(this.repo.state, task, source.id, typeof source.version === 'number' ? source.version : undefined);
+        return Boolean(crossMessage);
       }
       if (source.kind === 'note') {
         const note = allowedNotes.find(note => note.id === source.id && note.version === source.version);
-        if (note && sharedNotes.includes(note)) return true;
+        if (note && (sharedNotes.includes(note) || note.status === 'archived')) return true;
         return Boolean(note && visibleSources(note.sourceRefs, next));
       }
       if (source.kind === 'snapshot') {
@@ -1359,18 +1731,27 @@ export class Runtime {
       if (inheritedExcerpt && ['artifact', 'node', 'document', 'edge'].includes(ref.kind)) continue;
       let content: string | undefined;
       if (ref.kind === 'message') {
-        const message = [...this.repo.state.messages.filter(m => m.workspaceId === task.workspaceId),
+        const localOrInherited = [...this.repo.state.messages.filter(m => m.workspaceId === task.workspaceId),
           ...memories.flatMap(memory => memory.messages).filter(message => historyMessageKeys.has(`${message.id}:${message.version}`))]
           .find(m => m.id === ref.id && m.version === ref.version);
-        requireValue(message && visibleSources([ref]), '消息来源不在当前历史中或版本无效', 'OUT_OF_SCOPE'); content = message.text;
+        if (localOrInherited) {
+          requireValue(visibleSources([ref]), '消息来源不在当前历史中或版本无效', 'OUT_OF_SCOPE');
+          content = localOrInherited.text;
+        } else {
+          const crossMessage = findAuthorizedMessage(this.repo.state, task, ref.id, typeof ref.version === 'number' ? ref.version : undefined);
+          requireValue(crossMessage, '消息来源不在当前画布授权历史中或版本无效', 'OUT_OF_SCOPE');
+          ref.tracking ??= 'historical';
+          content = crossMessage.text;
+        }
       } else if (ref.kind === 'artifact') {
-        const artifact = resolveAttachment(this.repo.state, task, ref.id, ref.version);
-        if (ref.start !== undefined) requireValue(artifact.chunks.some(chunk => ref.start! >= chunk.start && ref.end! <= chunk.end && (ref.page === undefined || ref.page === chunk.page)), '资料片段未成功解析或范围不存在', 'VERSION_CONFLICT');
-        if (ref.page !== undefined) requireValue(artifact.chunks.some(chunk => chunk.page === ref.page)
+        const artifact = resolveAttachment(this.repo.state, task, ref.id, ref.version, ref.versionKey, this.repo.cold);
+        const chunks = this.repo.cold.getChunksByArtifact(artifact);
+        if (ref.start !== undefined) requireValue(chunks.some(chunk => ref.start! >= chunk.start && ref.end! <= chunk.end && (ref.page === undefined || ref.page === chunk.page)), '资料片段未成功解析或范围不存在', 'VERSION_CONFLICT');
+        if (ref.page !== undefined) requireValue(chunks.some(chunk => chunk.page === ref.page)
           || ref.start === undefined && artifact.visualState === 'available' && ref.page <= (artifact.pages ?? 0), '资料来源页不可用', 'VERSION_CONFLICT');
       } else if (ref.kind === 'note') {
         const note = allowedNotes.find(n => n.id === ref.id && n.version === ref.version);
-        requireValue(note && (sharedNotes.includes(note) || visibleSources(note.sourceRefs)), '笔记来源版本无效或来源不可用', 'OUT_OF_SCOPE'); content = note.text;
+        requireValue(note && (sharedNotes.includes(note) || note.status === 'archived' || visibleSources(note.sourceRefs)), '笔记来源版本无效或来源不可用', 'OUT_OF_SCOPE'); content = note.text;
       } else if (ref.kind === 'snapshot') {
         requireValue(memories.some(snapshot => snapshot.id === ref.id && snapshot.contentHash === ref.version
           && snapshot.messages.every(message => historyMessageKeys.has(`${message.id}:${message.version}`))

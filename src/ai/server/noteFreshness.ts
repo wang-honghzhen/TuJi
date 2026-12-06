@@ -26,7 +26,7 @@ export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextSta
   const notices=new Map([...workspace.taskNotices??[],...state.snapshots.filter(s=>workspace.snapshotIds.includes(s.id)&&!s.revoked).flatMap(s=>s.taskNotices??[])].map(n=>[n.id,n]));
   for(const entry of stage.entries){
     if(entry.contextUpdate?.kind==='note'&&entry.contextUpdate.notebookId===notebook.id){
-      if(entry.contextUpdate.deleted)deletions.add(entry.contextUpdate.refId);
+      if(entry.contextUpdate.deleted||entry.contextUpdate.archived)deletions.add(entry.contextUpdate.refId);
       else {deletions.delete(entry.contextUpdate.refId);add(entry.contextUpdate.refId,Number(entry.contextUpdate.version),true);}
     }
     if(entry.representation!=='summary'&&entry.representation!=='receipt')for(const span of entry.coverage){
@@ -34,7 +34,7 @@ export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextSta
       if(notice?.kind!=='note_edit'||span.version!==notice.version||span.start!==0||span.end!==notice.content.length)continue;
       const data=JSON.parse(notice.content).user_edit.data;
       if(data.notebookId!==notebook.id)continue;
-      if(data.deleted)deletions.add(data.noteId);
+      if(data.deleted||data.archived)deletions.add(data.noteId);
       else {deletions.delete(data.noteId);add(data.noteId,data.version,true);}
     }
     if(entry.category==='work_notes')for(const message of entry.messages)try{
@@ -93,11 +93,11 @@ export function appendNoteUpdates(state:AppSnapshot,task:Task,stage:ContextStage
   }
 }
 
-export interface NoteNoticeFact {key:string;id:string;kind:string;state:unknown;deleted?:boolean;unread?:boolean;callIds:string[];changes?:SourceChange[]}
+export interface NoteNoticeFact {key:string;id:string;kind:string;state:unknown;deleted?:boolean;archived?:boolean;unread?:boolean;callIds:string[];changes?:SourceChange[]}
 export function noteNoticeLabels(fact:NoteNoticeFact,encode:(id:string)=>string){
   if(fact.changes?.length)return {kind:'笔记依据变动',labels:fact.changes.map(change=>`${encode(fact.id)}←${encode(change.source.id)}${change.state==='unavailable'?'·不可用':''}`),detail:'核对来源'};
-  return {kind:'笔记变动',labels:[`${encode(fact.id)}·${fact.deleted?'已删除':fact.unread?'未读':'正文'}`],
-    detail:fact.deleted?'旧内容仅供历史参考':'context_read_children重读'};
+  return {kind:'笔记变动',labels:[`${encode(fact.id)}·${fact.archived?'已归档':fact.deleted?'已删除':fact.unread?'未读':'正文'}`],
+    detail:fact.archived?'已归档，仍可用workspace_read_work_note或context_search_history查阅':fact.deleted?'旧内容仅供历史参考':'workspace_read_work_note重读'};
 }
 function resolveNoteNotices(state:AppSnapshot,task:Task,stage:ContextStage,observations?:Observation[],
   availability=canvasAvailability(state,task,stage)){
@@ -106,8 +106,12 @@ function resolveNoteNotices(state:AppSnapshot,task:Task,stage:ContextStage,obser
   if(!notebook)return {facts,sources:[] as SourceRef[],closure:[] as SourceRef[]};
   const visible=visibleNoteEvidence(state,task,stage);
   stage.noteVersions=Object.fromEntries([...visible].filter(([,v])=>v.complete.size).map(([id,v])=>[id,Math.max(...v.complete)]));
+  // Archived work notes are historical evidence — never emit them as `tracking: 'current'`
+  // in the submitted closure, or they would falsely trigger `SOURCE_CHANGED` on unrelated writes!
+  const archivedIds = new Set((notebook.archivedWorkNotes ?? []).map(n => n.id));
   const sources:SourceRef[]=[...visible].map(([id,evidence])=>({kind:'note',id,
-    version:Math.max(...(evidence.complete.size?evidence.complete:evidence.versions)),tracking:'current'}));
+    version:Math.max(...(evidence.complete.size?evidence.complete:evidence.versions)),
+    tracking:archivedIds.has(id)?'historical':'current'}));
   const resolution=submittedSourceResolution(state,task,observations??(sources.length?visibleCanvasEvidence(state,task,stage):[]),()=>visible);
   for(const note of notebook.workNotes){
     const known=stage.noteVersions[note.id];
@@ -118,8 +122,13 @@ function resolveNoteNotices(state:AppSnapshot,task:Task,stage:ContextStage,obser
     const changes=citations.length?sourceChanges(state,task,resolution.freeze(citations),false).filter(change=>!availability.settleSource(change)):[];
     if(changes.length)facts.push({key:`note-source:${note.id}`,id:note.id,kind:'笔记依据变动',state:[versions,changes],callIds,changes});
   }
-  for(const [id,value] of visible)if(!notebook.workNotes.some(n=>n.id===id))facts.push({key:`note:${id}`,id,kind:'笔记变动',
-    state:[[...value.versions].sort((a,b)=>a-b),'deleted'],deleted:true,callIds:[...value.callIds].sort()});
+  for(const [id,value] of visible)if(!notebook.workNotes.some(n=>n.id===id)){
+    const isArchived = Boolean(notebook.archivedWorkNotes?.some(n => n.id === id));
+    facts.push({key:`note:${id}`,id,kind:'笔记变动',
+      state:[[...value.versions].sort((a,b)=>a-b),isArchived?'archived':'deleted'],
+      ...(isArchived?{archived:true}:{deleted:true}),
+      callIds:[...value.callIds].sort()});
+  }
   return {facts,sources,closure:resolution.freeze(sources)};
 }
 export function noteNoticeFacts(state:AppSnapshot,task:Task,stage:ContextStage,observations?:Observation[],

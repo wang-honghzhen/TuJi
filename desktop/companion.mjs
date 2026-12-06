@@ -9,7 +9,7 @@ const RESPONSE_TIMEOUT_MS = 15000, SAVE_TIMEOUT_MS = 125000;
 const clamp = (n, low, high) => Math.max(low, Math.min(n, high));
 
 /** One owner for window visibility and editing. Renderers never open native windows. */
-export function createCompanion({ main, origin, preload, icon, directory, secure, quit }) {
+export function createCompanion({ main, origin, preload, icon, directory, secure, quit, onPrepareProgress }) {
   const settingsPath = path.join(directory, 'desktop-profile', 'companion.json');
   let saved = {};
   try { const value = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); if (value && typeof value === 'object' && !Array.isArray(value)) saved = value; } catch { /* First run or disposable UI cache. */ }
@@ -76,6 +76,7 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       await new Promise((resolve, reject) => {
         const heartbeat = () => {
           clearTimeout(timer);
+          if (closing) onPrepareProgress?.();
           timer = setTimeout(() => reject(new Error('编辑窗口未响应保存请求，请返回窗口检查后重试。')), RESPONSE_TIMEOUT_MS);
         };
         heartbeat();
@@ -284,7 +285,7 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       publish(); return state;
     }
     if (action === 'patch-view') {
-      if (role === 'orb' || (state.host === 'panel' && role !== 'panel') || (state.host === 'main' && role !== 'main')) return state;
+      if (role === 'orb' || (state.host === 'panel' && role !== 'panel') || (state.host === 'main' && role !== 'main')) return { ...state, accepted: false };
       if (typeof payload.notePageId === 'string') state.notePageId = payload.notePageId;
       if (typeof payload.noteDirectoryId === 'string') state.noteDirectoryId = payload.noteDirectoryId;
       if (Array.isArray(payload.noteTabs)) state.noteTabs = payload.noteTabs.filter(tab => tab && typeof tab.id === 'string'
@@ -293,7 +294,7 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       if (Number.isFinite(payload.width)) { state.width = clamp(payload.width, 360, 1200); if (state.host === 'panel' && !state.detached) positionPanel(); }
       for (const key of ['drafts', 'reading']) if (payload[key] && typeof payload[key] === 'object' && !Array.isArray(payload[key])) state[key] = payload[key];
       if (typeof payload.activeTab === 'string' && payload.activeTab.length < 200) state.activeTab = payload.activeTab;
-      publish(); return state;
+      publish(); return { ...state, accepted: true };
     }
     return enqueue(async () => {
       if (action === 'show-main') await showMain();
@@ -341,7 +342,11 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       // Finish accepted transfers first. A restore/close during the quit
       // barrier must not transfer editing to a new host behind that barrier.
       closing = queue.then(async () => {
-        if (state.host === 'panel') await prepare(panel);
+        if (state.host === 'panel') {
+          onPrepareProgress?.();
+          await prepare(panel);
+        }
+        onPrepareProgress?.();
         await prepare(main);
         persist(); quitting = true; clearTimeout(saveTimer); clearInterval(orbPointerTimer); tray.destroy();
       }).finally(() => { closing = undefined; });

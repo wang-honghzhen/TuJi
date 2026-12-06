@@ -29,8 +29,26 @@ export function sourceVisible(state: AppSnapshot, task: Task, refs: SourceRef[],
     if (visiting.has(key)) return false;
     const next = new Set(visiting); next.add(key);
     if (ref.kind === 'message') {
-      const record = [...state.messages, ...state.snapshots.flatMap(snapshot => snapshot.messages)].find(message => message.id === ref.id && message.version === ref.version);
-      return !record || sourceVisible(state, task, record.sourceRefs, next);
+      const ownMessages = state.messages.filter(m => m.workspaceId === workspace.id);
+      const snapMessages = state.snapshots
+        .filter(s => workspace.snapshotIds.includes(s.id) && !s.revoked)
+        .flatMap(s => s.messages);
+      let record = [...ownMessages, ...snapMessages].find(message => message.id === ref.id && message.version === ref.version);
+      if (!record) {
+        // Unified Canvas Axiom: allow citing completed normal-session messages within the same canvas.
+        const sameCanvasMsg = state.messages.find(message => message.id === ref.id && message.version === ref.version);
+        if (sameCanvasMsg) {
+          const msgSession = state.sessions.find(s => s.workspaceId === sameCanvasMsg.workspaceId);
+          const msgTask = state.tasks.find(t => t.id === sameCanvasMsg.taskId);
+          if (msgSession && msgSession.canvasId === task.canvasId && msgSession.mode !== 'temporary'
+            && msgTask && TERMINAL_TASK_STATUSES.includes(msgTask.status) && sameCanvasMsg.status === 'complete'
+            && (msgSession.lifecycle !== 'deleted' || ref.tracking === 'historical')) {
+            record = sameCanvasMsg;
+          }
+        }
+      }
+      if (!record) return false;
+      return sourceVisible(state, task, record.sourceRefs, next);
     }
     if (ref.kind === 'note') {
       const resolved = resolveNoteReference(state, task.sessionId, ref), note = resolved.note;
@@ -65,11 +83,33 @@ export function effectiveArtifacts(state: AppSnapshot, task: Task, retainedTaskI
   const resident = new Set(retainedTaskIds ?? residentSessionTaskIds(state, task.sessionId, task.id));
   const messages = [...historyTurns(state,task.sessionId).filter(t=>resident.has(t.taskId)).flatMap(t=>t.messages),
     ...state.messages.filter(m=>m.taskId===task.id&&resident.has(task.id))].filter(m=>sourceVisible(state,task,m.sourceRefs));
-  const refs = [...messages.flatMap(message => messageAttachments(message, state)),
-    ...(resident.has(task.id)?task.inputBindings.artifactIds.map(id => ({ kind: 'artifact' as const, id, version: task.inputBindings.artifactVersions[id] })):[])];
-  return [...new Map(refs.map(ref => [`${ref.id}:${ref.version}`, ref])).values()].map(ref => {
-    const artifact = state.artifacts.find(value => value.id === ref.id && value.version === ref.version && value.status !== 'deleted')
-      ?? memories.flatMap(value => value.artifacts ?? []).find(value => value.id === ref.id && value.version === ref.version && value.status !== 'deleted');
+  const refs: SourceRef[] = [
+    ...messages.flatMap(message => messageAttachments(message, state)),
+    ...(resident.has(task.id) ? task.inputBindings.artifactIds.map(id => {
+      const versionKey = task.inputBindings.artifactVersionKeys?.[id];
+      return {
+        kind: 'artifact' as const,
+        id,
+        version: task.inputBindings.artifactVersions[id],
+        ...(versionKey ? { versionKey } : {}),
+      };
+    }) : []),
+  ];
+  const deduped = new Map<string, SourceRef>();
+  for (const ref of refs) {
+    const key = ref.versionKey ?? `${ref.id}:${ref.version}`;
+    const existing = deduped.get(key);
+    // Never overwrite a versionKey-pinned ref with a keyless ref for the same id:version.
+    if (!existing) {
+      if (!ref.versionKey && [...deduped.values()].some(r => r.id === ref.id && r.version === ref.version && r.versionKey)) continue;
+      deduped.set(key, ref);
+    }
+  }
+  return [...deduped.values()].map(ref => {
+    const matchArt = (value: Artifact) => value.id === ref.id && value.version === ref.version && value.status !== 'deleted'
+      && (!ref.versionKey || !value.versionKey || value.versionKey === ref.versionKey);
+    const artifact = state.artifacts.find(matchArt)
+      ?? memories.flatMap(value => (value.artifacts ?? []).filter(a => !a.temporary)).find(matchArt);
     return { ref, artifact };
   });
 }
@@ -87,7 +127,7 @@ export function withNoteProvenance(state: AppSnapshot, refs: SourceRef[], sessio
         resolved.status === 'ambiguous' ? '笔记来源的分支版本存在歧义；请核对当前笔记，另存为独立笔记后引用新 ID，勿重试旧引用。' : '笔记来源不在当前会话允许范围或版本已不可用。',
         resolved.status === 'ambiguous' ? 'SOURCE_VERSION_AMBIGUOUS' : 'SOURCE_VERSION_UNAVAILABLE',
         { executed: false, sourceId: ref.id, nextAction: resolved.status === 'ambiguous' ? 'create_unambiguous_note_reference' : 'read_available_note_source',
-          readWith: { tool: 'context_read_children', arguments: { summaryId: ref.id } } });
+          readWith: { tool: 'workspace_read_work_note', arguments: { noteId: ref.id } } });
       resolved.note.sourceRefs.forEach(child => visit(ref.tracking === 'historical' ? { ...child, tracking: 'historical' } : child));
     }
     visiting.delete(key);

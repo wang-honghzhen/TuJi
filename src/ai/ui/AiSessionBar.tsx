@@ -77,7 +77,7 @@ export function AiCreateSessionDialog({ canvasId, onClose, initialParentId, onCr
         {!!selections.length && <ol>{selections.map(selection => {
           const text = taskTitles.get(selection.taskId) ?? '任务';
           return <li key={selection.taskId}><div><strong>{text}</strong><small>{parents.find(s => s.id === selection.sessionId)?.title}
-            {preview && ` · ${preview.residentTaskIds.includes(selection.taskId) ? '进入上下文' : '仅保留档案'} · 已用历史摘要 ${preview.historicalSummaryCounts[selection.taskId] ?? 0}/2 次`}</small></div>
+            {preview && ` · ${preview.residentTaskIds.includes(selection.taskId) ? '进入上下文' : '仅保留档案'} · ${(preview.historicalSummaryCounts[selection.taskId] ?? 0) > 0 ? '已生成摘要' : '未摘要'}`}</small></div>
             <button type="button" className="ai-button" disabled={action.busy} onClick={() => changeSelection(selections.filter(s => s.taskId !== selection.taskId))}>移除</button></li>;
         })}</ol>}
         {!!selections.length && <p className="ai-muted" role="status">{preview

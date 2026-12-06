@@ -66,6 +66,7 @@ export interface RenderEdge {
 
 export interface RenderModel {
   blocks: RenderBlock[];
+  blocksById: ReadonlyMap<string, RenderBlock>;
   edges: RenderEdge[];
   bounds: Rect;
   membership: Set<string>;
@@ -88,7 +89,7 @@ export interface EdgeVisibilityOptions {
 export interface RenderOptions extends EdgeVisibilityOptions {
   zoom: number;
   /** The planar projection supplies measured frames and local child origins. */
-  projection?: { edges: readonly GraphEdge[]; compactGroups: ReadonlySet<string>;
+  projection?: { edges: readonly GraphEdge[]; edgeEndpoints?: ReadonlyMap<string, readonly [string, string]>; compactGroups: ReadonlySet<string>;
     frames: ReadonlyMap<string, Rect>; positions: ReadonlyMap<string, Point> };
   ignoreCollapse?: boolean;
   previousLod?: ReadonlySet<string>;
@@ -309,7 +310,7 @@ export function buildRenderModel(
 
   const edges: RenderEdge[] = [];
   const bounds = blocks.reduce((acc, block) => unionRect(acc, block.rect), blocks[0]?.rect ?? empty);
-  if (options.skipEdges) return { blocks, edges, bounds, membership: members, parentOf: parents, lodCollapsed: lod };
+  if (options.skipEdges) return { blocks, blocksById: byId, edges, bounds, membership: members, parentOf: parents, lodCollapsed: lod };
   const rootBlock: RenderBlock = { id: canvas.canvasId, kind: 'directory', name: canvas.canvasName, rect: bounds,
     anchor: { x: 0, y: 0 }, parentId: '', depth: -1, collapsed: false };
   const representative = (id: string): RenderBlock | null => {
@@ -329,7 +330,7 @@ export function buildRenderModel(
     return null;
   };
 
-  let naturalById: Map<string, RenderBlock> | undefined;
+  let naturalById: ReadonlyMap<string, RenderBlock> | undefined;
   const endpointExists = (id: string) => Boolean(state.nodes[id] || state.documents[id] || state.canvases.some(item => canvasDirectory(item, id)));
   for (const block of blocks) blockIndex.add(block.rect);
   const blockByRect = new Map(blocks.map(block => [block.rect, block]));
@@ -362,8 +363,9 @@ export function buildRenderModel(
     if (!endpointExists(edge.sourceNodeId) || !endpointExists(edge.targetNodeId)) continue;
     const scope = canvasEdgeScope(state, membership, edge);
     if (!isEdgeScopeVisible(scope, edge.edgeId, options)) continue;
-    const source = representative(edge.sourceNodeId);
-    const target = representative(edge.targetNodeId);
+    const display = options.projection?.edgeEndpoints?.get(edge.edgeId);
+    const source = representative(display?.[0] ?? edge.sourceNodeId);
+    const target = representative(display?.[1] ?? edge.targetNodeId);
     if (!source && !target) continue;
     if (source && target && source.id === target.id) continue;
     if (source && target) {
@@ -385,7 +387,7 @@ export function buildRenderModel(
     if (!visible) continue;
     if (filtered && !naturalById) {
       const natural = buildRenderModel(state, canvas, { zoom: 1, ignoreCollapse: true, skipEdges: true });
-      naturalById = new Map(natural.blocks.map(block => [block.id, block]));
+      naturalById = natural.blocksById;
     }
     const otherBlock = naturalById?.get(otherId);
     const otherCenter = otherBlock ? center(otherBlock.rect) : null;
@@ -461,7 +463,7 @@ export function buildRenderModel(
       if (rendered.kind === 'full') rendered.label = placeEdgeLabel(rendered.route, rendered.edge.edgeContent, occupiedLabels);
     }
   }
-  return { blocks, edges, bounds, membership: members, parentOf: parents, lodCollapsed: lod };
+  return { blocks, blocksById: byId, edges, bounds, membership: members, parentOf: parents, lodCollapsed: lod };
 }
 
 /** Expand a selection snapshot along tree or one graph hop, then retain ancestor frames. */

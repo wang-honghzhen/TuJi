@@ -10,5 +10,5 @@ export function inheritedReadScope(state:AppSnapshot,task:Pick<Task,'workspaceId
   const inheritedIds=new Set(memories.flatMap(s=>s.toolCalls??[]).map(c=>c.id));
   const localTasks=new Set(root.tasks.filter(t=>t.workspaceId===workspace.id).map(t=>t.id));
   return {...root,contextRetention:workspace.readRetention,toolCalls:root.toolCalls.filter(c=>!inheritedIds.has(c.id)||localTasks.has(c.taskId)),
-    snapshots:[...root.snapshots.filter(s=>!workspace.snapshotIds.includes(s.id)),...memories],[scope]:{workspaceId:workspace.id,root}} as Scoped;
+    snapshots:[...memories,...root.snapshots.filter(s=>!workspace.snapshotIds.includes(s.id))],[scope]:{workspaceId:workspace.id,root}} as Scoped;
 }

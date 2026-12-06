@@ -1,6 +1,6 @@
 {
   "name": "tuji",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "图记：使用图文档、节点和关系组织笔记的本地桌面应用",
   "private": true,
   "type": "module",

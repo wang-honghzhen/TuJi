@@ -1,6 +1,6 @@
 import { digest } from './directGraph';
 import type { Evidence } from './historyRepresentations';
-import type { TaskSummaryInput, TaskSummaryUnit } from './taskSummaryEngine';
+import { isEligibleRollingSegment, type TaskSummaryInput, type TaskSummaryUnit } from './taskSummaryEngine';
 import { summaryUnitBindings, summaryUnitGuide } from './taskSummaryWindow';
 
 export interface SummaryRange {
@@ -11,7 +11,8 @@ export interface SummaryRange {
     referenceCatalog: ReturnType<typeof rangeMetadata>['referenceCatalog'];
     fieldCitationInstruction?:string;
     executionFunctionGuide: TaskSummaryInput['executionFunctionGuide'];
-    units: Array<Pick<TaskSummaryUnit, 'id' | 'weight' | 'content'>>;
+    previousSummaries?: Array<{ id: string; content: unknown }>;
+    newSteps?: Array<{ id: string; stepOrdinal?: number; content: unknown }>;
   };
 }
 export interface SummaryRangePlan {
@@ -30,18 +31,24 @@ export function rangeMetadata(units: TaskSummaryUnit[], rangeId: string) {
   return {
     rangeId, referenceCatalog, executionFunctionGuide: summaryUnitGuide(units),
     ...(referenceCatalog.some(b=>b.fieldRead)?{fieldCitationInstruction:
-      '每条画布结论引用实际使用的字段 [[ref:key]]。fieldRead.field 区分正文 content、名称 name、目录路径 path、空间层级 spatial、成员 members/node_members/directory_members、关系集合 relations、边详情 edge。保留子摘要结论时带上对应标记，只引用仍在本次摘要中的事实。全量结论须有完整列表依据。缺少字段依据时保留普通对象引用或标明无法确认。'
+      '每条画布结论引用实际使用的字段 [[ref:key]]。fieldRead.field 区分正文 content、名称 name、目录路径 path、空间层级 spatial、成员 members/node_members/directory_members、关系集合 relations、边详情 edge。保留旧摘要结论时带上对应标记，只引用仍在本次摘要中的事实。全量结论须有完整列表依据。缺少字段依据时保留普通对象引用或标明无法确认。'
       +(referenceCatalog.some(b=>b.fieldRead?.field.startsWith('depend'))?'依赖边的方向和端点用 dependencyEdge，数量用 dependencyCount_，完整名单用 dependencies_ 对应方向的标记。':'')}:{})
   };
 }
 export function rangeBody(units: TaskSummaryUnit[], rangeId: string) {
-  return {...rangeMetadata(units,rangeId),units:units.map(({id,weight,content})=>({id,weight,content}))};
+  const previousSummaries = units.filter(u => !!u.summaryId).map(({ id, content }) => ({ id, content }));
+  const newSteps = units.filter(u => !u.summaryId).map(({ id, stepOrdinal, content }) => ({ id, ...(stepOrdinal === undefined ? {} : { stepOrdinal }), content }));
+  return {
+    ...rangeMetadata(units, rangeId),
+    ...(previousSummaries.length ? { previousSummaries } : {}),
+    ...(newSteps.length ? { newSteps } : {}),
+  };
 }
 
 export function makeRange(input: TaskSummaryInput, start: number, units: TaskSummaryUnit[], weight: number, backgroundHash = digest(input.initialMessage)): SummaryRange {
   const end = start + units.length;
-  const inputHash = digest(['summary-range-input-v2', input.taskId, start, end, backgroundHash, units]);
-  const rangeId = `range:${digest(['summary-range-id-v1', input.taskId, start, end, inputHash]).slice(0, 24)}`;
+  const inputHash = digest(['summary-slot-input-v3', input.taskId, start, end, backgroundHash, units]);
+  const rangeId = `slot:${digest(['summary-slot-id-v1', input.taskId, start, end, inputHash]).slice(0, 24)}`;
   const { taskId, initialMessage } = input;
   const {rangeId: _rangeId, ...body} = rangeBody(units, rangeId);
   return {
@@ -122,13 +129,18 @@ export function summarySegments(input: TaskSummaryInput, records: Evidence[]) {
   flush(input.units.length); return segments;
 }
 
-/** Full-capacity allocation, also used by archive tooling and protocol tests. */
-export function allocateSummaryRanges(inputs: TaskSummaryInput[], records: Evidence[]): SummaryRangePlan {
+/** Full-capacity allocation: one flat rolling slot per eligible contiguous segment. */
+export function allocateSummaryRanges(inputs: TaskSummaryInput[], records: Evidence[], currentTaskId?: string): SummaryRangePlan {
   const plan: SummaryRangePlan = { ranges: [], retainedUnitIds: [] };
   for (const input of inputs) {
+    const isHistorical = currentTaskId !== undefined && input.taskId !== currentTaskId;
     const segments = inputs.filter(i => i.taskId === input.taskId).length === 1 ? summarySegments(input, records) : [];
-    const ranges = segments.flatMap(({ from, to }) => balancedGroups(input, from, to))
-      .map(({ start, end, weight }) => makeRange(input, start, input.units.slice(start, end), weight));
+    const ranges = segments
+      .filter(({ from, to }) => isEligibleRollingSegment(input.units.slice(from, to), isHistorical))
+      .map(({ from, to }) => {
+        const units = input.units.slice(from, to);
+        return makeRange(input, from, units, units.reduce((sum, u) => sum + u.weight, 0));
+      });
     plan.ranges.push(...ranges);
     const ids = new Set(ranges.flatMap(r => r.unitIds)), retained = input.units.filter(u => !ids.has(u.id)).map(u => u.id);
     if (retained.length) plan.retainedUnitIds.push({ taskId: input.taskId, unitIds: retained });
@@ -138,7 +150,7 @@ export function allocateSummaryRanges(inputs: TaskSummaryInput[], records: Evide
 
 export function summaryRangeRequest(plan: SummaryRangePlan) { return { ranges: plan.ranges.map(range => range.payload) }; }
 
-/** Rebind only the ranges actually requested to unchanged evidence. This detects
+/** Rebind only the slots actually requested to unchanged evidence. This detects
  * stale JSON and scope mix-ups; the caller must still retain its live source
  * fence, production summary validation, and final full-request savings check. */
 export function bindSummaryRangeResponse(plan: SummaryRangePlan, output: unknown, inputs: TaskSummaryInput[], records: Evidence[]) {
@@ -150,7 +162,7 @@ export function bindSummaryRangeResponse(plan: SummaryRangePlan, output: unknown
     if (!scope || requested.has(range.rangeId) || range.start < scope.end ||
       !scope.segments.some(s => s.from <= range.start && range.start < range.end && range.end <= s.to)) throw new Error('摘要范围或来源已改变');
     const units = scope.input.units.slice(range.start, range.end), weight = units.reduce((n, u) => n + u.weight, 0);
-    if (weight < 2 || weight > 5 || digest(range) !== digest(makeRange(scope.input, range.start, units, weight, scope.backgroundHash))) throw new Error('摘要范围或来源已改变');
+    if (!units.length || digest(range) !== digest(makeRange(scope.input, range.start, units, weight, scope.backgroundHash))) throw new Error('摘要范围或来源已改变');
     scope.end = range.end;
     requested.set(range.rangeId, range);
   }

@@ -6,8 +6,8 @@ import { RectangleIndex } from '../v3/rectangleIndex';
 import { nearestRegionSpace } from '../v3/regionLayout';
 import { COLLAPSED_HEIGHT, NODE_HEIGHT, NODE_WIDTH, PLANAR_HEADER_HEIGHT, RECORD_MIN_WIDTH, RECORD_PADDING,
   type CanvasRecord, type GraphState, type Point, type Rect } from '../v3/types';
-import { groupExpanded, projectGranularity, type CanvasGranularity, type GranularityIndex,
-  type GranularityProjection, type ObservationScope, type SubgraphRelation } from './canvasGranularity';
+import { groupExpanded, projectGranularity, relationSettings, type CanvasGranularity, type GranularityIndex,
+  type GranularityProjection, type ObservationScope, type ProjectGranularityOptions, type SubgraphRelation } from './canvasGranularity';
 
 interface PlanarProjection extends GranularityProjection {
   foldedBeforeScope?: ReadonlySet<string>;
@@ -16,9 +16,9 @@ interface PlanarProjection extends GranularityProjection {
 /** A planar group is an enclosing frame. Keep a folded frame as the visible
  * representative of every endpoint inside it, including manually opened descendants. */
 export function projectPlanarGranularity(index: GranularityIndex, state: CanvasGranularity, selection: ReadonlySet<string>,
-  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}): PlanarProjection {
-  const projection = projectGranularity(index, state, selection, scope, visibility);
-  const scene = hideFoldedContents(index, projection, projection.collapsedGroupIds);
+  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}, options: ProjectGranularityOptions = {}): PlanarProjection {
+  const projection = projectGranularity(index, state, selection, scope, visibility, options);
+  const scene = finalizeFoldedAndSingleRelations(index, projection, projection.collapsedGroupIds, scope === 'neighbors' ? { state, selection } : undefined);
   if (scope === 'all') return scene;
   const expansion = new Map<string,boolean>(), before = new Set(scene.collapsedGroupIds);
   for (const id of scene.groupIds) if (!groupExpanded(index, state, id, expansion)) before.add(id);
@@ -28,17 +28,19 @@ export function projectPlanarGranularity(index: GranularityIndex, state: CanvasG
 /** A local fold closes the entire branch in every view. The spatial overview
  * can still show all the coarse shells after a global switch to coarse detail. */
 export function projectSpatialGranularity(index: GranularityIndex, state: CanvasGranularity, selection: ReadonlySet<string>,
-  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}): GranularityProjection {
-  const scene = projectGranularity(index, state, selection, scope, visibility);
-  const folded = scope === 'all' && !state.defaultExpanded
+  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}, mode: 'layered' | 'sphere' = 'layered',
+  options: ProjectGranularityOptions = {}): GranularityProjection {
+  const scene = projectGranularity(index, state, selection, scope, visibility, options);
+  const folded = mode === 'layered' && scope === 'all' && !state.defaultExpanded
     ? new Set([...scene.collapsedGroupIds].filter(id => state.groups[id]?.expanded === false)) : scene.collapsedGroupIds;
-  return hideFoldedContents(index, scene, folded);
+  return finalizeFoldedAndSingleRelations(index, scene, folded, scope === 'neighbors' ? { state, selection } : undefined);
 }
 
-function hideFoldedContents(index: GranularityIndex, scene: GranularityProjection, folded: ReadonlySet<string>): GranularityProjection {
-  if (!folded.size) return scene;
+function finalizeFoldedAndSingleRelations(index: GranularityIndex, scene: GranularityProjection, folded: ReadonlySet<string>,
+  neighborhood?: { state: CanvasGranularity; selection: ReadonlySet<string> }): GranularityProjection {
   const representatives = new Map<string, string>();
   function frame(id: string): string {
+    if (!folded.size) return id;
     const cached = representatives.get(id);
     if (cached !== undefined) return cached;
     const parent = index.parents.get(id);
@@ -49,49 +51,127 @@ function hideFoldedContents(index: GranularityIndex, scene: GranularityProjectio
     representatives.set(id, result);
     return result;
   }
-  const groupIds = new Set([...scene.groupIds].map(frame));
-  const collapsedGroupIds = new Set([...scene.collapsedGroupIds].filter(id => groupIds.has(id)));
-  const nodeIds = new Set([...scene.nodeIds].filter(id => {
-    const parent = index.parents.get(id)!;
-    return groupIds.has(parent) && !folded.has(parent);
-  }));
-  const visible = (id: string) => index.nodeIds.has(id) ? nodeIds.has(id) : !index.groupIds.has(id) || groupIds.has(id);
+  const groupIds = folded.size ? new Set([...scene.groupIds].map(frame)) : scene.groupIds;
+  const collapsedGroupIds = folded.size ? new Set([...scene.collapsedGroupIds].filter(id => groupIds.has(id))) : scene.collapsedGroupIds;
+  const nodeIds = folded.size
+    ? new Set([...scene.nodeIds].filter(id => {
+      const parent = index.parents.get(id)!;
+      return groupIds.has(parent) && !folded.has(parent);
+    }))
+    : scene.nodeIds;
+  const representative = (id: string) => index.nodeIds.has(id) && !nodeIds.has(id) ? frame(index.parents.get(id)!) : frame(id);
+  const edgeEndpoints = new Map<string, readonly [string, string]>(scene.edgeEndpoints ?? []);
   const hiddenMembers = new Map<string, string[]>();
-  const edges = scene.edges.filter(edge => {
-    if (visible(edge.sourceNodeId) && visible(edge.targetNodeId)) return true;
-    const relationId = index.relationOfEdge.get(edge.edgeId);
-    if (relationId) {
-      const members = hiddenMembers.get(relationId);
-      if (members) members.push(edge.edgeId); else hiddenMembers.set(relationId, [edge.edgeId]);
-    }
-    return false;
-  });
+  const edges = folded.size
+    ? scene.edges.filter(edge => {
+      const source = representative(edge.sourceNodeId), target = representative(edge.targetNodeId);
+      if (source === edge.sourceNodeId && target === edge.targetNodeId) return true;
+      const relationId = index.relationOfEdge.get(edge.edgeId);
+      const setting = relationId && neighborhood ? relationSettings(neighborhood.state, relationId) : undefined;
+      if (source !== target && (neighborhood?.selection.has(edge.edgeId) || setting?.mode === 'expanded' ||
+        setting?.mode === 'partial' && setting.memberIds?.includes(edge.edgeId))) {
+        edgeEndpoints.set(edge.edgeId, [source, target]);
+        return true;
+      }
+      if (relationId) {
+        const members = hiddenMembers.get(relationId);
+        if (members) members.push(edge.edgeId); else hiddenMembers.set(relationId, [edge.edgeId]);
+      }
+      return false;
+    })
+    : [...scene.edges];
   const residual = new Map(scene.relations.map(relation => [relation.id, relation]));
   for (const [id, hidden] of hiddenMembers) {
-    const original = index.relations.get(id)!;
+    const original = index.relations.get(id);
+    if (!original) continue;
     const members = new Set([...(residual.get(id)?.memberEdgeIds ?? []), ...hidden]);
     const memberEdgeIds = original.memberEdgeIds.filter(member => members.has(member));
     residual.set(id, { ...original, memberEdgeIds, relationCount: memberEdgeIds.length });
   }
-  const relations: SubgraphRelation[] = [];
+  const relationBuckets = new Map<string, { sourceSubgraphId: string; targetSubgraphId: string; directed: boolean; items: SubgraphRelation[] }>();
   for (const relation of residual.values()) {
-    const sourceSubgraphId = frame(relation.sourceSubgraphId), targetSubgraphId = frame(relation.targetSubgraphId);
+    let sourceSubgraphId = frame(relation.sourceSubgraphId), targetSubgraphId = frame(relation.targetSubgraphId);
     if (sourceSubgraphId === targetSubgraphId) continue;
-    relations.push(sourceSubgraphId === relation.sourceSubgraphId && targetSubgraphId === relation.targetSubgraphId
-      ? relation : { ...relation, sourceSubgraphId, targetSubgraphId });
+    if (!relation.directed && sourceSubgraphId > targetSubgraphId) {
+      [sourceSubgraphId, targetSubgraphId] = [targetSubgraphId, sourceSubgraphId];
+    }
+    const key = JSON.stringify([sourceSubgraphId, targetSubgraphId, relation.directed]);
+    let bucket = relationBuckets.get(key);
+    if (!bucket) {
+      relationBuckets.set(key, bucket = { sourceSubgraphId, targetSubgraphId, directed: relation.directed, items: [] });
+    }
+    bucket.items.push(relation);
   }
-  return { nodeIds, groupIds, collapsedGroupIds, edges, relations };
+  const existingEdgeIds = new Set(edges.map(e => e.edgeId));
+  const relations: SubgraphRelation[] = [];
+  for (const { sourceSubgraphId, targetSubgraphId, directed, items } of relationBuckets.values()) {
+    const memberSet = new Set<string>();
+    const summaries = new Set<string>();
+    for (const item of items) {
+      for (const edgeId of item.memberEdgeIds) memberSet.add(edgeId);
+      if (item.summary) summaries.add(item.summary);
+    }
+    const memberEdgeIds = [...memberSet];
+    if (memberEdgeIds.length === 0) continue;
+
+    // Unified M5 rule: a post-merge residual of exactly 1 edge renders directly as that
+    // original edge (mapped to visible representatives if folded) instead of a `(1)` bubble.
+    if (memberEdgeIds.length === 1) {
+      const onlyEdgeId = memberEdgeIds[0];
+      const origEdge = index.edgesById.get(onlyEdgeId);
+      if (origEdge && !existingEdgeIds.has(onlyEdgeId)) {
+        const src = representative(origEdge.sourceNodeId);
+        const dst = representative(origEdge.targetNodeId);
+        if (src !== dst) {
+          existingEdgeIds.add(onlyEdgeId);
+          edges.push(origEdge);
+          if (src !== origEdge.sourceNodeId || dst !== origEdge.targetNodeId) {
+            edgeEndpoints.set(onlyEdgeId, [src, dst]);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (items.length === 1) {
+      const only = items[0];
+      relations.push(sourceSubgraphId === only.sourceSubgraphId && targetSubgraphId === only.targetSubgraphId && memberEdgeIds.length === only.memberEdgeIds.length
+        ? only : { ...only, sourceSubgraphId, targetSubgraphId, memberEdgeIds, relationCount: memberEdgeIds.length });
+      continue;
+    }
+    let id = 'folded-relation:' + JSON.stringify([sourceSubgraphId, targetSubgraphId, directed]);
+    while (index.edgesById.has(id) || index.relations.has(id) || index.groupIds.has(id) || index.nodeIds.has(id)) id += '#';
+    relations.push({
+      id,
+      sourceSubgraphId,
+      targetSubgraphId,
+      directed,
+      memberEdgeIds,
+      relationCount: memberEdgeIds.length,
+      summary: summaries.size === 1 ? [...summaries][0] : undefined,
+    });
+  }
+  return {
+    ...scene,
+    nodeIds,
+    groupIds,
+    collapsedGroupIds,
+    edges,
+    relations,
+    edgeEndpoints: edgeEndpoints.size ? edgeEndpoints : undefined,
+  };
 }
 
 /** Spatial routers and ports use the visible frames, while layout, ownership,
  * original direction and the complete member lists remain tied to the graph. */
 export function visibleRelationIndex(index: GranularityIndex, scene: GranularityProjection): GranularityIndex {
   let relations: Map<string, SubgraphRelation> | undefined;
-  for (const { id, sourceSubgraphId, targetSubgraphId } of scene.relations) {
+  for (const relation of scene.relations) {
+    const { id, sourceSubgraphId, targetSubgraphId } = relation;
     const pair = index.relations.get(id);
-    if (pair && (sourceSubgraphId !== pair.sourceSubgraphId || targetSubgraphId !== pair.targetSubgraphId)) {
+    if (!pair || sourceSubgraphId !== pair.sourceSubgraphId || targetSubgraphId !== pair.targetSubgraphId) {
       relations ??= new Map(index.relations);
-      relations.set(id, { ...pair, sourceSubgraphId, targetSubgraphId });
+      relations.set(id, pair ? { ...pair, sourceSubgraphId, targetSubgraphId } : relation);
     }
   }
   return relations ? { ...index, relations } : index;
@@ -200,6 +280,6 @@ export function buildPlanarGranularityModel(graph: GraphState, canvas: CanvasRec
   const before = scene.foldedBeforeScope && measurePlanarFrames(graph, canvas, parents, scene.foldedBeforeScope, offsets, visibleIds);
   const { frames, positions } = measurePlanarFrames(graph, canvas, parents, compactGroups, offsets, visibleIds, before?.frames);
   return buildRenderModel(graph, canvas, {
-    zoom: 1, visibleIds, deferRouting: true, projection: { edges: scene.edges, compactGroups, frames, positions },
+    zoom: 1, visibleIds, deferRouting: true, projection: { edges: scene.edges, edgeEndpoints: scene.edgeEndpoints, compactGroups, frames, positions },
   });
 }

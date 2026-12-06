@@ -12,7 +12,6 @@ import { hash } from './repository';
 import { inheritedReadScope } from './inheritedReadScope';
 import { RULES_ID } from './automaticContext';
 import { residentSessionTaskIds } from '../sessionContext';
-import { authorizedAttachments } from './attachmentCatalog';
 
 /** Public protocol material only; opaque provider continuation stays in Runtime. */
 export interface PromptFork {
@@ -31,13 +30,31 @@ const covers = (available: Coverage[], target: Coverage) => {
   }
   return end >= target.end;
 };
+export function stageReferencedSummaryIds(stage?: ContextStage): string[] {
+  if (!stage) return [];
+  const ids = new Set<string>(stage.residentRoots ?? []);
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { value.forEach(visit); return; }
+    if (!value || typeof value !== 'object') return;
+    const row = value as Record<string, unknown>;
+    if (typeof row.summaryId === 'string') ids.add(row.summaryId);
+    Object.values(row).forEach(visit);
+  };
+  for (const entry of stage.entries) {
+    if (entry.id.startsWith('summary:')) {
+      const parts = entry.id.split(':');
+      if (parts.length >= 3) ids.add(parts.slice(1, -1).join(':'));
+    }
+    for (const message of entry.messages) try { visit(JSON.parse(message.content)); } catch { /* Opaque natural text. */ }
+  }
+  return [...ids];
+}
 export function sourceTools(state: AppSnapshot, session: Session): ToolDefinition[] {
-  const task = state.tasks.filter(t=>t.sessionId===session.id).at(-1);
   return state.provider.supportsTools ? toolDefinitions({ write:true,graph:true,design:state.graph?.canvases.find(c=>c.canvasId===session.canvasId)?.mode==='design',
-    temporary:false,notes:true,web:webAccessEnabled(state.provider),attachments:!!task&&authorizedAttachments(state,task).length>0 }) : [];
+    temporary:false,notes:true,web:webAccessEnabled(state.provider),attachments:true }) : [];
 }
 /** Must run in a transaction or a detached preview; may reserve aliases for the sealed final turn. */
-export function capturePromptFork(state: AppSnapshot, source: Session): PromptFork | undefined {
+export function capturePromptFork(state: AppSnapshot, source: Session, cold?: import('./coldStore').ColdSourceStore): PromptFork | undefined {
   const workspace = state.workspaces.find(w=>w.id===source.workspaceId)!;
   const latest = state.tasks.filter(t=>t.sessionId===source.id).at(-1);
   if (!latest || latest.status !== 'completed' || !workspace.contextStage?.entries.length || !state.graph) return;
@@ -78,7 +95,7 @@ export function capturePromptFork(state: AppSnapshot, source: Session): PromptFo
   const requiredArtifacts=artifacts.map(a=>({id:a.id,version:a.version,hash:a.hash}));
   const requiredSummaries=archive.filter(s=>visited.has(s.id)).map(s=>({id:s.id,version:s.version}));
   const requiredCalls=[...new Set([...stage.entries.flatMap(e=>e.readCallIds??[]),...stage.summaryRegions?.members.flatMap(m=>m.callIds)??[],...stage.canvasRefresh?.members.flatMap(m=>m.callIds)??[]])];
-  const available=[...records,...artifactEvidence(artifacts)].map(fullCoverage);
+  const available=[...records,...artifactEvidence(artifacts,cold)].map(fullCoverage);
   if(!requiredCoverage.every(c=>covers(available,c)))return;
   const tools=sourceTools(state,source);
   if(stage.toolsSignature!==hash(tools)||stage.routeSignature!==promptRouteSignature({...state.provider,...latest.modelSelection}))return;
@@ -86,34 +103,48 @@ export function capturePromptFork(state: AppSnapshot, source: Session): PromptFo
   return {version:1,sourceSessionId:source.id,fingerprint,createdAt:new Date().toISOString(),stage,tools,requiredCoverage,requiredArtifacts,requiredSummaries,requiredCalls,
     taskIds:residentSessionTaskIds(state,source.id)};
 }
-export function forkEligibility(fork:PromptFork|undefined, memory:MemorySnapshot, state?:Pick<AppSnapshot,'changes'>, selectedTaskIds=memory.sourceTaskIds) {
+export function forkEligibility(fork:PromptFork|undefined, memory:MemorySnapshot, state?:Pick<AppSnapshot,'changes'>, selectedTaskIds=memory.sourceTaskIds, cold?:import('./coldStore').ColdSourceStore) {
   if(!fork)return false;
   if (JSON.stringify(selectedTaskIds) !== JSON.stringify(fork.taskIds)) return false;
   const evidence=snapshotEvidence(memory.messages,memory.toolCalls??[],memory.progressEvents??[],memory.notes,'',state,memory.taskNotices??[]);
-  const available=[...evidence,...artifactEvidence(memory.artifacts??[])].map(fullCoverage);
+  const available=[...evidence,...artifactEvidence(memory.artifacts??[],cold)].map(fullCoverage);
   return fork.requiredCoverage.every(span=>covers(available,span))
     &&fork.requiredArtifacts.every(a=>memory.artifacts?.some(m=>m.id===a.id&&m.version===a.version&&m.hash===a.hash))
     &&fork.requiredSummaries.every(s=>memory.summaries?.some(m=>m.id===s.id&&m.version===s.version))
     &&fork.requiredCalls.every(id=>memory.toolCalls?.some(c=>c.id===id));
 }
-export function installPromptFork(state:AppSnapshot,workspace:Workspace,source:Session,memory:MemorySnapshot,force=false) {
+export function installPromptFork(state:AppSnapshot,workspace:Workspace,source:Session,memory:MemorySnapshot,force=false,inheritNotes?:boolean,cold?:import('./coldStore').ColdSourceStore) {
   const original=state.workspaces.find(w=>w.id===source.workspaceId)!;
   // Rebuilt children start from complete frozen records; only exact forks share visibility state.
   workspace.readRetention={version:1,revision:0,receipts:{}};
   const calls=new Set((memory.toolCalls??[]).flatMap(c=>[c.id,c.originResultId??c.id]));
   workspace.frozenReads=structuredClone((original.frozenReads??[]).filter(r=>calls.has(r.callId)));
   workspace.expansionUses=structuredClone((original.expansionUses??[]).filter(u=>calls.has(u.callId)));
-  const fork=capturePromptFork(state,source),selected=workspace.sessionContext?.taskOrder??memory.sourceTaskIds;
+  const fork=capturePromptFork(state,source,cold),selected=workspace.sessionContext?.taskOrder??memory.sourceTaskIds;
   const destinationRouteMatches=!!fork&&fork.stage.routeSignature===promptRouteSignature(state.provider);
-  workspace.inheritanceStatus={sourceSessionId:source.id,eligible:destinationRouteMatches&&forkEligibility(fork,memory,state,selected),reused:false,
-    ...(fork?{fingerprint:fork.fingerprint}:{}),reason:!fork?'来源没有兼容的已提交提示词快照':!destinationRouteMatches?'新会话默认模型路由与来源任务不同':!forkEligibility(fork,memory,state,selected)?force?'来源快照依赖不完整，按可用历史装配':'所选任务顺序或内容不等于来源当前上下文':undefined};
+  // If user explicitly opted out of inheriting notes while parent has work notes, archived notes,
+  // or pinned requirements in its prompt prefix, do NOT reuse the parent's prompt fork!
+  const notesDiverge = inheritNotes === false && (
+    original.workNotes.length > 0
+    || (original.archivedWorkNotes?.length ?? 0) > 0
+    || original.pinnedNotes.length > 0
+  );
+  workspace.inheritanceStatus={sourceSessionId:source.id,eligible:!notesDiverge&&destinationRouteMatches&&forkEligibility(fork,memory,state,selected,cold),reused:false,
+    ...(fork?{fingerprint:fork.fingerprint}:{}),reason:notesDiverge?'已选择不继承来源会话笔记，将重新装配上下文':!fork?'来源没有兼容的已提交提示词快照':!destinationRouteMatches?'新会话默认模型路由与来源任务不同':!forkEligibility(fork,memory,state,selected,cold)?force?'来源快照依赖不完整，按可用历史装配':'所选任务顺序或内容不等于来源当前上下文':undefined};
   if(!workspace.inheritanceStatus.eligible||!fork)return false;
   workspace.promptFork=fork;
   workspace.readRetention=structuredClone(original.readRetention??state.contextRetention??{version:1,revision:0,receipts:{}});
   workspace.frozenReads=structuredClone(original.frozenReads??[]);
   workspace.observations=structuredClone(original.observations??[]);
-  if(state.sessions.find(s=>s.id===workspace.sessionId)?.mode!=='temporary'){
-    workspace.pinnedNotes=structuredClone(original.pinnedNotes);workspace.workNotes=structuredClone(original.workNotes);
+  if(state.sessions.find(s=>s.id===workspace.sessionId)?.mode!=='temporary'&&inheritNotes!==false){
+    workspace.pinnedNotes=structuredClone(original.pinnedNotes);
+    workspace.workNotes=structuredClone(original.workNotes).map(note=>({
+      ...note,
+      copiedFrom: note.copiedFrom ?? { notebookId: original.id, sessionId: source.id, sessionTitle: source.title, noteId: note.id, version: note.version },
+      authoredBySessionTitle: note.authoredBySessionTitle ?? source.title,
+    }));
+    workspace.archivedWorkNotes=structuredClone(original.archivedWorkNotes??[]);
+    if(original.noteVersions?.length)workspace.noteVersions=structuredClone(original.noteVersions);
   }
   workspace.canvasView=structuredClone(original.canvasView);
   return true;

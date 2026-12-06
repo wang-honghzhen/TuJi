@@ -36,11 +36,13 @@ export function attachmentBatchError(files: ReadonlyArray<{ size: number; mimeTy
   if (files.reduce((n, f) => n + f.size, 0) > limits.messageBytes) return `每条消息附件合计不能超过 ${limits.messageBytes / 1048576} MiB`;
 }
 export interface AttachmentCatalogEntry {
-  artifactId: string; version: number | string; name?: string; mimeType?: string; size?: number;
+  sourceId?: string; artifactId: string; version: number | string; versionKey?: string; name?: string; mimeType?: string;
+  format?: import('./sources').SourceFormat; folderPath?: string; brief?: string;
+  capabilities?: import('./sources').SourceCapability[]; size?: number;
   pages?: number; ocrPages?: number[]; chunks?: number; status: Artifact['status'] | 'unavailable';
   owners: Array<{ taskId: string; messageId?: string }>;
-  readWith: { tool: 'workspace_read_artifact' | 'workspace_view_artifact'; arguments: { artifactId: string; version: number | string } };
-  viewWith?: { tool: 'workspace_view_artifact'; arguments: { artifactId: string; version: number | string } };
+  readWith: { tool: 'workspace_read_artifact' | 'workspace_view_artifact' | 'workspace_read_source' | 'workspace_view_source'; arguments: { sourceId?: string; artifactId?: string; version?: number | string; versionKey?: string } };
+  viewWith?: { tool: 'workspace_view_artifact' | 'workspace_view_source'; arguments: { sourceId?: string; artifactId?: string; version?: number | string; versionKey?: string } };
   visualState?: Artifact['visualState']; error?: string;
 }
 export interface AttachmentProtection {
@@ -51,5 +53,5 @@ export interface ImageAssetRef {
   /** Uploaded images live in objects/; rendered page and crop assets live in visual/. */
   source?: 'upload';
   assetId: string; mimeType: 'image/png' | 'image/jpeg'; width: number; height: number;
-  artifactId: string; version: number; page?: number; crop?: { x: number; y: number; width: number; height: number };
+  artifactId: string; version: number; versionKey?: string; page?: number; crop?: { x: number; y: number; width: number; height: number };
 }

@@ -1,6 +1,6 @@
 const plain = {
   Digit1:'2d', Digit2:'layered', Digit3:'sphere', KeyV:'next', Digit4:'neighbors', Digit5:'selected',
-  Space:'toggle', KeyG:'inspect', KeyI:'internal', KeyX:'cross', KeyB:'outside', KeyF:'locate',
+  Space:'toggle', KeyG:'inspect', KeyI:'internal', KeyX:'cross', KeyB:'outside', KeyF:'locate', Home:'fit',
 } as const;
 
 export function canvasDisplayCommand(e: KeyboardEvent) {

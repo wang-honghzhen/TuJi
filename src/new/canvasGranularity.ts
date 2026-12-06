@@ -48,8 +48,18 @@ export interface GranularityProjection {
   groupIds: Set<string>;
   collapsedGroupIds: Set<string>;
   edges: GraphEdge[];
+  /** Display representatives of disclosed edges whose original endpoints are folded. */
+  edgeEndpoints?: ReadonlyMap<string, readonly [sourceId: string, targetId: string]>;
   /** Each residual summary lists exactly the members it represents in this frame. */
   relations: SubgraphRelation[];
+  budgetedCrossEdges?: number;
+  /** Neighbors-mode pagination metadata when external 1-hop neighbors exceed the page cap. */
+  totalExternalNeighbors?: number;
+  hiddenExternalNeighbors?: number;
+}
+
+export function projectedEdgeEndpoints(scene: GranularityProjection, edge: GraphEdge): readonly [string, string] {
+  return scene.edgeEndpoints?.get(edge.edgeId) ?? [edge.sourceNodeId, edge.targetNodeId];
 }
 
 export function createGranularity(canvas: CanvasRecord): CanvasGranularity {
@@ -98,20 +108,29 @@ export function setAllGroups(state: CanvasGranularity, expanded: boolean): Canva
   }
   return { ...state, groups, defaultExpanded: expanded };
 }
-/** A global toggle reflects every current pair, including local overrides. */
+/** A global toggle reflects every non-hidden pair, including local overrides. */
 export function crossAggregationState(index: GranularityIndex, state: CanvasGranularity): boolean | 'mixed' {
-  let aggregateCount = state.defaultRelation === 'aggregate' ? index.relations.size : 0;
-  for (const [id, { mode }] of Object.entries(state.relations)) {
-    if (!index.relations.has(id)) continue;
-    if (mode === 'partial' || mode === 'hidden') return 'mixed';
-    if (mode !== state.defaultRelation) aggregateCount += mode === 'aggregate' ? 1 : -1;
+  let eligible = 0;
+  let aggregateCount = 0;
+  for (const [id, rel] of index.relations) {
+    const mode = relationSettings(state, id).mode;
+    if (mode === 'hidden') continue;
+    if (rel.relationCount < 2) continue;
+    eligible++;
+    if (mode === 'partial') return 'mixed';
+    if (mode === 'aggregate') aggregateCount++;
   }
-  if (!index.relations.size) return state.defaultRelation === 'aggregate';
+  if (!eligible) return state.defaultRelation === 'aggregate';
   if (aggregateCount === 0) return false;
-  return aggregateCount === index.relations.size ? true : 'mixed';
+  return aggregateCount === eligible ? true : 'mixed';
 }
 export function setAllRelations(state: CanvasGranularity, mode: CanvasGranularity['defaultRelation']): CanvasGranularity {
-  return { ...state, relations: {}, defaultRelation: mode };
+  // Preserve explicit `hidden` overrides when toggling global cross-edge aggregation.
+  const relations: Record<string, RelationSettings> = Object.create(null);
+  for (const [id, config] of Object.entries(state.relations)) {
+    if (config.mode === 'hidden') relations[id] = config;
+  }
+  return { ...state, relations, defaultRelation: mode };
 }
 
 /** Explicit navigation, including references from search or a presentation, may
@@ -142,12 +161,21 @@ export function revealCanvasObjects(index:GranularityIndex, state:CanvasGranular
 
 /** In the planar view each ancestor is a physical container. Locating an
  * object must open that chain even when the original edge was already shown. */
-export function openPlanarAncestors(index: GranularityIndex, state: CanvasGranularity, ids: Iterable<string>, localFoldsOnly = false) {
+export function openPlanarAncestors(index: GranularityIndex, state: CanvasGranularity, ids: Iterable<string>, localFoldsOnly = false,
+  preserveFold?: string) {
   let next = state;
   const opened = new Set<string>();
   for (const id of ids) {
     const edge = index.edgesById.get(id);
     for (const endpoint of edge ? [edge.sourceNodeId, edge.targetNodeId] : [id]) {
+      let shielded = false;
+      if (preserveFold) {
+        for (let current: string | undefined = endpoint; current; current = index.parents.get(current)) {
+          if (current === preserveFold) { shielded = true; break; }
+        }
+      }
+      // Disclosing a neighbor can open its far end while keeping the focus folded.
+      if (shielded) continue;
       let group = index.parents.get(endpoint);
       const chain: string[] = [];
       while (group && !opened.has(group)) {
@@ -218,8 +246,97 @@ export function buildGranularityIndex(graph: GraphState, canvas: CanvasRecord): 
   return { rootId: canvas.canvasId, parents: membership.parents, children, groupIds, nodeIds, edgesById, edgeScopes, relations, relationOfEdge, incidentEdges };
 }
 
+export interface ProjectGranularityOptions {
+  /** Max external 1-hop neighbor nodes to display in `neighbors` mode before paging (undefined/Infinity = all). */
+  neighborLimit?: number;
+  /** Optional base selection anchors when `neighbors` is overlaid inside `selected` scope (strict subset closure). */
+  subsetSelection?: ReadonlySet<string>;
+}
+
+/** Neighbors mode focuses strictly on a single node or original knowledge edge (subgraphs use Selected scope). */
+export function isNeighborsEligibleFocus(index: GranularityIndex, id: string | null | undefined): boolean {
+  if (!id) return false;
+  if (index.nodeIds.has(id)) return true;
+  const edge = index.edgesById.get(id);
+  return Boolean(edge && !edge.membershipFor);
+}
+
+/** Compute the strict semantic closure (entities + explicit edges) for a `selected` scope anchor set. */
+export function computeSelectedClosure(
+  index: GranularityIndex,
+  state: CanvasGranularity,
+  selection: ReadonlySet<string>,
+  visibility: EdgeVisibilityOptions = {},
+): { entities: Set<string>; explicitEdges: Set<string> } {
+  const { parents } = index;
+  function edgeIsEnabled(edge: GraphEdge) {
+    const kind = index.edgeScopes.get(edge.edgeId)!;
+    if (!isEdgeScopeVisible(kind, edge.edgeId, visibility)) return false;
+    if (kind === 'internal' && lookup(state.groups, parents.get(edge.sourceNodeId)!)?.internalEdges === false) return false;
+    const relationId = index.relationOfEdge.get(edge.edgeId);
+    return !relationId || relationSettings(state, relationId).mode !== 'hidden';
+  }
+  const localScopes = new Map<string, Set<string>>();
+  for (const [group, config] of Object.entries(state.groups)) {
+    const seed = config.focusNodeId;
+    if (!seed || !index.nodeIds.has(seed)) continue;
+    const allowed = new Set([seed]);
+    for (const edge of index.incidentEdges.get(seed) ?? []) {
+      if (edge.membershipFor || !edgeIsEnabled(edge)) continue;
+      allowed.add(edge.sourceNodeId);
+      allowed.add(edge.targetNodeId);
+    }
+    localScopes.set(group, allowed);
+  }
+  const inLocalScope = (id: string) => localScopes.get(parents.get(id)!)?.has(id) !== false;
+  const entities = new Set<string>();
+  const explicitEdges = new Set<string>();
+  function addSubtree(groupId: string) {
+    const stack = [groupId];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (entities.has(id)) continue;
+      if (index.groupIds.has(id)) {
+        entities.add(id);
+        for (const child of index.children.get(id) ?? []) stack.push(child);
+      } else if (index.nodeIds.has(id) && inLocalScope(id)) {
+        entities.add(id);
+      }
+    }
+  }
+  for (const id of selection) {
+    if (index.nodeIds.has(id)) {
+      if (inLocalScope(id)) entities.add(id);
+    } else if (index.groupIds.has(id)) {
+      addSubtree(id);
+    } else {
+      const edge = index.edgesById.get(id);
+      if (edge && !edge.membershipFor && edgeIsEnabled(edge)) {
+        explicitEdges.add(id);
+        for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
+          if (index.nodeIds.has(end) && inLocalScope(end)) entities.add(end);
+          else if (index.groupIds.has(end)) entities.add(end);
+        }
+        continue;
+      }
+      const rel = index.relations.get(id);
+      if (rel && relationSettings(state, id).mode !== 'hidden') {
+        for (const memberId of rel.memberEdgeIds) {
+          const member = index.edgesById.get(memberId);
+          if (!member || member.membershipFor || !edgeIsEnabled(member)) continue;
+          explicitEdges.add(memberId);
+          for (const end of [member.sourceNodeId, member.targetNodeId]) {
+            if (index.nodeIds.has(end) && inLocalScope(end)) entities.add(end);
+          }
+        }
+      }
+    }
+  }
+  return { entities, explicitEdges };
+}
+
 export function projectGranularity(index: GranularityIndex, state: CanvasGranularity, selection: ReadonlySet<string>,
-  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}): GranularityProjection {
+  scope: ObservationScope = 'all', visibility: EdgeVisibilityOptions = {}, options: ProjectGranularityOptions = {}): GranularityProjection {
   const { rootId, parents } = index;
   const groupIds = new Set<string>(), nodeIds = new Set<string>(), collapsedGroupIds = new Set<string>();
   const edges: GraphEdge[] = [], relations: SubgraphRelation[] = [];
@@ -249,81 +366,208 @@ export function projectGranularity(index: GranularityIndex, state: CanvasGranula
     localScopes.set(group,allowed);
   }
   const inLocalScope = (id: string) => localScopes.get(parents.get(id)!)?.has(id) !== false;
-  // Unlike structural ancestors added by show(), only actual selected objects
-  // can seed the graph hop. An incidental ancestor must never reveal its siblings.
-  const objectScope = new Set<string>(), explicitEdges = new Set<string>(), relationScope = new Set<string>();
-  const contents = new Set<string>(), openedForScope = new Set<string>();
+  const openedForScope = new Set<string>();
   function openPath(group: string | undefined) {
     while (group && !openedForScope.has(group)) {
       openedForScope.add(group);
       group = parents.get(group);
     }
   }
-  if (scope !== 'all') {
-    // Only a group in the actual input selection owns a subtree. Ancestors
-    // needed to draw a node or the far end of a relation do not own a hop.
-    const pending = [...selection].filter(id => index.groupIds.has(id));
-    while (pending.length) {
-      const id = pending.pop()!;
-      if (contents.has(id)) continue;
-      contents.add(id);
-      if (index.groupIds.has(id) || inLocalScope(id)) show(id);
+  function expandSubtreeInto(groupId: string, targetSet: Set<string>) {
+    const stack = [groupId];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (targetSet.has(id)) continue;
+      targetSet.add(id);
       if (index.groupIds.has(id)) {
+        show(id);
         openPath(id);
-        for (const child of index.children.get(id) ?? []) pending.push(child);
+        for (const child of index.children.get(id) ?? []) stack.push(child);
+      } else if (index.nodeIds.has(id) && inLocalScope(id)) {
+        show(id);
+        openPath(parents.get(id));
       }
     }
-    for (const id of selection) {
-      if (index.nodeIds.has(id) || index.groupIds.has(id)) objectScope.add(id);
-      // A point picked inside a temporarily opened group becomes the next
-      // focus. Keep its own path navigable without opening adjacent branches.
-      if (index.nodeIds.has(id) && inLocalScope(id)) openPath(parents.get(id));
-      const edge = index.edgesById.get(id);
-      if (edge && edgeIsEnabled(edge)) {
-        explicitEdges.add(id); objectScope.add(edge.sourceNodeId); objectScope.add(edge.targetNodeId);
-        openPath(parents.get(edge.sourceNodeId)); openPath(parents.get(edge.targetNodeId));
-      }
-      const relation = index.relations.get(id);
-      if (relation && relationSettings(state,id).mode !== 'hidden') {
-        relationScope.add(id);
-        objectScope.add(relation.sourceSubgraphId); objectScope.add(relation.targetSubgraphId);
-      }
-    }
-    if (scope === 'neighbors') {
-      const seedGroups = new Set<string>();
-      for (const id of [...objectScope]) {
-        for (const edge of index.incidentEdges.get(id) ?? []) {
-          if (!edgeIsEnabled(edge) || edge.membershipFor || !inLocalScope(edge.sourceNodeId) || !inLocalScope(edge.targetNodeId)) continue;
-          explicitEdges.add(edge.edgeId); objectScope.add(edge.sourceNodeId); objectScope.add(edge.targetNodeId);
-        }
-        if (index.groupIds.has(id) && !contents.has(id)) seedGroups.add(id);
-      }
-      if (seedGroups.size) {
-        // A folded group represents its descendants. Compare the two visible
-        // ends so a relation entirely inside the fold does not become a hop.
-        const owners = new Map<string, string | undefined>();
-        function seedOwner(group: string): string | undefined {
-          if (owners.has(group)) return owners.get(group);
-          const parent = parents.get(group);
-          const ancestor = parent && seedOwner(parent);
-          const owner = ancestor && !expanded(ancestor) ? ancestor : seedGroups.has(group) ? group : undefined;
-          owners.set(group, owner);
-          return owner;
-        }
-        for (const relation of index.relations.values()) {
-          const source = seedOwner(relation.sourceSubgraphId), target = seedOwner(relation.targetSubgraphId);
-          if (source !== target && (source || target)) relationScope.add(relation.id);
-        }
-      }
-    }
-    for (const id of objectScope) if (inLocalScope(id)) show(id);
-  } else {
-    for (const id of index.groupIds) groupIds.add(id);
-    for (const id of index.nodeIds) if (expanded(parents.get(id)!) && inLocalScope(id)) nodeIds.add(id);
   }
+
+  // 1) STRICT SELECTED CLOSURE (M4):
+  // Render strictly selected nodes, selected subgraphs (+ their full subtrees), and edges whose
+  // BOTH endpoints are inside this selected semantic set (or explicitly selected edges + their ends).
+  if (scope === 'selected') {
+    const selectedObjects = new Set<string>();
+    const explicitEdges = new Set<string>();
+    for (const id of selection) {
+      if (index.nodeIds.has(id)) {
+        if (inLocalScope(id)) {
+          selectedObjects.add(id);
+          show(id);
+          openPath(parents.get(id));
+        }
+      } else if (index.groupIds.has(id)) {
+        expandSubtreeInto(id, selectedObjects);
+      } else {
+        const edge = index.edgesById.get(id);
+        if (edge && !edge.membershipFor && edgeIsEnabled(edge)) {
+          explicitEdges.add(id);
+          for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
+            if (index.nodeIds.has(end) && inLocalScope(end)) {
+              selectedObjects.add(end);
+              show(end);
+              openPath(parents.get(end));
+            } else if (index.groupIds.has(end)) {
+              selectedObjects.add(end);
+              show(end);
+              openPath(parents.get(end));
+            }
+          }
+          continue;
+        }
+        const rel = index.relations.get(id);
+        if (rel && relationSettings(state, id).mode !== 'hidden') {
+          for (const memberId of rel.memberEdgeIds) {
+            const member = index.edgesById.get(memberId);
+            if (!member || member.membershipFor || !edgeIsEnabled(member)) continue;
+            explicitEdges.add(memberId);
+            for (const end of [member.sourceNodeId, member.targetNodeId]) {
+              if (index.nodeIds.has(end) && inLocalScope(end)) {
+                selectedObjects.add(end);
+                show(end);
+                openPath(parents.get(end));
+              }
+            }
+          }
+        }
+      }
+    }
+    groupIds.add(rootId);
+    for (const edge of index.edgesById.values()) {
+      if (edge.membershipFor || !edgeIsEnabled(edge)) continue;
+      const { sourceNodeId: a, targetNodeId: b, edgeId } = edge;
+      const outside = index.edgeScopes.get(edgeId) === 'outside';
+      const included = explicitEdges.has(edgeId)
+        || (outside
+          ? (selectedObjects.has(a) || selectedObjects.has(b))
+          : (selectedObjects.has(a) && selectedObjects.has(b)));
+      if (!included) continue;
+      edges.push(edge);
+    }
+    // Selected scope temporarily expands selected groups/ancestors and never aggregates internal edges.
+    for (const id of groupIds) if (!openedForScope.has(id) && !expanded(id)) collapsedGroupIds.add(id);
+    return { nodeIds, groupIds, collapsedGroupIds, edges, relations };
+  }
+
+  // 2) UNIFIED NEIGHBORS CORE + 1-HOP + SHARED PAGINATION (M3 / M5 / #7 / #10):
+  // Neighbors mode strictly focuses on nodes & original edges (subgraphs use Selected scope).
+  // When `options.subsetSelection` is present (Neighbors overlaid inside Selected scope),
+  // 1-hop exploration stays strictly inside the Selected semantic closure.
+  if (scope === 'neighbors') {
+    const subsetClosure = options.subsetSelection
+      ? computeSelectedClosure(index, state, options.subsetSelection, visibility)
+      : undefined;
+    const allowedEntity = (id: string) => !subsetClosure || subsetClosure.entities.has(id);
+    const allowedEdge = (edge: GraphEdge) => {
+      if (!subsetClosure) return true;
+      if (subsetClosure.explicitEdges.has(edge.edgeId)) return true;
+      return subsetClosure.entities.has(edge.sourceNodeId) && subsetClosure.entities.has(edge.targetNodeId);
+    };
+
+    const core = new Set<string>();
+    const explicitEdges = new Set<string>();
+    for (const id of selection) {
+      if (index.nodeIds.has(id)) {
+        if (inLocalScope(id) && allowedEntity(id)) {
+          core.add(id);
+          show(id);
+          openPath(parents.get(id));
+        }
+      } else {
+        const edge = index.edgesById.get(id);
+        if (edge && !edge.membershipFor && edgeIsEnabled(edge) && allowedEdge(edge)) {
+          explicitEdges.add(id);
+          for (const end of [edge.sourceNodeId, edge.targetNodeId]) {
+            if (index.nodeIds.has(end) && inLocalScope(end) && allowedEntity(end)) {
+              core.add(end);
+              show(end);
+              openPath(parents.get(end));
+            }
+          }
+        }
+      }
+    }
+
+    // Collect 1-hop external neighbors touching any node in `core`, counting connections to core.
+    const externalScores = new Map<string, number>();
+    for (const id of core) {
+      for (const edge of index.incidentEdges.get(id) ?? []) {
+        if (edge.membershipFor || !edgeIsEnabled(edge) || !allowedEdge(edge)) continue;
+        const { sourceNodeId: a, targetNodeId: b } = edge;
+        const outside = index.edgeScopes.get(edge.edgeId) === 'outside';
+        if (outside) {
+          explicitEdges.add(edge.edgeId);
+          continue;
+        }
+        if (!inLocalScope(a) || !inLocalScope(b)) continue;
+        const other = a === id ? b : b === id ? a : undefined;
+        if (!other || core.has(other) || !allowedEntity(other)) continue;
+        if (index.nodeIds.has(other)) {
+          externalScores.set(other, (externalScores.get(other) ?? 0) + 1);
+        }
+      }
+    }
+
+    const totalExternalNeighbors = externalScores.size;
+    const limit = options.neighborLimit;
+    let keptExternals: Iterable<string> = externalScores.keys();
+    let hiddenExternalNeighbors = 0;
+    if (limit !== undefined && Number.isFinite(limit) && totalExternalNeighbors > limit) {
+      const sorted = [...externalScores.entries()].sort((a, b) =>
+        b[1] - a[1]
+        || (index.incidentEdges.get(b[0])?.length ?? 0) - (index.incidentEdges.get(a[0])?.length ?? 0)
+        || a[0].localeCompare(b[0]));
+      keptExternals = sorted.slice(0, Math.max(0, limit)).map(([id]) => id);
+      hiddenExternalNeighbors = totalExternalNeighbors - Math.max(0, limit);
+    }
+
+    const visibleEntities = new Set<string>(core);
+    for (const extId of keptExternals) {
+      visibleEntities.add(extId);
+      show(extId);
+      openPath(parents.get(extId));
+    }
+    groupIds.add(rootId);
+
+    // Include all enabled original edges between kept visible entities (preserving core↔core,
+    // core↔neighbor, and existing neighbor↔neighbor links without introducing 2nd-hop nodes).
+    for (const edge of index.edgesById.values()) {
+      if (edge.membershipFor || !edgeIsEnabled(edge) || !allowedEdge(edge)) continue;
+      const { sourceNodeId: a, targetNodeId: b, edgeId } = edge;
+      const outside = index.edgeScopes.get(edgeId) === 'outside';
+      if (outside) {
+        if (explicitEdges.has(edgeId) || core.has(a) || core.has(b)) edges.push(edge);
+        continue;
+      }
+      if (!inLocalScope(a) || !inLocalScope(b)) continue;
+      if (explicitEdges.has(edgeId) || (visibleEntities.has(a) && visibleEntities.has(b))) {
+        edges.push(edge);
+      }
+    }
+
+    for (const id of groupIds) if (!openedForScope.has(id) && !expanded(id)) collapsedGroupIds.add(id);
+    return {
+      nodeIds,
+      groupIds,
+      collapsedGroupIds,
+      edges,
+      relations,
+      totalExternalNeighbors: totalExternalNeighbors || undefined,
+      hiddenExternalNeighbors: hiddenExternalNeighbors || undefined,
+    };
+  }
+
+  // 3) FULL GRAPH SCOPE (`all`):
+  for (const id of index.groupIds) groupIds.add(id);
+  for (const id of index.nodeIds) if (expanded(parents.get(id)!) && inLocalScope(id)) nodeIds.add(id);
   groupIds.add(rootId);
-  // Explicit cross-relation endpoints can later be added to a folded group.
-  // Those exceptions must not expose extra internal edges based on array order.
   const ordinaryNodes = new Set(nodeIds);
   const ordinaryEndpointVisible = (id: string) => index.groupIds.has(id) || ordinaryNodes.has(id);
   const partial = new Map<string,Set<string>>(), residual = new Map<string,string[]>();
@@ -331,32 +575,24 @@ export function projectGranularity(index: GranularityIndex, state: CanvasGranula
     const { sourceNodeId: a, targetNodeId: b, edgeId } = edge;
     if (!edgeIsEnabled(edge) || !inLocalScope(a) || !inLocalScope(b)) continue;
     const relationId = index.relationOfEdge.get(edgeId);
-    const touchesContents = contents.has(a) || contents.has(b);
-    const picked = touchesContents || explicitEdges.has(edgeId);
-    if (scope !== 'all' && !picked && !(relationId && relationScope.has(relationId))) continue;
-    const localMode = relationId ? lookup(state.relations, relationId)?.mode : undefined;
-    if (relationId && (!picked || localMode === 'aggregate' || (touchesContents && localMode === 'partial'))) {
-      const settings = relationSettings(state,relationId);
-      if (settings.mode === 'partial' && !partial.has(relationId)) partial.set(relationId,new Set(settings.memberIds));
+    if (relationId) {
+      const settings = relationSettings(state, relationId);
+      if (settings.mode === 'partial' && !partial.has(relationId)) partial.set(relationId, new Set(settings.memberIds));
       if (settings.mode === 'aggregate' || (settings.mode === 'partial' && !partial.get(relationId)!.has(edgeId))) {
         const list = residual.get(relationId);
-        if (list) list.push(edgeId); else residual.set(relationId,[edgeId]);
+        if (list) list.push(edgeId); else residual.set(relationId, [edgeId]);
         continue;
       }
-    } else if (!picked) {
+    } else {
       const outside = index.edgeScopes.get(edgeId) === 'outside';
-      if (outside ? !(ordinaryEndpointVisible(a)||ordinaryEndpointVisible(b)) : !(ordinaryEndpointVisible(a)&&ordinaryEndpointVisible(b))) continue;
+      if (outside ? !(ordinaryEndpointVisible(a) || ordinaryEndpointVisible(b)) : !(ordinaryEndpointVisible(a) && ordinaryEndpointVisible(b))) continue;
     }
     edges.push(edge); show(a); show(b);
-    if (touchesContents) { openPath(parents.get(a)); openPath(parents.get(b)); }
   }
-  for (const [id,members] of residual) {
+  for (const [id, members] of residual) {
     const original = index.relations.get(id)!;
     relations.push(members.length === original.relationCount ? original : { ...original, memberEdgeIds: members, relationCount: members.length });
     show(original.sourceSubgraphId); show(original.targetSubgraphId);
-    if (contents.has(original.sourceSubgraphId) || contents.has(original.targetSubgraphId)) {
-      openPath(parents.get(original.sourceSubgraphId)); openPath(parents.get(original.targetSubgraphId));
-    }
   }
   for (const id of groupIds) if (!openedForScope.has(id) && !expanded(id)) collapsedGroupIds.add(id);
   return { nodeIds, groupIds, collapsedGroupIds, edges, relations };

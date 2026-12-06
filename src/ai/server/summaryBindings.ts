@@ -94,6 +94,70 @@ export function usableSummaryReferences(summary:SummarySnapshot):boolean {
   catch{return false;}
 }
 
+function resolveRecordStepOrdinal(state:AppSnapshot,task:Task,taskId:string,recordId:string):number|undefined {
+  const workspace=state.workspaces.find(w=>w.id===task.workspaceId);
+  const local=state.tasks.some(t=>t.id===taskId&&t.workspaceId===task.workspaceId);
+  const memories=local?[]:state.snapshots.filter(s=>(workspace?.snapshotIds.includes(s.id)??false)&&!s.revoked&&s.sourceTaskIds.includes(taskId));
+  const stepOrdinal=(stepId?:string):number|undefined=>{
+    if(!stepId)return;
+    if(local)return state.steps.find(s=>s.taskId===taskId&&s.id===stepId&&s.purpose==='agent'&&s.status==='completed')?.ordinal;
+    return memories.flatMap(m=>m.completedStepGroups??[]).find(g=>g.taskId===taskId&&g.id===stepId)?.ordinal;
+  };
+  const messages=local?state.messages:memories.flatMap(m=>m.messages);
+  const msg=messages.find(m=>m.id===recordId&&m.taskId===taskId&&m.status!=='streaming'&&!m.presentationCallId);
+  if(msg){
+    const rootId=local?state.tasks.find(t=>t.id===taskId)?.rootUserMessageId
+      :memories.flatMap(m=>m.sourceTaskStates??[]).find(t=>t.id===taskId)?.rootUserMessageId;
+    return msg.id===rootId?0:stepOrdinal(msg.stepId);
+  }
+  const calls=local?state.toolCalls:memories.flatMap(m=>m.toolCalls??[]);
+  const call=calls.find(c=>c.id===recordId&&c.taskId===taskId&&['completed','rejected'].includes(c.status)&&c.result!==undefined);
+  if(call)return stepOrdinal(call.stepId);
+  const progressEvents=local?(workspace?.progressEvents??[]):memories.flatMap(m=>m.progressEvents??[]);
+  const progress=progressEvents.find(p=>p.id===recordId&&p.taskId===taskId);
+  if(progress){
+    const producer=calls.find(c=>c.taskId===taskId&&c.name==='workspace_update_handoff'&&progress.id===`progress:${c.operationId}`);
+    return stepOrdinal(producer?.stepId);
+  }
+  // Notices, review decisions, and standalone historical notes have no step ordinal in taskArchive.
+  return undefined;
+}
+function completeStepOrdinalsForSummary(state:AppSnapshot,task:Task,summary:SummarySnapshot):number[]|undefined {
+  if(summary.semanticType!=='task'||!summary.coverage.length)return;
+  const taskId=summary.coverage[0]?.taskId;
+  if(!taskId||summary.coverage.some(c=>c.taskId!==taskId))return;
+  if(summary.intermediateUserMessages?.length)return;
+  const ordinals=new Set<number>();
+  for(const span of summary.coverage){
+    const ordinal=resolveRecordStepOrdinal(state,task,taskId,span.recordId);
+    if(ordinal===undefined||!Number.isSafeInteger(ordinal)||ordinal<0)return;
+    ordinals.add(ordinal);
+  }
+  const sorted=[...ordinals].sort((a,b)=>a-b);
+  return sorted.length&&sorted.length<=100?sorted:undefined;
+}
+function summaryStepOrdinals(state:AppSnapshot,summary:SummarySnapshot):number[] {
+  if(summary.coveredStepOrdinals?.length)return [...new Set(summary.coveredStepOrdinals)].sort((a,b)=>a-b);
+  const taskId=summary.coverage[0]?.taskId;
+  if(!taskId||!summary.stepIds?.length)return [];
+  const stepSet=new Set(summary.stepIds),found=new Set<number>();
+  for(const step of state.steps)if(step.taskId===taskId&&stepSet.has(step.id))found.add(step.ordinal);
+  for(const memory of state.snapshots){
+    for(const group of memory.completedStepGroups??[])if(group.taskId===taskId&&stepSet.has(group.id)&&group.ordinal!==undefined)found.add(group.ordinal);
+    for(const row of memory.conversationOrder??[])if(row.taskId===taskId&&row.stepId&&stepSet.has(row.stepId)&&row.stepOrdinal!==undefined)found.add(row.stepOrdinal);
+  }
+  return [...found].sort((a,b)=>a-b);
+}
+function formatStepRanges(ordinals:number[]):string {
+  const parts:string[]=[];
+  for(let i=0;i<ordinals.length;){
+    let j=i;
+    while(j+1<ordinals.length&&ordinals[j+1]===ordinals[j]+1)j++;
+    parts.push(i===j?String(ordinals[i]):`${ordinals[i]}-${ordinals[j]}`);
+    i=j+1;
+  }
+  return parts.join(', ');
+}
 /** Binding identifies the historical object; it never grants access or certifies its current body. */
 export function summaryProjection(state:AppSnapshot,task:Task,summary:SummarySnapshot) {
   const decisions=allReviewDecisions(state).filter(d=>d.action==='revert'&&summary.coverage.some(c=>{
@@ -110,7 +174,12 @@ export function summaryProjection(state:AppSnapshot,task:Task,summary:SummarySna
   }
   const index=bindings.length&&state.graph?.canvases.some(c=>c.canvasId===task.canvasId)?graphIndex(state,task.canvasId):undefined;
   const historicalReadPages=summaryReceiptFacts(state,task,summary);
-  return {summaryId:summary.id,semanticType:summary.semanticType,summaryType:summary.children.length?'normal':'leaf',contentState:'summary',readWith:'context_read_children',content,
+  const taskId=summary.coverage[0]?.taskId,ordinals=summary.semanticType==='task'?summaryStepOrdinals(state,summary):[];
+  const completeSteps=completeStepOrdinalsForSummary(state,task,summary);
+  const readWith=summary.semanticType==='task'&&taskId&&completeSteps?{tool:'context_read_steps',arguments:{taskId,steps:completeSteps}}
+    :summary.semanticType==='task'&&taskId?{tool:'context_read_task',arguments:{taskId}}:'context_read_task';
+  return {summaryId:summary.id,semanticType:summary.semanticType,summaryType:summary.children.length?'normal':'flat',contentState:'summary',readWith,
+    ...(ordinals.length?{coveredSteps:formatStepRanges(ordinals),coveredStepCount:ordinals.length}:{}),content,
     ...(summary.intermediateUserMessages?.some(message=>message.targetGroups?.length)
       ?{intermediateUserMessages:summary.intermediateUserMessages.filter(message=>message.targetGroups?.length)}:{}),
     ...(historicalReadPages.length?{historicalReadPages,readPageInstruction:SUMMARY_PAGE_FACTS_INSTRUCTION}:{}),

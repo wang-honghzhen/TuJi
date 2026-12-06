@@ -1,6 +1,6 @@
 import {execFile,spawn} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {access,mkdir,mkdtemp,readFile,readdir,realpath,rename,rm,stat} from 'node:fs/promises';
+import {access,mkdir,mkdtemp,readFile,readdir,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {createRequire} from 'node:module';
 import path from 'node:path';
@@ -18,7 +18,20 @@ const digest=buffer=>createHash('sha256').update(buffer).digest('hex');
 const electron=require('electron');
 const workspaceEntry=path.join(projectRoot,'desktop/workspace-entry.mjs');
 
+const regExe=path.join(process.env.SystemRoot||'C:\\Windows','System32/reg.exe');
+
 export async function resolveInstalledExecutable() {
+  // Fast native Win32 registry query (~25ms) avoids cold-starting PowerShell (~350ms).
+  try {
+    const {stdout} = await run(regExe, ['query', 'HKCU\\Software\\24c6bb45-3a6e-50a1-98ed-cf3ea2c31cd7', '/v', 'InstallLocation'], {windowsHide: true});
+    const match = stdout.match(/InstallLocation\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+    const directory = match?.[1]?.trim();
+    if (directory && path.isAbsolute(directory)) {
+      const executable = path.join(directory, 'Tuji.exe');
+      await access(executable);
+      return executable;
+    }
+  } catch { /* Fall back to PowerShell for non-ASCII paths or unusual codepages. */ }
   const script = [
     "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
     "Get-ItemPropertyValue -LiteralPath 'HKCU:\\Software\\24c6bb45-3a6e-50a1-98ed-cf3ea2c31cd7' -Name InstallLocation -ErrorAction Stop",
@@ -72,9 +85,46 @@ async function withLaunchLock(database,action){
     try{return await action();}finally{await new Promise(resolve=>lock.close(resolve));}
   }
 }
+async function collectSourceFingerprint(){
+  const roots=['package.json','package-lock.json','vite.config.ts','tsconfig.json','scripts/credential-storage.mjs','scripts/build-ai.mjs',
+    'desktop','src/ai','src/v3','src/shared'];
+  const entries=[];
+  const walk=async rel=>{
+    const full=path.join(projectRoot,rel);
+    let info;
+    try{info=await stat(full);}catch{return;}
+    if(info.isFile()){
+      entries.push(`${rel}:${info.size}:${Math.trunc(info.mtimeMs)}`);
+    }else if(info.isDirectory()){
+      for(const item of (await readdir(full,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
+        if(rel==='src/ai'&&item.isDirectory()&&item.name==='ui')continue;
+        await walk(rel+'/'+item.name);
+      }
+    }
+  };
+  for(const root of roots)await walk(root);
+  const hash=createHash('sha256');
+  for(const line of entries)hash.update(line+'\n');
+  return hash.digest('hex');
+}
 async function buildWorkspace(cache){
   const builds=path.join(cache,'builds');
   await mkdir(builds,{recursive:true});
+  const latestFile=path.join(cache,'latest-build.json');
+  const sourceFingerprint=await collectSourceFingerprint();
+  try{
+    const requiredArtifacts=['server.cjs','layout-worker.cjs','parse-worker.cjs','table-query-worker.cjs'];
+    const cached=JSON.parse(await readFile(latestFile,'utf8'));
+    if(cached&&cached.sourceFingerprint===sourceFingerprint&&typeof cached.version==='string'&&cached.artifacts
+      &&requiredArtifacts.every(name=>typeof cached.artifacts[name]==='string')){
+      const directory=path.join(builds,cached.version);
+      let valid=true;
+      for(const [name,expected] of Object.entries(cached.artifacts)){
+        if(digest(await readFile(path.join(directory,name)))!==expected){valid=false;break;}
+      }
+      if(valid)return {version:cached.version,directory,artifacts:cached.artifacts};
+    }
+  }catch{/* Cache miss or first launch: fall through to fresh esbuild. */}
   const staging=await mkdtemp(path.join(builds,'building-'));
   try{
     await buildAiRuntime(staging);
@@ -85,7 +135,7 @@ async function buildWorkspace(cache){
     const hash=createHash('sha256');
     for(const name of inputs){hash.update(name);hash.update(await readFile(path.join(projectRoot,name)));}
     const artifacts={};
-    for(const name of ['server.cjs','layout-worker.cjs']){
+    for(const name of ['server.cjs','layout-worker.cjs','parse-worker.cjs','table-query-worker.cjs']){
       artifacts[name]=digest(await readFile(path.join(staging,name)));hash.update(artifacts[name]);
     }
     const version=hash.digest('hex'),directory=path.join(builds,version);
@@ -96,6 +146,11 @@ async function buildWorkspace(cache){
         if(digest(await readFile(path.join(directory,name)))!==expected)throw Error('已缓存的运行模块校验失败。');
       }
     }
+    try{
+      const tmp=latestFile+'.'+randomUUID()+'.tmp';
+      await writeFile(tmp,JSON.stringify({sourceFingerprint,version,artifacts}));
+      await rename(tmp,latestFile);
+    }catch{/* Optional build cache write failure never blocks launch. */}
     return {version,directory,artifacts};
   }finally{
     // Only the fresh mkdtemp directory returned to this invocation is removed.

@@ -37,7 +37,16 @@ function provider(value: Connection): ProviderConfig {
   const baseUrl = settings.baseUrl ?? DEFAULT_PROVIDER.baseUrl;
   const apiFamily = settings.apiFamily === null ? undefined : settings.apiFamily
     ?? (officialDeepSeek({ baseUrl, apiFamily: 'deepseek' }) ? 'deepseek' : undefined);
-  const config = managedProvider({ ...DEFAULT_PROVIDER, ...settings,
+  const contextWindow = settings.contextWindow ?? DEFAULT_PROVIDER.contextWindow;
+  const safetyReserve = Number.isSafeInteger(contextWindow) && contextWindow >= 2
+    ? Math.min(4096, Math.max(256, Math.ceil(contextWindow * 0.04)))
+    : 0;
+  const maxSafeOutput = Math.max(1, contextWindow - safetyReserve - 1);
+  const boundedDefaultOutput = Number.isSafeInteger(contextWindow) && contextWindow >= 2
+    ? Math.min(DEFAULT_PROVIDER.maxOutputTokens, Math.max(1, Math.floor(contextWindow * 0.25)), maxSafeOutput)
+    : DEFAULT_PROVIDER.maxOutputTokens;
+  const maxOutputTokens = settings.maxOutputTokens ?? boundedDefaultOutput;
+  const config = managedProvider({ ...DEFAULT_PROVIDER, ...settings, contextWindow, maxOutputTokens,
     apiFamily, thinkingEffort: settings.thinkingEffort ?? (apiFamily ? DEFAULT_PROVIDER.thinkingEffort : undefined), webSearchEnabled: false });
   validateProviderConfig(config); return config;
 }

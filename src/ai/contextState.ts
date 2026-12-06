@@ -1,12 +1,13 @@
 import type { CanvasTargetGroup, ProtocolMessage, SourceRef } from './domain';
 
 export const AUTO_CONTEXT = Object.freeze({ recentGroups: 5, recentShare: .12,
-  directoryShare: .05, directoryCacheShare: .02, trigger: .80, target: .65,
-  attachmentTreeShare: .05, attachmentCacheShare: .02, taskHighShare: 24 / 104, taskLowShare: .1875,
-  noticeShare: .02, noticeMaxTokens: 2048, noticeTargetShare: .5,
+  directoryShare: .05, directoryCacheShare: .02, trigger: .80, target: .65, summaryTarget: .55,
+  attachmentTreeShare: .05, attachmentCacheShare: .02, outlineCacheShare: .02, taskHighShare: 24 / 104, taskLowShare: .125,
+  noticeShare: .02, noticeMaxTokens: 2048, noticePrefixShare: .10, noticeMaxShare: .08, noticeTargetShare: .5,
   directoryCacheEntries: 128, directoryCacheMetadataBytes: 1024 * 1024,
   attachmentCacheEntries: 128, attachmentCacheMetadataBytes: 1024 * 1024,
-  maxCalls: 4, maxDurationMs: 120000, pageTokens: 1200, readTokens: 4000 });
+  outlineCacheEntries: 64, outlineCacheMetadataBytes: 512 * 1024,
+  maxCalls: 4, maxDurationMs: 120000, maxSummarySlots: 16, pageTokens: 1200, readTokens: 4000 });
 export interface ReadPageRef { pointerId: string; page: number }
 export interface ReadDelivery { manifestId: string; stepId: string; sequence: number }
 export interface RetentionState { version: number; revision: number;
@@ -29,7 +30,9 @@ export interface Coverage { recordId: string; taskId: string; version: string; s
 export interface SummaryObjectBinding {key:string;kind:'node'|'document'|'edge'|'read';id:string;version?:string|number;
   fieldRead?: {recordId:string;pointerId:string;page:number;field:string;start?:number;end?:number;total?:number;sliceVersion?:string} }
 export interface SummarySnapshot { id: string; version: string; semanticType: 'task' | 'artifact';
-  stepIds?: string[]; inputUnitIds?: string[]; summaryRoundId?: string;
+  stepIds?: string[]; coveredStepOrdinals?: number[]; inputUnitIds?: string[]; summaryRoundId?: string;
+  /** Earlier same-task summaries replaced by this flat rolling summary (never tree children). */
+  supersedes?: string[];
   intermediateUserMessages?: Array<{ id:string; version:number; text:string; order:number; targetGroups?:CanvasTargetGroup[] }>;
   retentionPolicyVersion?: number;
   text: string; coverage: Coverage[]; children: string[]; createdAt: string; sourceRefs: SourceRef[];
@@ -45,7 +48,7 @@ export interface SummarySnapshot { id: string; version: string; semanticType: 't
 export interface PromptEntry { id: string; messages: ProtocolMessage[]; coverage: Coverage[]; category: string;
   noticeId?: string;
   /** Full small replacement delivered in the stable prefix; reclaimed on a rebuild. */
-  contextUpdate?: { kind: 'note'; refId: string; version: string | number; notebookId?: string; deleted?: boolean };
+  contextUpdate?: { kind: 'note'; refId: string; version: string | number; notebookId?: string; deleted?: boolean; archived?: boolean };
   lifecycle?: 'durable' | 'temporary' | 'region'; firstDeliveredStepId?: string; firstDeliveredSequence?: number; originResultIds?: string[];
   sourceIdentity?: string; contentSignature?: string;
   representation?: 'body' | 'receipt' | 'summary';
@@ -67,6 +70,7 @@ export interface ContextBuildOptions { mode?: 'append' | 'refactor' | 'compact';
   /** One private replay cache for all builds in a maintenance round. Never persisted. */
   directoryMaintenance?: import('./server/directoryCacheState').DirectoryMaintenance;
   summaryMaintenance?: import('./server/summaryRegions').SummaryMaintenance;
+  cold?: import('./server/coldStore').ColdSourceStore;
   noticeReceiptIds?: string[];
   receiptIds?: string[] }
 export interface RefactorMetrics { trigger: 'task_end' | 'capacity' | 'version_notices'; adopted: boolean; reason: string;
@@ -108,7 +112,8 @@ export interface GraphWriteAcknowledgement {
   observations: Observation[];
 }
 export interface FrozenRead { id: string; taskId: string; callId: string; canvasId: string; pages: Record<string, unknown>[];
-  attachmentRead?: { taskIds?: string[]; protect?: boolean; representation: 'index' | 'text' | 'image'; versions: Record<string, number | string> };
+  attachmentRead?: { taskIds?: string[]; protect?: boolean; representation: 'index' | 'text' | 'image'; versions: Record<string, number | string>; versionKeys?: Record<string, string> };
+  historySearch?: { scope: 'session' | 'canvas_sessions'; matched: number };
   canvasView?:true;
   canvasOrigin?:import('./server/canvasReadEvidence').CanvasReadRequest;
   summaryView?: true;
@@ -127,7 +132,7 @@ export interface FrozenRead { id: string; taskId: string; callId: string; canvas
   /** Navigation only, created with new history snapshots; never delivered source coverage. */
   recordDirectory?: { totalRecords:number; listedRecords:number; complete:boolean; instruction:string;
     records:Array<{recordId:string;taskId:string;version:string;ranges:Array<[number,number]>;pageRanges:Array<[number,number]>;
-      readWith:{tool:'context_read_children';arguments:{summaryId:string}}}> };
+      readWith:{tool:'context_restore_records';arguments:{recordIds:string[]}}|{tool:'context_read_children';arguments:{summaryId:string}}}> };
   pageSources?: SourceRef[][]; pageObservations?: Observation[]; snapshotObservation?: Observation;
   graphReadDependenciesVersion?: number; pageReadHashes?: Record<string, string>[];
   pageCoverage?: Coverage[][]; targetVersions?: Record<string,string>;
@@ -169,5 +174,5 @@ export interface ContextStage { version: 1; generation: number; taskId: string; 
   compactionAttempt?: { capacity: number; pendingSignature: string; retryAtTokens: number };
   baselineObservations?: Observation[];
   metrics?: { before: number; after: number; calls: number; elapsedMs: number; reason: string; fixedTokens?:number;targetTokens?:number;
-    triggerTokens?:number;readingReserve?:number;targetReached?:boolean;lowerBound?:boolean;limitedMergeBenefit?:boolean;
+    summaryTargetTokens?:number;triggerTokens?:number;readingReserve?:number;targetReached?:boolean;lowerBound?:boolean;limitedMergeBenefit?:boolean;
     rawBefore?:number;rawAfter?:number;observedAfter?:number;observedHeadroomTokens?:number } }

@@ -7,15 +7,24 @@ export function useChatScrollPosition(history: RefObject<HTMLDivElement>, turnKe
     const element = history.current; if (!element) return;
     let frame = 0;
     const update = () => {
-      cancelAnimationFrame(frame);
+      if (frame) return;
       frame = requestAnimationFrame(() => {
-        const anchors = [...element.querySelectorAll<HTMLElement>('[data-ai-turn-anchor]')];
-        const top = element.getBoundingClientRect().top + 48;
+        frame = 0;
+        const anchors = element.querySelectorAll<HTMLElement>('[data-ai-turn-anchor]');
         const atLatest = element.scrollHeight - element.scrollTop - element.clientHeight <= 8;
-        let current = anchors[0];
-        for (const anchor of anchors) { if (anchor.getBoundingClientRect().top <= top) current = anchor; else break; }
-        if (atLatest && anchors.length) current = anchors[anchors.length - 1];
-        const taskId = current?.dataset.aiTurnAnchor ?? '';
+        let index = anchors.length - 1;
+        if (!atLatest && anchors.length) {
+          const top = element.getBoundingClientRect().top + 48;
+          // Anchors are in vertical reading order, including inherited turns.
+          let low = 0, high = anchors.length;
+          while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (anchors[mid].getBoundingClientRect().top <= top) low = mid + 1;
+            else high = mid;
+          }
+          index = Math.max(0, low - 1);
+        }
+        const taskId = anchors[index]?.dataset.aiTurnAnchor ?? '';
         setPosition(previous => previous.taskId === taskId && previous.atLatest === atLatest ? previous : { taskId, atLatest });
       });
     };

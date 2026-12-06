@@ -1,7 +1,8 @@
 import { canvasDirectories } from '@/v3/canvas';
 import { MessagesSquare, PanelRightClose } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { usePlaybackStore, taskParts, presentationOwner } from '@/ai/presentationClient';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { usePlaybackStore, presentationOwner } from '@/ai/presentationClient';
 import { SidebarToggle } from './components/SidebarToggle';
 import { NewLeftSidebar } from './components/NewLeftSidebar';
 import { NewCanvasDirectoryPanel } from './components/NewCanvasDirectoryPanel';
@@ -34,7 +35,8 @@ import { useNewUiStore, useSidebarInsets } from './newUiStore';
 import { getCanvasDocumentIds } from '@/v3/layout';
 import type { Point, GraphState } from '@/v3/types';
 import { bootstrap, DRAFT_ID, emptyGraph, listDocumentMeta } from '@/v3/storage';
-import { sessionTasks, useAiStore } from '@/ai/client';
+import { useAiStore } from '@/ai/client';
+import { latestSessionTask } from '@/ai/presentationReading';
 import type { Session } from '@/ai/domain';
 import { AiChatPage, AiSettingsDialog } from '@/ai/ui';
 import { AiSetupPage } from '@/ai/ui/AiSetupPage';
@@ -74,11 +76,16 @@ export default function NewApp() {
     const cleanup = installUiSoundEvents();
     return () => { unsubscribe(); cleanup(); };
   }, []);
-  const snapshot = useAiStore(s => s.snapshot), connection = useAiStore(s => s.connection);
+  const connection = useAiStore(s => s.connection);
   const serviceError = useAiStore(s => s.error), view = useAiStore(s => s.view);
-  const replyTargets = useAiStore(s => s.replyTargetRefsByCanvas);
-  const graphState = snapshot?.graph ?? null;
+  const graphState = useAiStore(s => s.snapshot?.graph ?? null);
+  const graphRevision = useAiStore(s => s.snapshot?.graphRevision ?? 0);
+  const lightGrid = useAiStore(s => s.snapshot?.personalizationSettings?.canvasBackgroundId === 'white-grid');
+  const setupNeeded = useAiStore(s => !!s.snapshot && !s.snapshot.setupCompleted);
+  const pendingMigration = useAiStore(s => s.snapshot && !s.snapshot.graph ? s.snapshot : null);
   const [activeCanvasId, setActiveCanvasId] = useState(DRAFT_ID);
+  const canvas = graphState?.canvases.find(c => c.canvasId === activeCanvasId) ?? null;
+  const locateChatRefs = useCallback((refs: string[]) => useAiStore.getState().requestCanvasSelection(activeCanvasId, refs, 'ai'), [activeCanvasId]);
   const dockedAi = usePanelState(s => s.dockedAiCanvases?.includes(activeCanvasId) ?? false);
   const notebookOpen = usePanelState(s => s.host === 'main');
   const notebookInset = usePanelState(s => s.host === 'main' && !s.detached ? s.width : 0);
@@ -90,19 +97,25 @@ export default function NewApp() {
   const currentCanvas = useRef(activeCanvasId); currentCanvas.current = activeCanvasId;
   useEffect(() => { setOpenAiCanvas(undefined); }, [activeCanvasId, view]);
   useEffect(() => { if (notebookOpen || inBackground) setOpenAiCanvas(undefined); }, [notebookOpen, inBackground]);
-  const storedPlayback=usePlaybackStore(s=>s.byCanvas[activeCanvasId]);
-  const enteredSessionId=useAiStore(s=>s.activeSessionByCanvas[activeCanvasId]);
-  const playback=graphState?.canvases.find(c=>c.canvasId===activeCanvasId)?.isDraft?undefined:
-    snapshot?.tasks.some(t=>t.id===storedPlayback?.taskId&&t.sessionId===enteredSessionId)?storedPlayback:undefined;
-  const presentationParts=taskParts(snapshot,playback?.taskId),presentationPart=presentationParts.find(p=>p.seq===(playback?.cursor??1));
-  const drawerTask = dockedAi && enteredSessionId ? sessionTasks(snapshot, enteredSessionId).at(-1) : undefined;
-  const canvasAiTargets = presenting ? presentationPart?.targets ?? replyTargets[activeCanvasId] : drawerTask?.presentationFocus;
+  const storedTaskId = usePlaybackStore(s => s.byCanvas[activeCanvasId]?.taskId);
+  const cursor = usePlaybackStore(s => s.byCanvas[activeCanvasId]?.cursor ?? 1);
+  const enteredSessionId = useAiStore(s => s.activeSessionByCanvas[activeCanvasId]);
+  const playbackTaskId = useAiStore(s => !canvas?.isDraft && storedTaskId && enteredSessionId &&
+    s.snapshot?.tasks.some(t => t.id === storedTaskId && t.sessionId === enteredSessionId) ? storedTaskId : undefined);
+  const drawerTaskId = useAiStore(s => dockedAi ? latestSessionTask(s.snapshot, enteredSessionId)?.id : undefined);
+  // Text deltas can replace a presentation part while its canvas targets stay identical.
+  const canvasAiTargets = useAiStore(useShallow(s => {
+    if (!enteredSessionId || canvas?.isDraft || inBackground) return EMPTY_TARGETS;
+    if (!presenting) return dockedAi ? latestSessionTask(s.snapshot, enteredSessionId)?.presentationFocus ?? EMPTY_TARGETS : EMPTY_TARGETS;
+    const part = playbackTaskId ? s.snapshot?.presentationParts?.find(p => p.taskId === playbackTaskId && p.seq === cursor) : undefined;
+    return part?.targets ?? s.replyTargetRefsByCanvas[activeCanvasId] ?? EMPTY_TARGETS;
+  }));
   const visibleTask=useRef<string>();
   useEffect(()=>{
-    const next=presenting?playback?.taskId:undefined,previous=visibleTask.current;
+    const next=presenting?playbackTaskId:undefined,previous=visibleTask.current;
     visibleTask.current=next;
     if(previous&&previous!==next)void useAiStore.getState().command('presentation.control',{taskId:previous,owner:presentationOwner,action:'background'}).catch(()=>undefined);
-  },[presenting,playback?.taskId,activeCanvasId]);
+  },[presenting,playbackTaskId,activeCanvasId]);
   const initialCanvasChosen = useRef(false), mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
   const canvasEntryVersion = useRef(0);
   const placementQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -130,9 +143,9 @@ export default function NewApp() {
   const setSidebarSearch = (kind: SidebarSearchKind, value: string) => setSidebarSearches(old => ({ ...old, [kind]: value }));
   useEffect(() => { setSidebarSearches({ documents: '', review: '', directory: '' }); }, [activeCanvasId]);
   useEffect(() => useAiStore.getState().connect(), []);
-  useEffect(() => { if (snapshot && !snapshot.graph) void migrateBrowserData()
+  useEffect(() => { if (pendingMigration) void migrateBrowserData()
     .then(result => { if (result.skipped) setSkippedLegacy(result.skipped); })
-    .catch(cause => setMigrationError(cause instanceof Error ? cause.message : '旧数据迁移失败')); }, [snapshot]);
+    .catch(cause => setMigrationError(cause instanceof Error ? cause.message : '旧数据迁移失败')); }, [pendingMigration]);
   useEffect(() => {
     if (graphState && (!initialCanvasChosen.current || !graphState.canvases.some(c => c.canvasId === activeCanvasId))) {
       initialCanvasChosen.current = true;
@@ -150,7 +163,6 @@ export default function NewApp() {
     return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
   }, [view, dockedAi, Boolean(graphState), activeCanvasId]);
 
-  const canvas = graphState?.canvases.find(c => c.canvasId === activeCanvasId) ?? null;
   const visibleDocuments = useMemo(() => graphState && canvas ? getCanvasDocumentIds(graphState, canvas) : new Set<string>(), [graphState?.documents, canvas]);
   const documents = useMemo(() => graphState && canvas ? listDocumentMeta(graphState).filter(doc => modeOf(graphState.documents[doc.documentId]) === modeOf(canvas)) : [], [graphState?.documents, graphState?.edges, canvas?.canvasId, canvas?.mode]);
   const rootDocumentIds = useMemo(() => new Set(graphState ? getRootDocumentIds(graphState) : []), [graphState?.documents]);
@@ -185,8 +197,9 @@ export default function NewApp() {
   const requestNavigation = (proceed: () => Promise<void>) => {
     useNewUiStore.getState().setPreviewCanvasId(null);
     const finish = proceed;
-    const sessionIds = new Set(snapshot?.sessions.filter(session => session.canvasId === activeCanvasId && session.lifecycle !== 'deleted').map(session => session.workspaceId));
     const store = useAiStore.getState();
+    const snapshot = store.snapshot;
+    const sessionIds = new Set(snapshot?.sessions.filter(session => session.canvasId === activeCanvasId && session.lifecycle !== 'deleted').map(session => session.workspaceId));
     const hasContent = canvas && (canvasDirectories(canvas).some(directory => directory.childIds.length > 0)
       || snapshot?.messages.some(message => sessionIds.has(message.workspaceId))
       || snapshot?.workspaces.some(workspace => sessionIds.has(workspace.id) && (workspace.workNotes.length || workspace.pinnedNotes.length || workspace.artifactIds.length))
@@ -227,7 +240,7 @@ export default function NewApp() {
     const save = async () => { const result = await executeGraph({ type: canvas.isDraft ? 'saveCanvas' : 'cloneCanvas', name }); if (result?.id) await commitCanvasEntry(result.id); setNaming(null); };
     if (canvas.isDraft) await save(); else { setNaming(null); requestNavigation(save); }
   };
-  if (snapshot && !snapshot.setupCompleted) return <AiSetupPage />;
+  if (setupNeeded) return <AiSetupPage />;
   if (!graphState || !canvas) return <div className="min-h-screen bg-space-950 text-slate-300 p-8">
     <h1 className="text-lg font-semibold">{migrationError ? '旧画布迁移未完成' : '正在连接本地服务…'}</h1>
     {(migrationError || serviceError) && <p className="mt-3 text-red-200">{migrationError || serviceError}</p>}
@@ -260,11 +273,11 @@ export default function NewApp() {
       if (action === 'restore' && currentCanvas.current === activeCanvasId) useAiStore.getState().setView('chat');
     } catch (error) { setNotice(error instanceof Error ? error.message : '切换 AI 视图失败'); }
   };
-  return <CanvasBackgroundProvider><GraphAppearanceProvider state={graphState} light={snapshot?.personalizationSettings?.canvasBackgroundId === 'white-grid'}><div className="canvas-ai-workspace relative w-screen h-screen bg-space-950 text-slate-200 overflow-hidden">
+  return <CanvasBackgroundProvider><GraphAppearanceProvider state={graphState} light={lightGrid}><div className="canvas-ai-workspace relative w-screen h-screen bg-space-950 text-slate-200 overflow-hidden">
     <CanvasBackground />
     <main className={`absolute inset-0 z-10 min-w-0 h-full`}>
       {view === 'canvas' || canvas.isDraft ? <>
-        <NewStageLayer state={stageState} canvas={stageCanvas} graphRevision={snapshot?.graphRevision??0} onAddDocument={add} onAction={openAction} onOrganize={setOrganizeRegionId} focusRequest={focusRequest} composerBottomInset={dockedAi ? 0 : composerBottomInset} aiDrawerWidth={aiExpanded ? aiDrawerWidth : 0}
+        <NewStageLayer state={stageState} canvas={stageCanvas} graphRevision={graphRevision} onAddDocument={add} onAction={openAction} onOrganize={setOrganizeRegionId} focusRequest={focusRequest} composerBottomInset={dockedAi ? 0 : composerBottomInset} aiDrawerWidth={aiExpanded ? aiDrawerWidth : 0}
           onCreateTemporary={point => { void (canvas.isDraft ? openGlobalTemporarySession() : openTemporarySession(canvas.canvasId, { point })).catch(cause => setNotice(cause instanceof Error ? cause.message : '无法打开临时会话')); }}
           onPlacementOccupancy={(refId, active) => {
             const request = placementQueue.current.catch(() => undefined).then(() => useAiStore.getState().command('graph.positioning', { refId, active }));
@@ -288,8 +301,8 @@ export default function NewApp() {
             else if (!active) originalFields.current.delete(key);
           }}
           onSelectionChange={refs => useAiStore.getState().setSelectedRefs(canvas.canvasId, refs)} playingPresentation={presenting}
-          aiTaskId={dockedAi ? drawerTask?.id : playback?.taskId}
-          aiTargetRefs={enteredSessionId && !canvas.isDraft && !inBackground ? canvasAiTargets ?? EMPTY_TARGETS : EMPTY_TARGETS}
+          aiTaskId={dockedAi ? drawerTaskId : playbackTaskId}
+          aiTargetRefs={canvasAiTargets}
           onSaveCanvas={() => setNaming('canvas')} />
         {!canvas.isDraft && !dockedAi && <div ref={composer} className="new-canvas-composer absolute bottom-0 z-20 flex flex-col items-center pointer-events-none" style={{ left: insets.left, right: insets.right,
           transition: isResizing ? 'none' : 'left 300ms ease-in-out, right 300ms ease-in-out' }}>
@@ -297,7 +310,7 @@ export default function NewApp() {
         </div>}
       </> : <div className="new-chat-frame absolute inset-y-0 min-w-0" data-left-collapsed={!isLeftSidebarOpen} data-right-collapsed={!isRightSidebarOpen}
         style={{ left: insets.left, right: insets.right }}>
-        <AiChatPage canvasId={canvas.canvasId} hideHeading onNavigate={refs => useAiStore.getState().requestCanvasSelection(canvas.canvasId, refs, 'ai')} />
+        <AiChatPage canvasId={canvas.canvasId} hideHeading onNavigate={locateChatRefs} />
       </div>}
       {!canvas.isDraft && (!dockedAi || view === 'chat') && <div className="workspace-view-actions" style={{ right: insets.right + 16 }}>
         {view === 'canvas' && <button type="button" className="canvas-ai-dock-action" aria-label="收起 AI 到右侧" title="收起 AI 到右侧"
@@ -356,7 +369,7 @@ export default function NewApp() {
       onCancel={() => { setPendingTransfer(null); setActionRequest(null); }}
       onResolve={async choices => { const result = await mutate({ ...pendingTransfer.command, resolution: { revision: pendingTransfer.revision, choices } });
         if (result.ok) { setPendingTransfer(null); setActionRequest(null); } return result; }} />}
-    {organizeRegionId && <LayoutOrganizeDialog state={graphState} canvas={canvas} graphRevision={snapshot?.graphRevision ?? 0} initialRegionId={organizeRegionId}
+    {organizeRegionId && <LayoutOrganizeDialog state={graphState} canvas={canvas} graphRevision={graphRevision} initialRegionId={organizeRegionId}
       onInspect={id => setFocusRequest({ id, sequence: ++focusSequence.current })}
       onPreview={setLayoutPreviewGraph} onClose={() => { setOrganizeRegionId(null); setLayoutPreviewGraph(null); }} />}
 

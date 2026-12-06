@@ -24,6 +24,7 @@ export function CanvasAiDrawer({ canvasId, canvasName, expanded, bookmarkInset, 
   const snapshot = useAiStore(s => s.snapshot);
   const selectedId = useAiStore(s => s.activeSessionByCanvas[canvasId]);
   const session = getSession(snapshot, canvasId, selectedId);
+  const locateChatRefs = useCallback((refs: string[]) => useAiStore.getState().requestCanvasSelection(canvasId, refs, 'ai'), [canvasId]);
   const task = activeTask(snapshot, session?.id);
   const foreground = useCanvasForeground();
   const replyKey = useMemo(() => {
@@ -83,7 +84,7 @@ export function CanvasAiDrawer({ canvasId, canvasName, expanded, bookmarkInset, 
       </header>
       <div className="canvas-ai-drawer-body">
         {session ? <AiChatPage canvasId={canvasId} hideHeading canvasDrawer={{ onRestore: restore, onReadLatest }}
-          onNavigate={refs => useAiStore.getState().requestCanvasSelection(canvasId, refs, 'ai')} /> :
+          onNavigate={locateChatRefs} /> :
           <div className="canvas-ai-empty"><MessageSquare size={24} aria-hidden="true"/><span>尚未选择会话</span>
             <button type="button" className="ai-button" onClick={() => useNewUiStore.getState().setPreviewCanvasId(canvasId)}>选择会话</button>
           </div>}

@@ -1,4 +1,4 @@
-import type { CSSProperties, MouseEventHandler, PointerEventHandler } from 'react';
+import { memo, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { RenderBlock } from '@/v3/layout';
 import { regionHeaderRect } from '../regionControls';
@@ -11,12 +11,12 @@ interface Props {
   selected: boolean;
   focused: boolean;
   zoom: number;
-  onBorderDown: PointerEventHandler<HTMLDivElement>;
-  onSelect: MouseEventHandler<HTMLButtonElement>;
-  onToggle: () => void;
+  onBorderDown: (event: ReactPointerEvent<HTMLDivElement>, block: RenderBlock) => void;
+  onSelect: (event: ReactMouseEvent<HTMLButtonElement>, block: RenderBlock) => void;
+  onToggle: (id: string) => void;
 }
 
-export function CanvasRegion({ block, document, accent, active, selected, focused, zoom, onBorderDown, onSelect, onToggle }: Props) {
+export const CanvasRegion = memo(function CanvasRegion({ block, document, accent, active, selected, focused, zoom, onBorderDown, onSelect, onToggle }: Props) {
   const { x, y, width, height } = block.rect;
   const style = {
     left: x, top: y, width, height,
@@ -31,13 +31,13 @@ export function CanvasRegion({ block, document, accent, active, selected, focuse
     className={`canvas-region ${block.collapsed ? 'is-folded' : ''} ${active ? 'is-active' : ''}`} style={style}>
     <div data-record-header={block.id} className="canvas-region-controls">
       <button type="button" data-canvas-interactive className="canvas-region-toggle" aria-expanded={!block.collapsed}
-        aria-label={toggleLabel} title={toggleLabel} onClick={e => { if (!e.ctrlKey && !e.metaKey) onToggle(); }}>
+        aria-label={toggleLabel} title={toggleLabel} onClick={e => { if (!e.ctrlKey && !e.metaKey) onToggle(block.id); }}>
         {block.collapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
       </button>
       <button type="button" data-canvas-interactive data-region-title className="canvas-region-name"
-        title={block.name} onClick={onSelect} onDoubleClick={e => { if (!e.ctrlKey && !e.metaKey) onToggle(); }}>{block.name}</button>
+        title={block.name} onClick={e => onSelect(e, block)} onDoubleClick={e => { if (!e.ctrlKey && !e.metaKey) onToggle(block.id); }}>{block.name}</button>
     </div>
     {(['top', 'right', 'bottom', 'left'] as const).map(side =>
-      <div key={side} data-canvas-interactive data-region-border={side} aria-hidden="true" onPointerDown={onBorderDown} />)}
+      <div key={side} data-canvas-interactive data-region-border={side} aria-hidden="true" onPointerDown={e => onBorderDown(e, block)} />)}
   </div>;
-}
+});

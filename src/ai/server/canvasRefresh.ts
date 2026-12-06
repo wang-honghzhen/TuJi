@@ -31,7 +31,7 @@ export const createCanvasMaintenance=():CanvasMaintenance=>({id:randomUUID(),mem
 export const canvasMemberResults=(member:CanvasRefreshMember)=>member.results??[member.result];
 export const canvasEntryId=(id:string)=>`canvas-refresh:${id}`;
 export function canvasRefillTarget(state:AppSnapshot){const c=inputCapacity(state),reserve=Math.min(AUTO_CONTEXT.readTokens,c*AUTO_CONTEXT.recentShare)+Math.min(AUTO_CONTEXT.readTokens,c*.05);
-  return Math.max(0,Math.min(Math.floor(c*.65),Math.floor(c*AUTO_CONTEXT.trigger-reserve)-1,Math.floor(c-reserve)));}
+  return Math.max(0,Math.min(Math.floor(c*AUTO_CONTEXT.target),Math.floor(c*AUTO_CONTEXT.trigger-reserve)-1,Math.floor(c-reserve)));}
 export function canvasMemberProtected(state:AppSnapshot,task:Task,member:CanvasRefreshMember):boolean {
   const hard=contextProtection(state,task).hardProtectedCalls;
   return member.callIds.some(id=>hard.has(id));

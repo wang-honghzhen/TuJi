@@ -1,5 +1,5 @@
 import type {Point,Rect} from '../../v3/types';
-import {fitLabel} from '../planarRelationLabel';
+import {fitLabel,relationLabelBounds} from '../planarRelationLabel';
 
 function pad(rect:Rect,x:number,y=x):Rect {
   return {x:rect.x-x,y:rect.y-y,width:rect.width+2*x,height:rect.height+2*y};
@@ -57,4 +57,22 @@ export function polylineLabel(points:readonly Point[],area:Rect,masks:readonly R
   const radians=visible.angle*Math.PI/180,cos=Math.abs(Math.cos(radians)),sin=Math.abs(Math.sin(radians));
   const dx=(width*cos+height*sin)/2,dy=(height*cos+width*sin)/2;
   return {...fitLabel(visible,pad(area,-dx,-dy),masks.map(mask=>pad(mask,dx,dy))),angle:visible.angle};
+}
+
+/** Pick a clear point on the arc. A dense sphere can leave the badge hidden
+ * when every candidate is occupied because the relation remains selectable. */
+export function labelOnPolyline(points:readonly Point[],area:Rect,width:number,height:number,clear:(box:Rect)=>boolean) {
+  const lengths=[0];
+  for(let i=1;i<points.length;i++)lengths.push(lengths[i-1]+Math.hypot(points[i].x-points[i-1].x,points[i].y-points[i-1].y));
+  const full=lengths[lengths.length-1];
+  if(full<width)return;
+  for(const ratio of [.5,.36,.64,.23,.77,.14,.86]){
+    const distance=full*ratio;
+    const i=lengths.findIndex(length=>length>=distance);
+    const a=points[i-1],b=points[i],dx=b.x-a.x,dy=b.y-a.y;
+    const t=(distance-lengths[i-1])/(lengths[i]-lengths[i-1]);
+    const position={x:a.x+t*dx,y:a.y+t*dy,angle:((Math.atan2(dy,dx)*180/Math.PI+270)%180)-90};
+    const box=relationLabelBounds(position,width,height);
+    if(box.x>=area.x&&box.y>=area.y&&box.x+box.width<=area.x+area.width&&box.y+box.height<=area.y+area.height&&clear(box))return position;
+  }
 }

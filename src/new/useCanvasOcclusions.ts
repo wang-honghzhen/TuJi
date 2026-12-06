@@ -2,10 +2,11 @@ import { useLayoutEffect, useState } from 'react';
 import type { Rect } from '@/v3/types';
 
 const overlays = [
-  '[data-canvas-toolbar]', '.canvas-search-popover', '[data-granularity-panel]', '[data-spatial-path-panel]',
+  '[data-canvas-toolbar]', '.canvas-scope-pill-inner', '.canvas-search-popover', '[data-granularity-panel]', '[data-spatial-path-panel]',
   '[data-canvas-detail]', '[data-canvas-popup]', '[data-graph-menu]', '.workspace-view-actions', '[data-sidebar-toggle]',
   '.new-canvas-composer .canvas-composer-surface', '.new-canvas-composer .canvas-reply-panel',
   '[data-canvas-ai-bookmark]', '.utility-panel',
+  '.canvas-edge-jump-card', '.canvas-edge-jump-menu',
 ].join(',');
 
 /** Measure the painted controls in screen coordinates. The clear space on

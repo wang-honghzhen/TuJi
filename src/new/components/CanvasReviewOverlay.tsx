@@ -2,6 +2,7 @@ import { GraphNameLabel } from './GraphPathLabel';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import { useAiStore } from '@/ai/client';
 import { reviewEntries, expandReviewSelection, reviewDecisionCount, reviewUnitRefs } from '@/ai/changeReview';
 import { reviewUnitsAtRefs, useReviewUi } from '@/ai/reviewUi';
@@ -36,8 +37,12 @@ function LocalReview({ canvasId, target, onClose }: { canvasId: string; target: 
   </aside>, document.body);
 }
 export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canvasId: string; model: RenderModel; liveEdges: readonly GraphEdge[]; view: CanvasViewport }) {
-  const snapshot = useAiStore(s => s.snapshot), selected = useReviewUi(s => s.selected[canvasId] ?? EMPTY);
-  const linked = useReviewUi(s => s.linked[canvasId] ?? EMPTY), emphasized = snapshot ? expandReviewSelection(snapshot,[...selected, ...linked]) : [...selected, ...linked];
+  const snapshot = useAiStore(useShallow(({ snapshot }) => snapshot && {
+    graph: snapshot.graph, changes: snapshot.changes, reviewChanges: snapshot.reviewChanges,
+  }));
+  const selected = useReviewUi(s => s.selected[canvasId] ?? EMPTY), linked = useReviewUi(s => s.linked[canvasId] ?? EMPTY);
+  const emphasized = useMemo(() => snapshot ? expandReviewSelection(snapshot, [...selected, ...linked]) : [...selected, ...linked],
+    [snapshot?.changes, snapshot?.reviewChanges, selected, linked]);
   const boxMode = useReviewUi(s => s.boxCanvasId === canvasId), select = useReviewUi(s => s.select), box = useReviewUi(s => s.box);
   const [drag, setDrag] = useState<{ start: Point; end: Point; extend: boolean }>();
   const canvasSelection = useAiStore(s => s.selectedRefsByCanvas[canvasId] ?? EMPTY);
@@ -45,7 +50,7 @@ export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canv
   const svg = useRef<SVGSVGElement>(null);
   useEffect(() => { setLocalTarget(undefined); dismiss(false); }, [canvasId, canvasSelection.join('|')]);
   const entries = useMemo(() => snapshot ? reviewEntries(snapshot).filter(e => e.unit.state === 'pending'
-    && (e.change.review!.canvasId === canvasId || e.change.affectedCanvasIds.includes(canvasId))) : [], [snapshot?.changes, canvasId]);
+    && (e.change.review!.canvasId === canvasId || e.change.affectedCanvasIds.includes(canvasId))) : [], [snapshot?.changes, snapshot?.reviewChanges, canvasId]);
   if (!snapshot || !entries.length) return null;
   const ghosts = entries.flatMap(e => e.unit.ghosts.filter(g => (g.canvasId ?? e.change.review!.canvasId) === canvasId).map(ghost => ({ unit: e.unit, ghost, change: e.change })))
     .filter(e => !model.membership.has(e.ghost.id) && !liveEdges.some(edge => !edge.removed && edge.edgeId === e.ghost.id &&

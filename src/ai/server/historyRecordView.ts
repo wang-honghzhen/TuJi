@@ -11,7 +11,7 @@ export function viewedContent(state: AppSnapshot, view: ChatMessage['viewedPart'
   const matches = root && view ? records.filter(r => r.taskId === root.taskId
     && (view.recordIds ? view.recordIds.includes(r.id) : r.part === view.part)
     && (!source || r.id !== source.id && (r.taskId !== source.taskId || r.order < source.order))) : [];
-  return { records: matches.map(r => ({ summaryId: r.id, readWith: 'context_read_children' })),
+  return { records: matches.map(r => ({ recordId: r.id, readWith: { tool: 'context_restore_records', arguments: { recordIds: [r.id] } } })),
     ...(matches.length ? {} : { unavailable: true }) };
 }
 

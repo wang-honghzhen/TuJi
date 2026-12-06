@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type CSSProperties, type FocusEvent, type ReactElement } from 'react';
+import { memo, useId, useMemo, useRef, useState, type CSSProperties, type FocusEvent, type ReactElement } from 'react';
 import { attachmentPoint, makeEdgeRoute, sideAttachment } from '@/v3/edgeGeometry';
 import type { RenderBlock, RenderEdge } from '@/v3/layout';
 import { RectangleIndex } from '@/v3/rectangleIndex';
@@ -25,11 +25,13 @@ interface Props {
   activeInk: string;
   visibleArea: Rect;
   occlusions: readonly Rect[];
+  panning?: boolean;
   hoveredId: string | null;
   related: ReadonlySet<string>;
   onHover: (id: string | null) => void;
   onExpand: (id: string) => void;
   onOpen: (id: string, point?: Point, clicked?: boolean) => void;
+  onShiftFocus?: (id: string) => void;
   onToggle: (id: string) => void;
 }
 
@@ -58,40 +60,57 @@ function ports(a: Rect, b: Rect) {
     fromSide: outerFirst ? opposite[side] : side, toSide: outerFirst ? side : opposite[side] };
 }
 
-export function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, relations, endpointPaths, renderedEdges, selectedId, neighborhoodFocus, zoom, light, activeInk, visibleArea, occlusions, hoveredId, related, onHover, onExpand, onOpen, onToggle }: Props) {
+export function buildPlanarRelationRoutes(
+  blocks: readonly RenderBlock[],
+  rootId: string,
+  rootName: string,
+  bounds: Rect,
+  relations: readonly SubgraphRelation[],
+) {
+  const rootRect = { x: bounds.x - 26, y: bounds.y - 34, width: bounds.width + 52, height: bounds.height + 60 };
+  const groups = new Map(blocks.filter(b => b.kind !== 'node').map(b => [b.id, { rect: b.rect, name: b.name }]));
+  groups.set(rootId, { rect: rootRect, name: rootName });
+  const lanes = new Map<string, string[]>();
+  const keyOf = (r: SubgraphRelation) => JSON.stringify([r.sourceSubgraphId, r.targetSubgraphId].sort());
+  for (const r of relations) {
+    const key = keyOf(r), list = lanes.get(key);
+    if (list) list.push(r.id); else lanes.set(key, [r.id]);
+  }
+  const laneOffsets = new Map<string, number>();
+  for (const list of lanes.values()) {
+    list.sort().forEach((id, i) => laneOffsets.set(id, i - (list.length - 1) / 2));
+  }
+  const paths = relations.flatMap(relation => {
+    const source = groups.get(relation.sourceSubgraphId), target = groups.get(relation.targetSubgraphId);
+    if (!source || !target) return [];
+    const { from, to, fromSide, toSide } = ports(source.rect, target.rect);
+    const lane = laneOffsets.get(relation.id)!;
+    const route = makeEdgeRoute(from, to, fromSide, toSide, lane, 1, relation.sourceSubgraphId < relation.targetSubgraphId);
+    const title = source.name + (relation.directed ? ' → ' : ' — ') + target.name + ' · ' + relation.relationCount + ' 条关系'
+      + (relation.summary ? ' · ' + relation.summary : '');
+    return [{ relation, route, from, to, curve: prepareRelationCurve(route.segments[0]), title }];
+  });
+  return { rootRect, paths };
+}
+
+export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, relations, endpointPaths, renderedEdges, selectedId, neighborhoodFocus, zoom, light, activeInk, visibleArea, occlusions, panning, hoveredId, related, onHover, onExpand, onOpen, onShiftFocus, onToggle }: Props) {
   const gradientPrefix = useId().replace(/:/g, '');
   const appearance = useGraphAppearance();
   const [focusedId, setFocusedId] = useState<string | null>(null);
-  const { rootRect, paths } = useMemo(() => {
-    const rootRect = { x: bounds.x - 26, y: bounds.y - 34, width: bounds.width + 52, height: bounds.height + 60 };
-    const groups = new Map(blocks.filter(b => b.kind !== 'node').map(b => [b.id, { rect: b.rect, name: b.name }]));
-    groups.set(rootId, { rect: rootRect, name: rootName });
-    const lanes = new Map<string, string[]>();
-    const keyOf = (r: SubgraphRelation) => JSON.stringify([r.sourceSubgraphId,r.targetSubgraphId].sort());
-    for (const r of relations) {
-      const key = keyOf(r), list = lanes.get(key);
-      if (list) list.push(r.id); else lanes.set(key,[r.id]);
-    }
-    const laneOffsets = new Map<string, number>();
-    for (const list of lanes.values()) {
-      list.sort().forEach((id, i) => laneOffsets.set(id, i - (list.length - 1) / 2));
-    }
-    const paths = relations.flatMap(relation => {
-      const source = groups.get(relation.sourceSubgraphId), target = groups.get(relation.targetSubgraphId);
-      if (!source || !target) return [];
-      const { from,to,fromSide,toSide } = ports(source.rect,target.rect);
-      const lane = laneOffsets.get(relation.id)!;
-      const route = makeEdgeRoute(from,to,fromSide,toSide,lane,1,relation.sourceSubgraphId < relation.targetSubgraphId);
-      const title = source.name + (relation.directed ? ' → ' : ' — ') + target.name + ' · ' + relation.relationCount + ' 条关系'
-        + (relation.summary ? ' · ' + relation.summary : '');
-      return [{ relation, route, from, to, curve: prepareRelationCurve(route.segments[0]), title }];
-    });
-    return { rootRect, paths };
-  }, [blocks, rootId, rootName, bounds, relations]);
+  const { rootRect, paths } = useMemo(
+    () => buildPlanarRelationRoutes(blocks, rootId, rootName, bounds, relations),
+    [blocks, rootId, rootName, bounds, relations],
+  );
   const nodes = useMemo(() => new RectangleIndex(blocks.filter(b => b.kind === 'node').map(b => b.rect)), [blocks]);
+  const lastLabelsRef = useRef<{ paths: typeof paths; zoom: number; labels: Array<{ width: number; position: ReturnType<typeof relationLabel> }> } | null>(null);
   const labels = useMemo(() => {
+    // During continuous 2D panning, world-space relation counts already track smoothly
+    // with the CSS transform; skip expensive per-pixel Bezier obstacle queries until settle.
+    if (panning && lastLabelsRef.current && lastLabelsRef.current.paths === paths && lastLabelsRef.current.zoom === zoom) {
+      return lastLabelsRef.current.labels;
+    }
     const counts = new RectangleIndex();
-    return paths.map(({ relation, curve }) => {
+    const computed = paths.map(({ relation, curve }) => {
       const width = Math.max(18, String(relation.relationCount).length * 7 + 8);
       const w = width / zoom, h = 16 / zoom;
       let position = relationLabel(curve, visibleArea, occlusions, w, h);
@@ -111,7 +130,9 @@ export function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, rela
       }
       return { width, position };
     });
-  }, [paths, nodes, visibleArea, occlusions, zoom]);
+    lastLabelsRef.current = { paths, zoom, labels: computed };
+    return computed;
+  }, [paths, nodes, visibleArea, occlusions, zoom, panning]);
   const rootInk = appearance(rootId, 'root', light).accent;
   const accent = light ? '#97500e' : '#f3c473';
   const includesRoot = relations.some(r => r.sourceSubgraphId === rootId || r.targetSubgraphId === rootId);
@@ -156,7 +177,11 @@ export function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, rela
       data-member-ids={JSON.stringify(r.memberEdgeIds)}
       role="button" tabIndex={0} aria-label={title}
       onPointerDown={e => e.stopPropagation()}
-      onClick={e => { e.stopPropagation(); onOpen(r.id,{ x:e.clientX,y:e.clientY },!e.ctrlKey && !e.metaKey); }}
+      onClick={e => {
+        e.stopPropagation();
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && onShiftFocus) { onShiftFocus(r.id); return; }
+        onOpen(r.id,{ x:e.clientX,y:e.clientY },!e.ctrlKey && !e.metaKey);
+      }}
       onDoubleClick={e => { e.stopPropagation(); onToggle(r.id); }}
       onContextMenu={e => { e.preventDefault(); e.stopPropagation(); onOpen(r.id,{ x:e.clientX,y:e.clientY },false); }}
       onKeyDown={e => {
@@ -191,4 +216,4 @@ export function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, rela
         ...labels.flatMap(({position,width}) => position ? [relationLabelBounds(position, width/zoom, 16/zoom)] : [])]} /> : null}
     {counts}
   </g>;
-}
+});

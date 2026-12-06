@@ -11,6 +11,9 @@ import { DEFAULT_PROVIDER } from '../domain';
 import { DEFAULT_CONTEXT_PRESET } from '../contextCapacity';
 import { capturePresentation } from './presentationLog';
 import { installContextStorage } from './storageV3';
+import { migrateStorageToV4 } from './storageMigrations';
+import { ColdSourceStore } from './coldStore';
+import type { CanvasSource } from '../sources';
 
 const collections = ['sessions', 'workspaces', 'inheritanceEdges', 'snapshots', 'tasks', 'messages', 'steps',
   'changes', 'reviewChanges', 'toolCalls', 'artifacts', 'contextManifests', 'events', 'presentationParts', 'userNotePages', 'userNoteDirectories', 'chatTurnBookmarks'] as const;
@@ -22,7 +25,7 @@ export const hash = (value: unknown) => createHash('sha256').update(typeof value
  *  written to disk, and the item bodies are the largest records in the database. */
 const MANIFEST_ITEM_TEXT_LIMIT = 600;
 export function storableManifest(manifest: ContextManifest): ContextManifest {
-  const {stageDraft:_stage,...publicManifest}=manifest;
+  const {stageDraft:_stage,prefixEntryEnds:_ends,...publicManifest}=manifest;
   return { ...publicManifest, messages: [],
     items: manifest.items.map(item => {
       let text = item.text;
@@ -38,16 +41,19 @@ export function storableManifest(manifest: ContextManifest): ContextManifest {
     }) };
 }
 export function emptyState(): AppSnapshot {
-  return { schemaVersion: 3, canvasVersionProtocol:{version:1},graph: null, graphRevision: 0, canvasGraphReferences: {}, sessionReferences: {}, sessions: [], workspaces: [], inheritanceEdges: [], snapshots: [],
-    tasks: [], messages: [], steps: [], changes: [], reviewChanges: [], toolCalls: [], artifacts: [], contextManifests: [], events: [], presentationParts: [], userNotePages: [], userNoteDirectories: [], chatTurnBookmarks: [],
+  return { schemaVersion: 4, publicRevision: 0, canvasVersionProtocol:{version:1},graph: null, graphRevision: 0, canvasGraphReferences: {}, sessionReferences: {}, sessions: [], workspaces: [], inheritanceEdges: [], snapshots: [],
+    tasks: [], messages: [], steps: [], changes: [], reviewChanges: [], toolCalls: [], artifacts: [], canvasSources: [], contextManifests: [], events: [], presentationParts: [], userNotePages: [], userNoteDirectories: [], chatTurnBookmarks: [],
     provider: { ...DEFAULT_PROVIDER }, soundSettings: { ...DEFAULT_SOUND_SETTINGS }, personalizationSettings: { ...DEFAULT_PERSONALIZATION }, credentialConfigured: false, setupCompleted: false, lastSeq: 0 };
 }
 
 /** What one committed transaction changed: the UI applies this instead of a whole new snapshot. */
 export interface RepositoryUpdate {
   lastSeq: number;
+  publicRevision: number;
   records: Array<{ collection: typeof collections[number]; id: string; record?: unknown }>;
   meta: Record<string, unknown>;
+  canvasSources?: CanvasSource[];
+  resyncRequired?: boolean;
 }
 export interface Repository {
   subscribe(listener: (update: RepositoryUpdate) => void): () => void;
@@ -56,20 +62,51 @@ export function publicRecord(collection: string, record: unknown): unknown {
   // A missing record is a deletion marker. Preserve it so JSON omits the body
   // and the renderer removes the row instead of trying to redact its fields.
   if (record === undefined) return undefined;
-  if(collection==='artifacts'){const a=record as import('../domain').Artifact;return {...a,chunkCount:a.chunks.length,chunks:[]};}
-  if(collection==='snapshots'){const copy=structuredClone(record) as import('../domain').MemorySnapshot;copy.artifacts=copy.artifacts?.map(a=>({...a,chunkCount:a.chunks.length,chunks:[]}));return copy;}
-  if (collection === 'workspaces') { const copy=structuredClone(record) as Record<string,unknown>; delete copy.promptFork; delete copy.readRetention; delete copy.minimalWebReads; delete copy.frozenReads; const stage=copy.contextStage as Record<string,unknown>|undefined; if(stage){delete stage.entries;delete stage.lastRequest;delete stage.frozenReadDrafts;} return copy; }
-  if (collection !== 'tasks' && collection !== 'contextManifests') return record;
-  const copy = structuredClone(record) as Record<string, unknown>;
-  if (collection === 'tasks') { delete copy.responseReadHashes; const checkpoint = copy.checkpoint as { protocol?: unknown } | undefined; if (checkpoint) checkpoint.protocol = []; }
-  return copy;
+  if (collection === 'contextManifests') return undefined;
+  if (collection === 'artifacts') {
+    const { chunks, ...rest } = record as import('../domain').Artifact;
+    return { ...structuredClone(rest), chunkCount: chunks.length || rest.chunkCount || 0, chunks: [] };
+  }
+  if (collection === 'snapshots') {
+    const snap = record as import('../domain').MemorySnapshot;
+    const { artifacts, ...rest } = snap;
+    return {
+      ...structuredClone(rest),
+      ...(artifacts ? { artifacts: artifacts.map(a => publicRecord('artifacts', a) as import('../domain').Artifact) } : {}),
+    };
+  }
+  if (collection === 'workspaces') {
+    const {
+      promptFork: _pf, readRetention: _rr, minimalWebReads: _mw, frozenReads: _fr, observations: _obs,
+      contextStage, ...rest
+    } = record as Record<string, unknown>;
+    const copy = structuredClone(rest);
+    if (contextStage && typeof contextStage === 'object') {
+      const { entries: _e, lastRequest: _lr, frozenReadDrafts: _fd, ...stageRest } = contextStage as Record<string, unknown>;
+      copy.contextStage = { ...structuredClone(stageRest), entries: [] };
+    }
+    return copy;
+  }
+  if (collection === 'tasks') {
+    const { responseReadHashes: _rrh, readHashes: _rh, nodeReadEvidence: _nre, checkpoint, ...rest } = record as Record<string, unknown>;
+    const copy = structuredClone(rest);
+    if (checkpoint && typeof checkpoint === 'object') {
+      const { protocol: _p, ...cpRest } = checkpoint as Record<string, unknown>;
+      copy.checkpoint = { ...structuredClone(cpRest), protocol: [] };
+    }
+    return copy;
+  }
+  return structuredClone(record);
 }
 /** Graph data, receipts, checkpoints and events share one SQLite commit boundary. */
 export class Repository {
   readonly db: DatabaseSync;
+  readonly cold: ColdSourceStore;
   state: AppSnapshot;
+  publicRevision = 0;
   private listeners = new Set<(update: RepositoryUpdate) => void>();
   private inTransaction = false;
+  private coldMutated = false;
   private stored = new Map<string, string>();
   credential = '';
   /** Private host-only connection; excluded from state, exports, and event payloads. */
@@ -100,7 +137,11 @@ export class Repository {
       this.db.prepare("INSERT INTO metadata(key,body) VALUES('runtime_owner',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify({ pid: process.pid, token: this.ownerToken }));
       this.db.exec('COMMIT');
     } catch (cause) { try { this.db.exec('ROLLBACK'); } catch { /* Claim may not have begun. */ } this.db.close(); throw cause; }
-    try { installContextStorage(this.db, path, options.artifactDirectory); } catch (cause) {
+    try {
+      installContextStorage(this.db, path, options.artifactDirectory);
+      migrateStorageToV4(this.db, path, options.artifactDirectory);
+      this.cold = new ColdSourceStore(this.db);
+    } catch (cause) {
       this.db.prepare("DELETE FROM metadata WHERE key='runtime_owner' AND json_extract(body,'$.token')=?").run(this.ownerToken);this.db.close();throw cause;
     }
     this.state = emptyState();
@@ -108,6 +149,7 @@ export class Repository {
       const key = String(row.key); this.stored.set(`meta:${key}`, String(row.body));
       if (['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'directoryVersions', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'].includes(key)) (this.state as unknown as Record<string, unknown>)[key] = JSON.parse(String(row.body));
     }
+    this.state.schemaVersion = 4;
     this.state.personalizationSettings = normalizePersonalizationSettings(this.state.personalizationSettings);
     // Existing configured profiles retain their setup; a former empty default receives DeepSeek defaults.
     if (!this.stored.has('meta:setupCompleted')) {
@@ -129,17 +171,42 @@ export class Repository {
     }
   }
   subscribe(listener: (update: RepositoryUpdate) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  markColdMutation() {
+    if (this.inTransaction) { this.coldMutated = true; return; }
+    this.publicRevision++;
+    const update: RepositoryUpdate = {
+      lastSeq: this.state.lastSeq,
+      publicRevision: this.publicRevision,
+      records: [],
+      meta: {},
+      canvasSources: this.cold.listCanvasSources(),
+    };
+    for (const listener of this.listeners) { try { listener(update); } catch { /* UI reconnects from durable seq. */ } }
+  }
   transaction<T>(action: (state: AppSnapshot) => T): T {
-    if (this.inTransaction) return action(this.state);
+    if (this.inTransaction) {
+      const nested = action(this.state);
+      if (nested && (typeof nested === 'object' || typeof nested === 'function') && typeof (nested as unknown as PromiseLike<unknown>).then === 'function') {
+        throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
+      }
+      return nested;
+    }
     const before = structuredClone(this.state);
     bindSubgraphVersions(before.graph, before.directoryVersions);
     const priorStored = new Map(this.stored);
     const written = new Map<string, { collection: typeof collections[number]; id: string; record?: unknown }>();
     const meta = new Map<string, unknown>();
     this.inTransaction = true;
+    this.coldMutated = false;
+    let committed = false;
+    let result!: T;
+    let coldChanged = false;
     try {
       this.db.exec('BEGIN IMMEDIATE');
-      const result = action(this.state);
+      result = action(this.state);
+      if (result && (typeof result === 'object' || typeof result === 'function') && typeof (result as unknown as PromiseLike<unknown>).then === 'function') {
+        throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
+      }
       updateDirectoryVersions(before,this.state);
       capturePresentation(before,this.state);
       const putMeta = this.db.prepare('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
@@ -170,16 +237,44 @@ export class Repository {
         }
       }
       this.db.exec('COMMIT');
+      committed = true;
+      coldChanged = this.coldMutated;
+      this.coldMutated = false;
       this.inTransaction = false;
-      // Notifications never precede the durable commit, and listener failure cannot undo it.
-      const update: RepositoryUpdate = { lastSeq: this.state.lastSeq, records: [...written.values()], meta: Object.fromEntries(meta) };
-      for (const listener of this.listeners) { try { listener(update); } catch { /* UI reconnects from durable seq. */ } }
-      return result;
     } catch (cause) {
-      try { this.db.exec('ROLLBACK'); } catch { /* BEGIN may have failed. */ }
-      this.state = before; bindSubgraphVersions(this.state.graph, this.state.directoryVersions);
-      this.stored = priorStored; this.inTransaction = false; throw cause;
+      if (!committed) {
+        try { this.db.exec('ROLLBACK'); } catch { /* BEGIN may have failed. */ }
+        this.state = before; bindSubgraphVersions(this.state.graph, this.state.directoryVersions);
+        this.stored = priorStored; this.coldMutated = false; this.inTransaction = false;
+        throw cause;
+      }
     }
+    // Post-commit publication runs strictly outside the rollback boundary so any projection or
+    // cold-store read error can NEVER undo durable SQLite COMMIT or revert in-memory state.
+    try {
+      const publicRecords = [...written.values()]
+        .filter(r => r.collection !== 'contextManifests')
+        .map(r => ({
+          collection: r.collection,
+          id: r.id,
+          ...(r.record === undefined ? {} : { record: publicRecord(r.collection, r.record) }),
+        }));
+      const detachedMeta = structuredClone(Object.fromEntries(meta));
+      if (publicRecords.length || meta.size || coldChanged) this.publicRevision++;
+      const update: RepositoryUpdate = {
+        lastSeq: this.state.lastSeq,
+        publicRevision: this.publicRevision,
+        records: publicRecords,
+        meta: detachedMeta,
+        ...(coldChanged ? { canvasSources: this.cold.listCanvasSources() } : {}),
+      };
+      for (const listener of this.listeners) { try { listener(update); } catch { /* UI reconnects from durable seq. */ } }
+    } catch {
+      this.publicRevision++;
+      const fallback: RepositoryUpdate = { lastSeq: this.state.lastSeq, publicRevision: this.publicRevision, records: [], meta: {}, resyncRequired: true };
+      for (const listener of this.listeners) { try { listener(fallback); } catch { /* ignore */ } }
+    }
+    return result;
   }
   event(workspaceId: string, type: string, payload: Record<string, unknown> = {}, taskId?: string, stepId?: string): WorkspaceEvent {
     if (!this.inTransaction) throw new Error('Events must be appended inside the state transaction');
@@ -187,12 +282,25 @@ export class Repository {
     const event = { id: id('event:'), seq, globalSeq: ++this.state.lastSeq, workspaceId, taskId, stepId, type, payload, createdAt: now() };
     this.state.events.push(event); return event;
   }
-  publicSnapshot(includeArtifactBodies=false): AppSnapshot {
-    const state = structuredClone(this.state); state.credentialConfigured = Boolean(this.credential);
-    for (const task of state.tasks) { if (task.checkpoint) task.checkpoint.protocol = []; }
-    for (const manifest of state.contextManifests) for (const message of manifest.messages) { delete message.responseItems; delete message.reasoningContent; }
-    for(const w of state.workspaces) {delete w.promptFork;delete w.readRetention;delete w.minimalWebReads;delete w.frozenReads; if(w.contextStage){w.contextStage.entries=[];delete w.contextStage.lastRequest;delete w.contextStage.frozenReadDrafts;}}
-    if(!includeArtifactBodies){state.artifacts=state.artifacts.map(a=>publicRecord('artifacts',a) as import('../domain').Artifact);state.snapshots=state.snapshots.map(s=>publicRecord('snapshots',s) as import('../domain').MemorySnapshot);}
+  publicSnapshot(includeArtifactBodies = false): AppSnapshot {
+    // Project heavy server-only fields out BEFORE cloning so startup never clones
+    // megabytes of contextManifests, frozenReads, observations, or read hashes.
+    const { contextManifests: _cm, workspaces, tasks, artifacts, snapshots, ...rest } = this.state;
+    const state = {
+      ...structuredClone(rest),
+      publicRevision: this.publicRevision,
+      canvasSources: this.cold.listCanvasSources(),
+      contextManifests: [],
+      workspaces: workspaces.map(w => publicRecord('workspaces', w) as AppSnapshot['workspaces'][number]),
+      tasks: tasks.map(t => publicRecord('tasks', t) as AppSnapshot['tasks'][number]),
+      artifacts: includeArtifactBodies
+        ? structuredClone(artifacts)
+        : artifacts.map(a => publicRecord('artifacts', a) as import('../domain').Artifact),
+      snapshots: includeArtifactBodies
+        ? structuredClone(snapshots)
+        : snapshots.map(s => publicRecord('snapshots', s) as import('../domain').MemorySnapshot),
+      credentialConfigured: Boolean(this.credential),
+    } as AppSnapshot;
     return state;
   }
   close() {

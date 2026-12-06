@@ -1,7 +1,10 @@
 /** Host metadata, never sent as an extra provider function-schema field. */
 export type ToolContextKind = 'read_data' | 'other';
 export const TOOL_CONTEXT_KINDS: Readonly<Record<string, ToolContextKind>> = Object.freeze({
-  context_read_task_attachments: 'read_data', workspace_view_artifact: 'read_data',
+  context_read_task_attachments: 'read_data', workspace_view_artifact: 'read_data', workspace_read_work_note: 'read_data',
+  workspace_list_sources: 'read_data', workspace_inspect_source: 'read_data', workspace_search_sources: 'read_data',
+  workspace_read_source: 'read_data', workspace_view_source: 'read_data', workspace_query_table: 'read_data',
+  context_search_history: 'read_data',
   web_search: 'read_data', web_fetch: 'read_data',
   graph_read: 'read_data', graph_read_directory: 'read_data', graph_read_subgraph: 'read_data',
   graph_read_node_content: 'read_data', graph_read_directory_content: 'read_data',

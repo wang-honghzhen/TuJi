@@ -36,19 +36,19 @@ import { rememberCanvasRead } from './canvasReadEvidence';
 import { historyRecordDirectory } from './historyRecordDirectory';
 
 const visible=summaryReadScope;
-export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecord,args:Record<string,unknown>):Record<string,unknown> {
+export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecord,args:Record<string,unknown>,cold?:import('./coldStore').ColdSourceStore):Record<string,unknown> {
   state=inheritedReadScope(state,task);
   const w=state.workspaces.find(w=>w.id===task.workspaceId)!;
-  if(ATTACHMENT_TOOLS.has(call.name)||call.name==='context_read_pages'&&w.frozenReads?.some(r=>r.id===args.pointerId&&r.attachmentRead))return attachmentRead(state,task,call,args);
+  if(ATTACHMENT_TOOLS.has(call.name)||call.name==='context_read_pages'&&w.frozenReads?.some(r=>r.id===args.pointerId&&r.attachmentRead))return attachmentRead(state,task,call,args,undefined,cold);
   if(['context_read_children','context_read_summary_tree'].includes(call.name)&&typeof args.summaryId==='string'){
     const file=authorizedAttachments(state,task).find(f=>`attachment:${f.ref.id}:${f.ref.version}`===args.summaryId
       ||summaryArchive(state,task).some(s=>s.id===args.summaryId&&s.semanticType==='artifact'&&s.artifactId===f.ref.id&&s.artifactVersion===f.ref.version));
     if(file){
-      if(args.summaryId===`attachment:${file.ref.id}:${file.ref.version}`)return attachmentRead(state,task,call,{artifactId:file.ref.id,version:file.ref.version,budget:args.budget});
+      if(args.summaryId===`attachment:${file.ref.id}:${file.ref.version}`)return attachmentRead(state,task,call,{artifactId:file.ref.id,version:file.ref.version,budget:args.budget},undefined,cold);
       return {status:'ok',bodyOmitted:true,instruction:'附件摘要已停用，请从原文件读取',readWith:file.entry.readWith,viewWith:file.entry.viewWith};
     }
   }
-  if(TASK_ARCHIVE_TOOLS.has(call.name)||call.name==='context_read_pages'&&w.frozenReads?.some(r=>r.id===args.pointerId&&r.kind==='task_archive'))return directTaskArchiveRead(state,task,call,args);
+  if(TASK_ARCHIVE_TOOLS.has(call.name)||call.name==='context_read_pages'&&w.frozenReads?.some(r=>r.id===args.pointerId&&r.kind==='task_archive'))return directTaskArchiveRead(state,task,call,args,cold);
   if(call.name==='context_read_summary_tree')return readSummaryTree(state,task,call,args,(read,result)=>
     recordUse(state,task,call,read.observation.refs,read.targetVersions!,[],read.sources,result));
   if(call.name==='context_read_children'&&Array.isArray(args.requests)){
@@ -115,7 +115,9 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
     }
     if(read.kind==='artifact')requireValue(read.sources.filter(s=>s.kind==='artifact').every(s=>effectiveArtifacts(state,task).some(f=>f.ref.id===s.id&&f.ref.version===s.version&&f.artifact)),'附件来源已撤销或原版本不可用','OUT_OF_SCOPE');
     const notebook=notebookWorkspace(state,state.sessions.find(s=>s.id===task.sessionId));
-    const note=read.noteBinding&&notebook?.id===read.noteBinding.notebookId?notebook.workNotes.find(n=>n.id===read.noteBinding!.noteId):undefined;
+    const note=read.noteBinding&&notebook?.id===read.noteBinding.notebookId
+      ?(notebook.workNotes.find(n=>n.id===read.noteBinding!.noteId)??notebook.archivedWorkNotes?.find(n=>n.id===read.noteBinding!.noteId))
+      :undefined;
     if(read.kind==='note')requireValue(note,'笔记已删除或来源已撤销','OUT_OF_SCOPE');
     if(read.kind==='graph_read_design_references')assertDesignQuery(state,task);
     const graph=read.kind.startsWith('graph_');
@@ -190,13 +192,45 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
     }
     return result;
   }
+  if(call.name==='workspace_read_work_note'){
+    const notebook=notebookWorkspace(state,state.sessions.find(s=>s.id===task.sessionId));
+    const noteId=String(args.noteId??'');
+    const liveNote=notebook?.workNotes.find(n=>n.id===noteId);
+    const archivedNote=!liveNote?notebook?.archivedWorkNotes?.find(n=>n.id===noteId):undefined;
+    const note=liveNote??archivedNote;
+    requireValue(note,'会话笔记不存在或不在当前绑定笔记本范围','OUT_OF_SCOPE');
+    const limits=directReadBudgets(state,task,call,args.budget),budget=limits.availableTokens;
+    if(budget<256)return readCapacityReceipt(call,args,budget,256,{limits,minimumOnly:true});
+    const pointerId=`read:${randomUUID()}`;
+    const resultCoverage=readCoverage('note');
+    const sources:SourceRef[]=[{kind:'note',id:note.id,version:note.version,...(archivedNote?{tracking:'historical' as const}:{})}];
+    const contents=[{...notePayload(note),...(archivedNote?{archived:true,archivedAt:archivedNote.archivedAt}:{}),start:0,end:note.text.length}];
+    const frame=(data:Record<string,unknown>,page:number,totalPages:number)=>({status:'ok',noteId:note.id,pointerId,page,totalPages,hasMorePages:page<totalPages,isLastPage:page===totalPages,data,sources,coverage:pageCoverage(resultCoverage,totalPages),...(page<totalPages?{nextCursor:{pointerId,page:page+1}}:{})});
+    let pageBudget=Math.floor(Math.min(AUTO_CONTEXT.pageTokens,budget-180)),pages:Record<string,unknown>[]=[];
+    while(pageBudget>=128){
+      pages=resultPages(structuredClone({items:contents}),pageBudget);
+      if(pages.every((p,i)=>estimateTokens(JSON.stringify(frame(p,i+1,pages.length)))+16<=budget))break;
+      pageBudget=Math.floor(pageBudget*.75);
+    }
+    if(pageBudget<128)return readCapacityReceipt(call,args,budget,undefined,{limits});
+    const observation:Observation={id:`observation:${randomUUID()}`,taskId:task.id,canvasId:task.canvasId,directories:{},paths:{},refs:[note.id],completeDirectories:[],sources};
+    const read:FrozenRead={id:pointerId,taskId:task.id,callId:call.id,canvasId:task.canvasId,kind:'note',readFormatVersion:READ_FORMAT_VERSION,coverage:resultCoverage,
+      pages,pageSources:pages.map(()=>sources),pageCoverage:pages.map(()=>[]),targetVersions:{},observation,createdAt:new Date().toISOString(),expiresAt:Date.now()+86400000,
+      sources,historyViewVersion:HISTORY_VIEW_VERSION,noteBinding:{notebookId:notebook!.id,noteId:note.id,version:note.version}};
+    checkFrozenStorage(w.frozenReads??[],[read]);
+    (w.frozenReads??=[]).push(read);
+    call.resultSources=sources;
+    rememberReadPage(call,pointerId,1);
+    rememberPageOrigin(call,read,1);
+    return frame(pages[0],1,pages.length);
+  }
   const v=visible(state,task);
   if(call.name==='context_view'){
     const operations=args.operations as Array<Record<string,unknown>>;
     return{status:'ok',results:operations.map(op=>{
       requireValue(op.action==='inspect'&&typeof op.summaryId==='string','仅支持按摘要入口检查；历史请使用已有读取入口','INVALID_ARGUMENT');
       const summary=v.archive.find(s=>s.id===op.summaryId&&v.allowed.has(s.id));
-      requireValue(summary,'摘要不在当前保留结构中','OUT_OF_SCOPE');return{...summaryProjection(state,task,summary),children:summary.children.length,readWith:'context_read_children'};
+      requireValue(summary,'摘要不在当前保留结构中','OUT_OF_SCOPE');return{...summaryProjection(state,task,summary),children:summary.children.length};
     })};
   }
   const id=String(args.summaryId),summary=v.archive.find(s=>s.id===id);
@@ -218,14 +252,16 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
     kind='note';contents=[{...notePayload(note),start:0,end:note.text.length}];
     sources=[{kind:'note',id:note.id,version:note.version}];
   }else if(summary){
-    const permittedArtifact=summary.semanticType==='artifact'&&effectiveArtifacts(state,task).some(f=>f.artifact&&validArtifactSummary(summary,f.artifact,v.archive));
+    const permittedArtifact=summary.semanticType==='artifact'&&effectiveArtifacts(state,task).some(f=>f.artifact&&validArtifactSummary(summary,f.artifact,v.archive,cold));
     requireValue(v.allowed.has(id)||permittedArtifact,'摘要不在当前合法保留结构中','OUT_OF_SCOPE');
     coverage=summary.coverage;sources=summary.sourceRefs;
     if(summary.semanticType==='artifact')kind='artifact';
     if(summary.children.length)contents=summary.children.map(child=>{const s=v.archive.find(s=>s.id===child);requireValue(s,'子摘要版本不可用','STALE_SUMMARY');return summaryProjection(state,task,s);});
     else if(summary.semanticType==='artifact'){
       kind='artifact';const a=effectiveArtifacts(state,task).find(f=>f.ref.id===summary.artifactId&&f.ref.version===summary.artifactVersion)?.artifact;
-      requireValue(a,'附件原版本不可用','NOT_FOUND');contents=summary.coverage.map(c=>{const chunk=a.chunks.find(ch=>ch.id===c.recordId);requireValue(chunk,'原文范围不可用','NOT_FOUND');return{artifactId:a.id,version:a.version,start:chunk.start+c.start,end:chunk.start+c.end,content:chunk.text.slice(c.start,c.end)};});
+      requireValue(a,'附件原版本不可用','NOT_FOUND');
+      const chunks=cold?cold.getChunksByArtifact(a):a.chunks;
+      contents=summary.coverage.map(c=>{const chunk=chunks.find(ch=>ch.id===c.recordId);requireValue(chunk,'原文范围不可用','NOT_FOUND');return{artifactId:a.id,version:a.version,start:chunk.start+c.start,end:chunk.start+c.end,content:chunk.text.slice(c.start,c.end)};});
     }else contents=summary.coverage.map(c=>{const r=v.records.find(r=>r.id===c.recordId&&r.version===c.version);requireValue(r,'历史来源不可用','NOT_FOUND');return recordBody(r,c.start,c.end);});
   }else{
     const raw=v.records.find(r=>r.id===id);
@@ -236,8 +272,9 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
     }else{
     const artifact=effectiveArtifacts(state,task).find(f=>`attachment:${f.ref.id}:${f.ref.version}`===id)?.artifact;
     requireValue(artifact,'读取入口不存在或不在当前范围','OUT_OF_SCOPE');kind='artifact';
-    const summaries=v.archive.filter(s=>validArtifactSummary(s,artifact,v.archive)),children=new Set(summaries.flatMap(s=>s.children));
-    contents=summaries.length?summaries.filter(s=>!children.has(s.id)).map(s=>summaryProjection(state,task,s)):artifact.chunks.map(c=>({artifactId:artifact.id,version:artifact.version,start:c.start,end:c.end,content:c.text}));
+    const summaries=v.archive.filter(s=>validArtifactSummary(s,artifact,v.archive,cold)),children=new Set(summaries.flatMap(s=>s.children));
+    const artChunks=cold?cold.getChunksByArtifact(artifact):artifact.chunks;
+    contents=summaries.length?summaries.filter(s=>!children.has(s.id)).map(s=>summaryProjection(state,task,s)):artChunks.map(c=>({artifactId:artifact.id,version:artifact.version,start:c.start,end:c.end,content:c.text}));
     sources=[{kind:'artifact',id:artifact.id,version:artifact.version}];
     }
   }
@@ -286,7 +323,7 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
     if(p){
       // Add navigation after packing: repeating a raw record ID inside readWith
       // must not turn an otherwise readable text row into serialized JSON chunks.
-      row.readWith={tool:'context_read_children',arguments:{summaryId:p.recordId}};
+      row.readWith={tool:'context_restore_records',arguments:{recordIds:[p.recordId]}};
       row.recordEnd=row.end===p.recordLength;
     }
     // Large application metadata can already require lossless JSON fragments.
@@ -297,7 +334,7 @@ export function directContextRead(state:AppSnapshot,task:Task,call:ToolCallRecor
       const source=contents[fragment.path[1] as number] as Record<string,unknown>|undefined;
       const projection=source&&projections.find(p=>p.recordId===source.recordId&&p.start===source.start);
       if(projection){
-        row.readWith={tool:'context_read_children',arguments:{summaryId:projection.recordId}};
+        row.readWith={tool:'context_restore_records',arguments:{recordIds:[projection.recordId]}};
         row.recordEnd=typeof fragment.offset==='number'&&fragment.offset+row.serializedResult.length===fragment.totalLength
           &&projection.view.sourceRange(0,projection.view.text.length).end===projection.recordLength;
       }

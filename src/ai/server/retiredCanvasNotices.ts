@@ -13,7 +13,6 @@ const legacyEntry = (entry: LegacyRow) => !!entry.userCanvasEdit || entry.contex
 
 /** Remove application-owned notice records, never search/replace ordinary authored prose. */
 export function purgeRetiredCanvasNotices(state: AppSnapshot): boolean {
-  const before = JSON.stringify(state);
   const workspaces = state.workspaces as LegacyRow[], snapshots = state.snapshots as LegacyRow[];
   const containers = [...workspaces, ...snapshots], retired = new Set<string>();
   const discover = (value: unknown, recordId?: string): void => {
@@ -93,6 +92,7 @@ export function purgeRetiredCanvasNotices(state: AppSnapshot): boolean {
   } while (expanded);
   const hasLegacy = retired.size > 0 || workspaces.some(w => w.canvasEdits || w.contextStage?.canvasEditBatch || w.promptFork?.stage?.canvasEditBatch);
   if (!hasLegacy) return false;
+  const before = JSON.stringify(state);
 
   for (const call of calls) if (changedCalls.has(call.id)) {
     const data = parsed(call.result ?? '');
@@ -155,8 +155,14 @@ export function purgeRetiredCanvasNotices(state: AppSnapshot): boolean {
 
 /** Back up committed application data before the single atomic upgrade transaction. */
 export function migrateRetiredCanvasNotices(repo: Repository): void {
+  const marker = repo.db.prepare("SELECT body FROM metadata WHERE key='retiredCanvasNoticesVersion'").get();
+  if (marker && String(marker.body) === '1') return;
   const candidate = structuredClone(repo.state);
-  if (!purgeRetiredCanvasNotices(candidate)) return;
+  const changed = purgeRetiredCanvasNotices(candidate);
+  if (!changed) {
+    repo.db.prepare("INSERT INTO metadata(key,body) VALUES('retiredCanvasNoticesVersion','1') ON CONFLICT(key) DO UPDATE SET body=excluded.body").run();
+    return;
+  }
   if (repo.location !== ':memory:') {
     const directory = path.join(path.dirname(path.resolve(repo.location)), 'migration-backups');
     mkdirSync(directory, { recursive: true });
@@ -169,4 +175,5 @@ export function migrateRetiredCanvasNotices(repo: Repository): void {
     }
   }
   repo.transaction(state => Object.assign(state, candidate));
+  repo.db.prepare("INSERT INTO metadata(key,body) VALUES('retiredCanvasNoticesVersion','1') ON CONFLICT(key) DO UPDATE SET body=excluded.body").run();
 }

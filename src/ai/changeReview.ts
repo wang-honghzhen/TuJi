@@ -79,17 +79,18 @@ export function reviewFence(state: AppSnapshot, task: Task): string {
   return JSON.stringify(relevantReviewDecisions(state, task.canvasId, task.id).filter(d => d.action === 'revert').map(d => [d.id, d.revision]));
 }
 /** Convert UI hits into public selections without allowing a partial new group. */
-export function reviewSelection(state: AppSnapshot, unitIds: string[]) {
+export function reviewSelection(state: Pick<AppSnapshot, 'changes' | 'reviewChanges'>, unitIds: string[]) {
   const ids = new Set(unitIds), entries = reviewEntries(state).filter(e => ids.has(e.unit.id));
   return { groupIds: [...new Set(entries.flatMap(e => e.change.review?.policy === 'group' && e.change.review.groupId ? [e.change.review.groupId] : []))],
     unitIds: entries.filter(e => e.change.review?.policy !== 'group').map(e => e.unit.id) };
 }
-export function expandReviewSelection(state: AppSnapshot, unitIds: string[]): string[] {
+export function expandReviewSelection(state: Pick<AppSnapshot, 'changes' | 'reviewChanges'>, unitIds: string[]): string[] {
+  if (!unitIds.length) return [];
   const selection = reviewSelection(state, unitIds), groups = new Set(selection.groupIds);
   return reviewEntries(state).filter(e => e.unit.state === 'pending' && (selection.unitIds.includes(e.unit.id)
     || !!e.change.review?.groupId && groups.has(e.change.review.groupId))).map(e => e.unit.id);
 }
-export function reviewDecisionCount(state: AppSnapshot, unitIds: string[]): number {
+export function reviewDecisionCount(state: Pick<AppSnapshot, 'changes' | 'reviewChanges'>, unitIds: string[]): number {
   const selection=reviewSelection(state,unitIds);return selection.groupIds.length+selection.unitIds.length;
 }
 export function reviewUiVersion(state: AppSnapshot | null | undefined, canvasId: string, ids: string[]): string {

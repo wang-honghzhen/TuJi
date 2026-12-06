@@ -32,7 +32,15 @@ else {
   const shutdown = async () => {
     if (shuttingDown) return; shuttingDown = true;
     try { await companion?.beforeQuit(); }
-    catch (error) { shuttingDown = false; console.error('图记退出前保存失败', error); dialog.showErrorBox('请先保存编辑内容', String(error?.message ?? error)); return; }
+    catch (error) {
+      shuttingDown = false;
+      try { process.stdout.write('QIXUE_SHUTDOWN_CANCELLED\n'); } catch { /* ignore */ }
+      console.error('图记退出前保存失败', error);
+      dialog.showErrorBox('请先保存编辑内容', String(error?.message ?? error));
+      return;
+    }
+    // Notify parent launcher that renderer save barrier succeeded and backend drain has started.
+    try { process.stdout.write('QIXUE_SHUTDOWN_DRAINING\n'); } catch { /* ignore */ }
     host?.beginShutdown(); await vite?.close(); await host?.close();
     companion?.destroy();
     mayQuit = true; if (process.exitCode === 1) app.exit(1); else app.quit();
@@ -56,13 +64,15 @@ else {
     if (app.isPackaged && !process.env.QIXUE_OCR_DATA_DIR) process.env.QIXUE_OCR_DATA_DIR = path.join(process.resourcesPath, 'ocr');
     const runtimeDirectory = !app.isPackaged && process.env.TUJI_WORKSPACE_RUNTIME
       ? process.env.TUJI_WORKSPACE_RUNTIME : path.join(runtimeRoot, 'dist-ai');
+    const useVite = !app.isPackaged && Boolean(process.env.QIXUE_USE_VITE);
+    const viteModulePromise = useVite ? import('vite') : null;
     const runtimeModule = await import(pathToFileURL(path.join(runtimeDirectory, 'server.cjs')).href);
     const runtime = runtimeModule.default ?? runtimeModule;
     host = await runtime.startApplicationServer({ databasePath: path.join(directory, 'qixue.sqlite'),
       artifactDirectory: path.join(directory, 'artifacts'), credentialStorage, port: Number(process.env.QIXUE_PORT ?? 0),
-      ...(!app.isPackaged && process.env.QIXUE_USE_VITE ? {} : { distDirectory: path.join(projectRoot, 'dist') }) });
-    if (!app.isPackaged && process.env.QIXUE_USE_VITE) {
-      const { createServer } = await import('vite');
+      ...(useVite ? {} : { distDirectory: path.join(projectRoot, 'dist') }) });
+    if (useVite) {
+      const { createServer } = await viteModulePromise;
       vite = await createServer({ root: projectRoot, configFile: path.join(projectRoot, 'vite.config.ts'),
         server: { middlewareMode: true, host: '127.0.0.1', hmr: { server: host.server },
           ...(process.env.TUJI_WORKSPACE_RUNTIME ? {watch:{ignored:['**/docs/**','**/scripts/**','**/release/**']}} : {}) }, appType: 'spa' });
@@ -90,9 +100,11 @@ else {
     };
     secure(window);
     companion = createCompanion({ main: window, origin: host.url, preload: path.join(projectRoot, 'desktop', 'preload.cjs'),
-      icon: path.join(projectRoot, 'desktop', 'assets', 'app-icon.ico'), directory, secure, quit: shutdown });
+      icon: path.join(projectRoot, 'desktop', 'assets', 'app-icon.ico'), directory, secure, quit: shutdown,
+      onPrepareProgress: () => { if (shuttingDown) { try { process.stdout.write('QIXUE_SHUTDOWN_ALIVE\n'); } catch { /* ignore */ } } } });
+    window.once('ready-to-show', () => { if (!window.isDestroyed() && !window.isVisible()) { window.show(); window.focus(); } });
     await window.loadURL(host.url);
-    window.show(); window.focus();
+    if (!window.isDestroyed() && !window.isVisible()) { window.show(); window.focus(); }
   } catch (error) {
     console.error(`图记桌面启动失败：${error instanceof Error ? error.message : '未知错误'}`);
     process.exitCode = 1; await shutdown();

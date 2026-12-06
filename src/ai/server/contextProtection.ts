@@ -29,15 +29,38 @@ export function localCompletedGroupCount(state: AppSnapshot, task: Task): number
   const ids = new Set(state.tasks.filter(t => t.workspaceId === task.workspaceId).map(t => t.id));
   return completedContextGroups(state, task, ids).length;
 }
+function isUnexecutedRejectedRead(call: ToolCallRecord): boolean {
+  if (call.status !== 'rejected' || call.result === undefined) return false;
+  if (call.resultSources?.length || call.readPageOrigins?.length || call.readPageRefs?.length) return false;
+  try {
+    const parsed = JSON.parse(call.result) as Record<string, unknown>;
+    return parsed.status === 'rejected' && parsed.executed === false && parsed.data === undefined && parsed.results === undefined;
+  } catch { return false; }
+}
 export function contextProtection(state: AppSnapshot, task: Task, taskIds?: Set<string>, _includeBranches = true) {
   const resident=taskIds??new Set([...residentHistoryTurns(state,task.sessionId,task.id).map(t=>t.taskId),task.id]);
   const groups=completedContextGroups(state,task,resident);
   const recentSteps=new Set(groups.slice(-AUTO_CONTEXT.recentGroups).map(g=>g.id));
   const protectedSteps=new Set(recentSteps),protectedCalls=new Set<string>(),hardProtectedCalls=new Set<string>();
   const hardReasons:Record<string,string[]>={};
+  const workspace = state.workspaces.find(w => w.id === task.workspaceId)!;
+  const completedHistoricalTasks = new Set([
+    ...state.tasks.filter(t => t.id !== task.id && t.status === 'completed').map(t => t.id),
+    ...state.snapshots.filter(s => workspace.snapshotIds.includes(s.id) && !s.revoked)
+      .flatMap(s => s.sourceTaskStates ?? []).filter(t => t.id !== task.id && t.status === 'completed').map(t => t.id),
+  ]);
   const calls=allRetainedCalls(state).filter(call=>resident.has(call.taskId));
   const incompleteSteps=new Set(state.steps.filter(step=>resident.has(step.taskId)&&step.status!=='completed').map(step=>step.id));
-  for(const call of calls)if(call.presentedAt===undefined||call.result===undefined||!['completed','rejected'].includes(call.status))incompleteSteps.add(call.stepId);
+  for(const call of calls){
+    const settled = call.result !== undefined && ['completed', 'rejected'].includes(call.status);
+    // Settled terminal/non-data-read calls (e.g. task_finish) and unexecuted data-read calls
+    // rejected behind task_finish (`executed: false`, no returned body) on completed historical
+    // tasks never wait for a subsequent model turn to stamp presentedAt; keep any data-read
+    // call that actually executed or returned data strictly protected.
+    const needsDelivery = call.presentedAt === undefined
+      && !(completedHistoricalTasks.has(call.taskId) && settled && (!isDataRead(call.name) || isUnexecutedRejectedRead(call)));
+    if(!settled || needsDelivery)incompleteSteps.add(call.stepId);
+  }
   for(const call of calls){
     // A model step is indivisible, including delivery: a settled sibling cannot
     // be compacted while another result in the same group is still pending.

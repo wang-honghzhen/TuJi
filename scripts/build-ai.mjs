@@ -10,6 +10,12 @@ export async function buildAiRuntime(outputDirectory = path.join(projectRoot, 'd
     alias: { '@': path.join(projectRoot, 'src') }, external: ['electron', 'pdfjs-dist', 'pdfjs-dist/*', '@napi-rs/canvas', 'tesseract.js'] });
   await build({ absWorkingDir: projectRoot, entryPoints: ['src/ai/server/layoutWorker.ts'], outfile: path.join(outputDirectory, 'layout-worker.cjs'),
     bundle: true, platform: 'node', format: 'cjs', target: 'node24', alias: { '@': path.join(projectRoot, 'src') } });
+  await build({ absWorkingDir: projectRoot, entryPoints: ['src/ai/server/parseWorker.ts'], outfile: path.join(outputDirectory, 'parse-worker.cjs'),
+    bundle: true, platform: 'node', format: 'cjs', target: 'node24', sourcemap: true,
+    alias: { '@': path.join(projectRoot, 'src') }, external: ['electron', 'pdfjs-dist', 'pdfjs-dist/*', '@napi-rs/canvas', 'tesseract.js'] });
+  await build({ absWorkingDir: projectRoot, entryPoints: ['src/ai/server/tableQueryWorker.ts'], outfile: path.join(outputDirectory, 'table-query-worker.cjs'),
+    bundle: true, platform: 'node', format: 'cjs', target: 'node24', sourcemap: true,
+    alias: { '@': path.join(projectRoot, 'src') }, external: ['electron'] });
   return outfile;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

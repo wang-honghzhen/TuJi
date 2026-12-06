@@ -5,8 +5,10 @@ import type { ChangeSet, ChatMessage, Interaction, Task, ToolCallRecord } from '
 import { AiError, AiModal, useAction } from './common';
 import { webUrl } from '../webAccess';
 import { reviewedCallResult, reviewFooter } from '../changeReview';
-import { toolDescription } from '../toolDescriptions';
+import { toolDescription, type ToolDescriptionState } from '../toolDescriptions';
+import type { ConversationArtifacts } from './useConversationResources';
 import { AiAttachmentChip } from './AiAttachmentChip';
+import { AiSourcePreviewModal, type SourcePreviewTarget } from './AiSourcePreviewModal';
 import { AiTargetRefs } from './AiTargetRefs';
 
 /** Pretty-printed patch bodies are only built while a patch is actually open: rendering every
@@ -95,31 +97,49 @@ export function AiTaskActions({ task, allowRedo = true }: { task: Task; allowRed
   </>;
 }
 
-export function AiMessageView({ message, canvasId, sessionId, onNavigate, continuation=false }: { message: ChatMessage; canvasId: string; sessionId?: string; onNavigate?: (refs: string[]) => void; continuation?:boolean }) {
-  const setTargets = useAiStore((state) => state.setReplyTargetRefs);
-  const setView = useAiStore((state) => state.setView);
-  const snapshot=useAiStore(s=>s.snapshot);
-  const viewer=snapshot?.sessions.find(s=>s.id===sessionId)??snapshot?.sessions.find(s=>s.workspaceId===message.workspaceId);
-  const workspace=snapshot?.workspaces.find(w=>w.id===viewer?.workspaceId);
-  const available=[...snapshot?.artifacts.filter(a=>a.workspaceId===viewer?.workspaceId)??[],
-    ...snapshot?.snapshots.filter(m=>workspace?.snapshotIds.includes(m.id)&&!m.revoked).flatMap(m=>m.artifacts??[])??[]];
+export function AiMessageView({ message, canvasId, sessionId, artifactsById, onNavigate, continuation=false }: { message: ChatMessage; canvasId: string; sessionId?: string; artifactsById: ConversationArtifacts; onNavigate?: (refs: string[]) => void; continuation?:boolean }) {
+  const [previewTarget, setPreviewTarget] = useState<SourcePreviewTarget | null>(null);
   const attachments=message.role==='user'?(message.attachments??message.sourceRefs.filter(r=>r.kind==='artifact'&&r.start===undefined&&r.page===undefined)):[];
-  const navigate = () => { setTargets(canvasId, message.targetRefs); setView('canvas'); onNavigate?.(message.targetRefs); };
+  const navigate = () => {
+    const store = useAiStore.getState();
+    store.setReplyTargetRefs(canvasId, message.targetRefs); store.setView('canvas'); onNavigate?.(message.targetRefs);
+  };
   return <div className={`ai-message ai-message-${message.role}${continuation?' ai-message-continuation':''}`} data-ai-message-id={message.id} data-ai-message-phase={message.phase} data-ai-message-status={message.status}>
     {(!continuation||message.status!=='complete')&&<div className="ai-message-heading">{!continuation&&<span>{message.role === 'user' ? '你' : message.role === 'assistant' ? 'AI' : '提示'}</span>}{message.status === 'streaming' && <span role="status">正在生成…</span>}{message.status === 'incomplete' && <span>回复未完成</span>}</div>}
-    {message.role==='user'&&<AiTargetRefs refs={message.targetRefs} groups={message.targetGroups} canvasId={canvasId} names={message.targetNames} onLocate={refs=>{setView('canvas');useAiStore.getState().requestCanvasSelection(canvasId,refs);}}/>}
-    {!!attachments.length&&<div className="ai-row" data-ai-message-attachments>{attachments.map(ref=>{const artifact=available.find(a=>a.id===ref.id&&a.version===ref.version&&a.status!=='deleted');return artifact&&viewer?<AiAttachmentChip key={`${ref.id}:${ref.version}`} artifact={artifact} sessionId={viewer.id} loadThumbnail={false}/>:<span key={`${ref.id}:${ref.version}`} className="ai-chip">附件不可用</span>;})}</div>}
+    {message.role==='user'&&<AiTargetRefs refs={message.targetRefs} groups={message.targetGroups} canvasId={canvasId} names={message.targetNames} onLocate={refs=>{const store=useAiStore.getState();store.setView('canvas');store.requestCanvasSelection(canvasId,refs);}}/>}
+    {!!attachments.length && <div className="ai-row" data-ai-message-attachments>{attachments.map(ref => {
+      const versions = artifactsById.get(ref.id);
+      const exact = versions?.find(a => a.version === ref.version && a.status !== 'deleted' && (!ref.versionKey || a.versionKey === ref.versionKey));
+      const artifact = exact ?? versions?.find(a => a.version === ref.version && a.status !== 'deleted') ?? (ref.versionKey ? versions?.[0] : undefined);
+      const key = `${ref.id}:${ref.version}:${ref.versionKey ?? ''}`;
+      return artifact && sessionId ? <AiAttachmentChip key={key} artifact={artifact} version={typeof ref.version === 'number' ? ref.version : undefined}
+        versionKey={ref.versionKey} sessionId={sessionId} loadThumbnail={false} /> : <span key={key} className="ai-chip">附件不可用</span>;
+    })}</div>}
     {(message.text||!attachments.length)&&<div className="ai-pre">{message.text || (message.status === 'streaming' ? '…' : message.targetRefs.length ? '已定位相关画布内容。' : '（空记录）')}</div>}
     {message.role!=='user'&&message.targetRefs.length > 0 && <button className="ai-message-locate" onClick={navigate}><ArrowUpRight size={13} />定位 {message.targetRefs.length} 项对象</button>}
-    {message.sourceRefs.length > 0 && <details style={{ marginTop: 6 }}><summary className="ai-muted">来源（{message.sourceRefs.length}）</summary><div className="ai-column">{message.sourceRefs.map((source, index) => <div key={`${source.kind}:${source.id}:${index}`} className="ai-muted">{source.kind} · {source.id} · v{source.version}{source.page ? ` · 第 ${source.page} 页` : ''}{source.start !== undefined ? ` · 字符 ${source.start}–${source.end ?? ''}` : ''}</div>)}</div></details>}
+    {message.sourceRefs.length > 0 && <details style={{ marginTop: 6 }}><summary className="ai-muted">来源（{message.sourceRefs.length}）</summary><div className="ai-column">{message.sourceRefs.map((source, index) => {
+      const label = `${source.kind} · ${source.id} · v${source.version}${source.page ? ` · 第 ${source.page} 页` : ''}${source.start !== undefined ? ` · 字符 ${source.start}–${source.end ?? ''}` : ''}`;
+      if (source.kind === 'artifact' && sessionId) {
+        const matched = artifactsById.get(source.id)?.[0];
+        return <button key={`${source.kind}:${source.id}:${index}`} type="button" className="text-left text-xs text-sky-400 hover:underline"
+          onClick={() => setPreviewTarget({ sourceId: source.id, name: matched?.name, version: typeof source.version === 'number' ? source.version : undefined, versionKey: source.versionKey, page: source.page, start: source.start, end: source.end })}>
+          {matched?.name ?? source.id} · v{source.version}{source.page ? ` · 第 ${source.page} 页` : ''}{source.start !== undefined ? ` · 字符 ${source.start}–${source.end ?? ''}` : ''}
+        </button>;
+      }
+      return <div key={`${source.kind}:${source.id}:${index}`} className="ai-muted">{label}</div>;
+    })}</div></details>}
+    {previewTarget && sessionId && <AiSourcePreviewModal sessionId={sessionId} target={previewTarget} onClose={() => setPreviewTarget(null)} />}
   </div>;
 }
 
 export const toolLabels: Record<string, string> = {
   web_search: '联网搜索', web_fetch: '读取网页', task_finish: '结束回复', br: '换段',
   context_view: '查看摘要状态', context_read_pages: '读取资料分页', context_read_children: '读取摘要子项', context_read_summary_tree: '读取摘要树',
+  context_search_history: '检索历史记录',
   context_read_task: '读取任务档案', context_read_steps: '读取完整步骤', context_restore_records: '恢复历史原文',
-  context_read_task_attachments:'读取任务附件清单', workspace_read_artifact:'读取附件正文', workspace_view_artifact:'查看附件图像', workspace_search_artifacts: '检索附件', workspace_update_work_notes: '更新会话笔记', workspace_update_handoff: '追加任务笔记',
+  workspace_list_sources: '查看资料清单', workspace_inspect_source: '查看资料大纲', workspace_search_sources: '检索资料库',
+  workspace_read_source: '读取资料正文', workspace_view_source: '查看资料图像', workspace_query_table: '查询表格数据',
+  context_read_task_attachments:'读取任务附件清单', workspace_read_artifact:'读取附件正文', workspace_view_artifact:'查看附件图像', workspace_search_artifacts: '检索附件', workspace_read_work_note: '读取会话笔记', workspace_update_work_notes: '更新会话笔记', workspace_archive_work_notes: '归档会话笔记', workspace_update_handoff: '追加任务笔记',
   ui_present: '发送进展', ui_focus: '定位对象', interaction_ask: '询问用户',
   graph_read: '读取图内容', graph_read_directory: '读取画布目录', graph_read_subgraph: '读取子图内容',
   graph_read_node_content: '读取节点正文', graph_read_directory_content: '读取子图说明', graph_read_object_field: '读取对象字段',
@@ -127,13 +147,12 @@ export const toolLabels: Record<string, string> = {
   graph_read_node_edges: '读取节点关联边', graph_read_subgraph_edges: '读取子图内部边', graph_read_between_subgraphs: '读取子图之间的边',
   graph_read_dependencies: '查询节点依赖', graph_read_design_references: '读取设计引用', graph_propose_changes: '规划图修改', graph_apply_changes: '修改画布',
 };
-export function AiToolView({ call }: { call: ToolCallRecord }) {
-  const snapshot = useAiStore(state => state.snapshot);
+export function AiToolView({ call, context }: { call: ToolCallRecord; context: ToolDescriptionState | null }) {
   if(call.name==='task_finish')return null;
-  call = snapshot ? { ...call, result: reviewedCallResult(snapshot, call) } : call;
+  call = context ? { ...call, result: reviewedCallResult(context, call) } : call;
   let changeId: string | undefined;
   if (call.name === 'graph_apply_changes') { try { changeId = JSON.parse(call.arguments).changeSetId; } catch { /* Keep malformed requests visible. */ } }
-  const change = snapshot?.changes.find(change => change.id === changeId);
+  const change = changeId ? context?.changes.find(change => change.id === changeId) : undefined;
   let resultStatus: string | undefined;
   let webMessage: string | undefined;
   const links = new Map<string, string>();
@@ -154,20 +173,20 @@ export function AiToolView({ call }: { call: ToolCallRecord }) {
   } catch { /* Keep malformed receipts visible. */ }
   const success = call.status === 'completed' && !['failed', 'unavailable', 'not_found', 'partial', 'blocked', 'error'].includes(resultStatus ?? '');
   return <details className="ai-tool-entry" data-ai-tool-call-id={call.id} data-ai-tool-name={call.name}>
-    <summary><Wrench size={13} /><span className="ai-tool-title"><span>{toolLabels[call.name] ?? call.name}</span><span className="ai-tool-description">{toolDescription(call,snapshot)}</span></span><span className="ai-tool-status" data-status={call.status}>{({ prepared: '执行中', waiting: '等待答复', completed: success ? '已完成' : resultStatus === 'partial' ? '部分完成' : '未成功', rejected: '未执行' })[call.status]}</span></summary>
+    <summary><Wrench size={13} /><span className="ai-tool-title"><span>{toolLabels[call.name] ?? call.name}</span><span className="ai-tool-description">{toolDescription(call,context)}</span></span><span className="ai-tool-status" data-status={call.status}>{({ prepared: '执行中', waiting: '等待答复', completed: success ? '已完成' : resultStatus === 'partial' ? '部分完成' : '未成功', rejected: '未执行' })[call.status]}</span></summary>
     <div className="ai-tool-detail"><p className="ai-muted">{call.status === 'completed' ? success ? '成功执行' : resultStatus === 'partial' ? '部分执行成功' : resultStatus === 'blocked' ? '未执行' : '执行未成功' : call.status === 'waiting' ? '等待答复' : call.status === 'rejected' ? '执行未成功' : '等待执行结果'}</p>{capacity && <p className="ai-muted">{capacity.displayedCount !== undefined ? `已装入 ${capacity.displayedCount} 个，未装入 ${capacity.remainingCount ?? 0} 个。` : ''}{capacity.instruction}</p>}{webMessage && <p className="ai-muted">{webMessage}</p>}
       {links.size > 0 && <div className="ai-column" data-ai-web-sources>{[...links].map(([url,title]) => <a key={url} href={url} target="_blank" rel="noopener noreferrer" style={{overflowWrap:'anywhere'}}>{title}</a>)}</div>}
       {change && <AiChangeDetails change={change} />}</div>
   </details>;
 }
 
-export function AiToolGroup({calls,beforeCall}:{calls:ToolCallRecord[];beforeCall?:(call:ToolCallRecord)=>ReactNode}){
+export function AiToolGroup({calls,context,beforeCall}:{calls:ToolCallRecord[];context:ToolDescriptionState|null;beforeCall?:(call:ToolCallRecord)=>ReactNode}){
   const visible=calls.filter(c=>c.name!=='task_finish');
   if(!visible.length)return null;
   const active=visible.some(c=>c.status==='prepared'||c.status==='waiting');
   return <section className="ai-tool-group" data-ai-tool-group aria-label="工具调用">
     <div className="ai-tool-group-heading"><Wrench size={13}/><span>工具调用 · {visible.length} 项</span>{active&&<span role="status">执行中…</span>}</div>
-    {visible.map(call=><div key={call.id}>{beforeCall?.(call)}<AiToolView call={call}/></div>)}
+    {visible.map(call=><div key={call.id}>{beforeCall?.(call)}<AiToolView call={call} context={context}/></div>)}
   </section>;
 }
 

@@ -13,7 +13,7 @@ export function AiArtifactJobs({ session }: { session: Session }) {
   for (const event of events ?? []) {
     if (event.workspaceId !== session.workspaceId || typeof event.payload.jobId !== 'string') continue;
     const id = event.payload.jobId;
-    if (event.type === 'artifact.started') jobs.set(id, { id, name: typeof event.payload.name === 'string' ? event.payload.name : '会话资料' });
+    if (event.type === 'artifact.started' || event.type === 'artifact.stored') jobs.set(id, { id, name: typeof event.payload.name === 'string' ? event.payload.name : '会话资料' });
     if (event.type === 'artifact.progress' && jobs.has(id)) jobs.set(id, { ...jobs.get(id)!, completedPages: Number(event.payload.completedPages), totalPages: Number(event.payload.totalPages), status: String(event.payload.status) });
     if (['artifact.completed', 'artifact.failed', 'artifact.cancelled'].includes(event.type)) jobs.delete(id);
   }

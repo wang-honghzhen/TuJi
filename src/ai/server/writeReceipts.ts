@@ -17,8 +17,15 @@ export function writeReceiptEntry(state: AppSnapshot, call: ToolCallRecord) {
     } : undefined : rollbackReview(value.userReview);
     const decisionIds=userReview?.decisionIds??[];
     const callId=call.originResultId??call.id;
+    let proposalReason:string|undefined;
+    if(call.name==='graph_propose_changes'){
+      try{const rawArgs=JSON.parse(call.arguments) as {reason?:unknown};
+        if(typeof rawArgs?.reason==='string'&&rawArgs.reason.trim())proposalReason=rawArgs.reason.trim().slice(0,200);
+      }catch{/* Malformed arguments never block write receipting. */}
+    }
     const receipt=JSON.stringify({function:call.name,callId,status:value.status??call.status,
       operationId:value.operationId??call.operationId,changeSetId:value.changeSetId,noteId:value.noteId,version:value.version,
+      ...(proposalReason?{reason:proposalReason}:{}),
       affectedRefs:value.affectedRefs,temporaryRefs:value.temporaryRefs,code:value.code,executed:value.executed,
       applied:value.applied,repeated:value.repeated,replayed:value.replayed,nextAction:value.nextAction,
       // Failure details carry execution evidence and recovery entries, not omitted body text.
