@@ -1,6 +1,7 @@
 import { validateAttachmentRelocations } from './attachmentCatalog';
 import type { AppSnapshot, Task } from '../domain';
-import { inheritedReadScope } from './inheritedReadScope';
+import { inheritedReadScope, referenceInheritedTaskIds, unscopedReadState } from './inheritedReadScope';
+import { transactionFor } from './repositoryTransaction';
 import type { ContextStage } from '../contextState';
 import { contextProtection, eligibleRead } from './contextProtection';
 import { allRetainedCalls, originResultId, readReceiptEntry, retentionHash, RETENTION_POLICY_VERSION, isReceipted, receiptFamily } from './readVisibility';
@@ -43,6 +44,7 @@ export function synchronizeRetentionStage(state:AppSnapshot,task:Task,stage:Cont
 }
 /** Caller owns the SQLite transaction. No mutation happens until every fence has passed. */
 export function commitRetention(state: AppSnapshot, task: Task, stage: ContextStage): void {
+  const root = unscopedReadState(state), tx = transactionFor(root);
   state=inheritedReadScope(state,task);
   requireValue(taskNoticeBatchCurrent(state,task,stage),'待发送改动已变化，请重新准备上下文','STALE_CONTEXT_PLAN');
   requireValue(stage.reviewFence===undefined||stage.reviewFence===reviewFence(state,task),'用户决定已变化，请重新准备上下文','STALE_CONTEXT_PLAN');
@@ -51,7 +53,8 @@ export function commitRetention(state: AppSnapshot, task: Task, stage: ContextSt
   const draft = stage.retentionDraft;
   const attempt=stage.pendingNoticeAttempt;
   requireValue(!attempt||attempt.fence===retentionFence(state,task),'通知维护来源已变化，请重新计算','STALE_CONTEXT_PLAN');
-  const commitAttempt=()=>{const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!,context=ensureSessionContext(state,workspace);
+  const workspace = state.workspaces.find(w => w.id === task.workspaceId)!;
+  const commitAttempt=()=>{tx?.touch('workspaces', workspace);const context=ensureSessionContext(state,workspace);
     const next=stage.residentTaskIds??context.residentTaskIds;
     context.excludedTaskIds=[...new Set([...context.excludedTaskIds,...context.residentTaskIds.filter(id=>!next.includes(id))])];
     context.residentTaskIds=[...next];context.receiptedNoticeIds=[...stage.receiptedNoticeIds??context.receiptedNoticeIds??[]];
@@ -60,12 +63,19 @@ export function commitRetention(state: AppSnapshot, task: Task, stage: ContextSt
   if (!draft) { commitAttempt(); return; }
   requireValue(draft.fence === retentionFence(state, task), '上下文候选来源或保护已变化，请重新计算', 'STALE_CONTEXT_PLAN');
   const calls = new Map(allRetainedCalls(state).map(c => [originResultId(c), c]));
+  const referenceTaskIds = referenceInheritedTaskIds(state, workspace);
+  const callOnlyIds = new Set(draft.referenceReceiptIds);
   const protection = contextProtection(state, task);
   const relocationBlocked=new Set([...protection.immovableCalls].filter(id=>protection.hardReasons[id]?.some(r=>r==='other_task'||r==='undelivered'||r==='related_dependency')));
-  requireValue([...receiptFamily(state,draft.receiptIds)].every(id=>draft.receiptIds.includes(id)||!!state.contextRetention?.receipts[id]),
+  requireValue([...receiptFamily(state,draft.receiptIds,callOnlyIds)].every(id=>draft.receiptIds.includes(id)||!!state.contextRetention?.receipts[id]),
     '读取副本关系已变化，请重新计算','STALE_CONTEXT_PLAN');
   for (const id of draft.receiptIds) {
     const call = calls.get(id);
+    if (callOnlyIds.has(id)) {
+      requireValue(call && referenceTaskIds.has(call.taskId) && eligibleRead(call, state, protection.hardProtectedCalls, referenceTaskIds),
+        '继承读取已变化，请重新准备上下文', 'STALE_CONTEXT_PLAN');
+      continue;
+    }
     const relocated=draft.relocatedReceiptIds?.includes(id);
     requireValue(!!state.contextRetention?.receipts[id] || !!call && eligibleRead(call, state,
       relocated?relocationBlocked:protection.hardProtectedCalls),
@@ -74,23 +84,26 @@ export function commitRetention(state: AppSnapshot, task: Task, stage: ContextSt
   const pages=planFrozenReads(state,task,stage);
   for (const id of draft.writeReceiptIds ?? []) {
     const call = calls.get(id);
-    requireValue(!!call && eligibleWriteReceipt(state,call,protection.protectedCalls), '写入回执仍受保护，请重新准备上下文', 'PROTECTED_WRITE');
+    requireValue(!!call && eligibleWriteReceipt(state,call,protection.protectedCalls,referenceTaskIds), '写入回执仍受保护，请重新准备上下文', 'PROTECTED_WRITE');
   }
+  tx?.touch('workspaces', workspace);
+  if (state === root || root.contextRetention && root.contextRetention === state.contextRetention) tx?.touchMeta('contextRetention');
   const ledger = state.contextRetention ??= { version: RETENTION_POLICY_VERSION, revision: 0, receipts: {} };
+  if (referenceTaskIds.size) workspace.readRetention ??= ledger;
   let changed = false;
   for (const id of draft.writeReceiptIds ?? []) {
     const receipt = writeReceiptEntry(state,calls.get(id)!)!;
-    if (ledger.writeReceipts?.[id]?.receipt !== receipt.receipt) { (ledger.writeReceipts ??= {})[id]=receipt;changed=true; }
+    const existing = ledger.writeReceipts?.[id];
+    if (existing?.taskId !== receipt.taskId || existing.receipt !== receipt.receipt) { (ledger.writeReceipts ??= {})[id]=receipt;changed=true; }
   }
-  for (const id of draft.receiptIds) if (!ledger.receipts[id]) {
+  for (const id of draft.receiptIds) if (!ledger.receipts[id] || callOnlyIds.has(id)) {
     const call = calls.get(id)!;
-    ledger.receipts[id] = readReceiptEntry(call); changed = true;
+    ledger.receipts[id] = readReceiptEntry(call, { callOnly: callOnlyIds.has(id) }); changed = true;
   }
   if (changed) {
     ledger.revision++;
   }
   stage.retentionRevision = ledger.revision;
-  const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
   workspace.frozenReads=pages.reads;delete stage.frozenReadDrafts;
   stage.removedTemporaryIds = [...new Set([...(stage.removedTemporaryIds ?? []), ...draft.removedTemporaryIds])];
   delete stage.retentionDraft;

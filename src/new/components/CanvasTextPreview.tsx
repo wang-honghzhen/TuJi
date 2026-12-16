@@ -11,9 +11,12 @@ interface Props extends HTMLAttributes<HTMLSpanElement> {
   wrap?: boolean;
   editing?: boolean;
   center?: boolean;
+  motionActive?: boolean;
 }
 
 interface TextMeasurement {
+  dirty: boolean;
+  moving(): boolean;
   unclamp(): void;
   read(): () => void;
 }
@@ -25,14 +28,16 @@ let scheduled = false;
 // Unclamp all changed fields, read their natural sizes in one layout pass,
 // then apply the results. Interleaving these phases forces a layout per field.
 function invalidate(measurement: TextMeasurement) {
+  measurement.dirty = true;
+  if (measurement.moving()) return;
   pending.add(measurement);
   if (scheduled) return;
   scheduled = true;
   queueMicrotask(() => {
     scheduled = false;
-    const batch = [...pending];
+    const batch = [...pending].filter(item => !item.moving());
     pending.clear();
-    for (const item of batch) item.unclamp();
+    for (const item of batch) { item.dirty = false; item.unclamp(); }
     const updates = batch.map(item => item.read());
     for (const apply of updates) apply();
   });
@@ -66,18 +71,22 @@ function observeText(element: Element, measurement: TextMeasurement) {
 /** Keep full committed text available to details and assistive tools. Zoom-only
  * LOD updates use cached dimensions; measuring is reserved for layout changes. */
 export function CanvasTextPreview({ children, zoom, textRole, fontSize, lineHeight, maxLines,
-  wrap = false, editing = false, center = false, style, ...props }: Props) {
+  wrap = false, editing = false, center = false, motionActive = false, style, ...props }: Props) {
   const element = useRef<HTMLSpanElement>(null);
-  const current = useRef({ zoom, textRole, editing }); current.current = { zoom, textRole, editing };
+  const current = useRef({ zoom, textRole, editing, fontSize, lineHeight, maxLines, wrap, motionActive });
+  useLayoutEffect(() => { current.current = { zoom, textRole, editing, fontSize, lineHeight, maxLines, wrap, motionActive }; });
   const visible = useRef<boolean>();
   const updateVisibility = useRef<() => void>();
+  const measurement = useRef<TextMeasurement>();
+  const lastMeasuredZoom = useRef<number>();
+  const wasMoving = useRef(false);
   useLayoutEffect(() => {
     const root = element.current; if (!root) return;
     const source = root.querySelector<HTMLElement>('[data-canvas-text-source]')!;
     let measured: { width: number; height: number; truncated: boolean; mode: string } | undefined;
     const applyVisibility = () => {
       if (!measured) return;
-      const { zoom, textRole, editing } = current.current;
+      const { zoom, textRole, editing, fontSize, lineHeight } = current.current;
       const presentation = canvasTextVisibility(textRole, zoom, measured.width, measured.height, fontSize, lineHeight, visible.current);
       visible.current = presentation.visible;
       const hidden = !editing && (!presentation.visible || measured.mode === 'hidden');
@@ -94,12 +103,13 @@ export function CanvasTextPreview({ children, zoom, textRole, fontSize, lineHeig
     };
     updateVisibility.current = applyVisibility;
     const unclamp = () => {
+      const { wrap } = current.current;
       Object.assign(source.style, { display: 'block', visibility: 'visible', overflow: 'visible',
         maxHeight: 'none', webkitLineClamp: '', webkitBoxOrient: '', textOverflow: '',
         whiteSpace: wrap ? 'pre-wrap' : 'nowrap', wordBreak: wrap ? 'break-all' : 'normal' });
     };
     const read = () => {
-      const { zoom } = current.current;
+      const { zoom, lineHeight, maxLines, wrap } = current.current;
       const rect = root.getBoundingClientRect();
       // clientHeight rounds CSS pixels before scaling: at 59.1%, a 20.3046px
       // title used to become 20px and was incorrectly treated as zero lines.
@@ -115,18 +125,28 @@ export function CanvasTextPreview({ children, zoom, textRole, fontSize, lineHeig
           webkitLineClamp: wrap ? String(rows) : '', webkitBoxOrient: 'vertical', textOverflow: 'ellipsis',
         });
         root.dataset.textLines = String(rows);
+        lastMeasuredZoom.current = zoom;
         measured = { width, height, truncated, mode };
         applyVisibility();
       };
     };
-    const unobserve = observeText(root, { unclamp, read });
-    return () => { updateVisibility.current = undefined; unobserve(); };
-  }, [children, wrap, center, fontSize, lineHeight, maxLines]);
-  useLayoutEffect(() => { updateVisibility.current?.(); }, [zoom, textRole, editing]);
+    const item: TextMeasurement = { dirty: true, moving: () => current.current.motionActive, unclamp, read };
+    measurement.current = item;
+    const unobserve = observeText(root, item);
+    return () => { measurement.current = undefined; updateVisibility.current = undefined; unobserve(); };
+  }, []);
+  useLayoutEffect(() => { if (measurement.current) invalidate(measurement.current); }, [children, wrap, center, fontSize, lineHeight, maxLines]);
+  useLayoutEffect(() => {
+    const item = measurement.current;
+    if (!motionActive && item && (item.dirty || wasMoving.current && lastMeasuredZoom.current !== current.current.zoom)) invalidate(item);
+    wasMoving.current = motionActive;
+  }, [motionActive]);
+  useLayoutEffect(() => { updateVisibility.current?.(); }, [zoom, textRole, editing, fontSize, lineHeight]);
   return <span {...props} ref={element} data-canvas-text-preview data-text-role={textRole}
     style={{ display: 'block', position: 'relative', minWidth: 0, minHeight: 0, width: '100%', height: '100%',
       overflow: 'hidden', fontSize, lineHeight: `${lineHeight}px`, ...style }}>
-    <span data-canvas-text-source style={{ display: 'block', width: '100%',
+    <span data-canvas-text-source style={{ display: 'block', width: '100%', whiteSpace: wrap ? 'pre-wrap' : 'nowrap',
+      wordBreak: wrap ? 'break-all' : 'normal',
       position: center ? 'relative' : undefined, top: center ? '50%' : undefined, transform: center ? 'translateY(-50%)' : undefined }}>{children}</span>
   </span>;
 }

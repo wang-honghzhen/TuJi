@@ -9,16 +9,18 @@ import {CanvasEdgeJumpArrows} from './CanvasEdgeJumpArrows';
 import {SelectedExternalCapsules,type PositionedExternalCapsule} from './SelectedExternalCapsules';
 import type {ExternalExpansionGroup} from '../selectedExternalLinks';
 import {computeEdgeJumpArrows} from '../edgeJumpArrows';
-import {buildSpatialWorld,spatialAnchor,spatialLines,type SpatialMode,type SpatialWorld} from '../granularSpatialGeometry';
+import {buildSpatialWorld,spatialAnchor,spatialLines,type SpatialLine,type SpatialMode,type SpatialWorld} from '../granularSpatialGeometry';
 import {createSpatialProjection,DEFAULT_SPATIAL_CAMERA,orbitSpatialCamera,panSpatialCamera,rollGlobeCamera,shiftSpatialCameraScreen,SPHERE_PITCH_BOUNDS,zoomSpatialCamera,type SpatialCamera} from '../spatialProjection';
 import {asCameraPoint,computeOffscreenArrows,faceSpherePoint,fitSpatialScene,frameSpatialTargets,interpolateSpatialCamera,isSpatialTargetsComfortable,pointInRect,safeViewportRect,transferToSpatialCamera,type TransferFrame} from '../canvasFraming';
 import type {WorldPoint} from '../spatialGeometry/layout.mjs';
 import {useSpatialPointer,type LinkHandle,type SpatialEditActions} from '../useSpatialPointer';
 import {useCameraTransition} from '../useCameraTransition';
+import {fitNeighborCamera} from '../neighborCamera';
 import {findVisiblePath} from '../spatialPath';
 import {SpatialPathPanel} from './SpatialPathPanel';
 import {pickSphericalLine,platformCorners as corners,prepareSpatialInk,projectSpatialInk} from '../projectSpatialInk';
-import {batchOrbitInk} from '../batchOrbitInk';
+import {batchOrbitInk,openOrbitArrow,showsOrbitArrow} from '../batchOrbitInk';
+import {planSpatialInformationRefresh} from '../spatialInformationRefresh';
 import {estimateCaptionWidth,placeClusterBadge,prepareCrossSubgraphCues,projectCrossSubgraphCues} from '../crossSubgraphCues';
 import {darkEdgeAccents,lightEdgeAccents,useGraphAppearance} from '../graphAppearance';
 import {createCaptionMeasurer,placePlatformTitle,type PlatformTitlePlacement} from '../spatialGeometry/shellTitles';
@@ -32,7 +34,16 @@ import {projectSphericalFrames,smoothCurveSvg} from '../spatialGeometry/spherica
 import {length,origin,scale,subtract} from '../spatialGeometry/worldVectors';
 import './granular-spatial.css';
 
-export type SpatialViewFrame = TransferFrame;
+export interface SpatialViewFrame extends TransferFrame {
+  neighborhood?: {
+    canvasId: string;
+    focus: string;
+    nodes: SpatialWorld['nodes'];
+    camera: SpatialCamera;
+    center: WorldPoint;
+    keepOrientationUntil: number;
+  };
+}
 export interface SpatialFocusRequest {
   id?: string;
   ids?: readonly string[];
@@ -52,6 +63,7 @@ export interface SpatialCameraReport {
   camera: SpatialCamera;
   fitZoom: number;
   interrupt: () => void;
+  setFlatten: (amount: number) => void;
   anchorId?: string;
   worldAnchor?: WorldPoint;
   isTargetInView: (id: string) => boolean;
@@ -59,13 +71,15 @@ export interface SpatialCameraReport {
   isOriginVisible: (anchorId?: string, worldPoint?: WorldPoint, zoom?: number, zoomOnly?: boolean, overrideCamera?: SpatialCamera) => boolean;
 }
 export interface GranularSpatialProps extends Pick<SpatialEditActions,'onBeginMove'|'onMoveBlock'|'onConnect'|'onReconnect'> {
+  size:{width:number;height:number};
+  preparedLines?:SpatialLine[];
   natural:RenderModel; index:GranularityIndex; scene:GranularityProjection; mode:SpatialMode; scope?:ObservationScope; canvasId:string;canvasName?:string;
   projectedIndex?:GranularityIndex;occlusions?:readonly Rect[];
   endpointPaths?:ReadonlyMap<string,EndpointPaths>;
   selectedId:string|null;selectedIds:ReadonlySet<string>;lightGrid:boolean;
   aiTargets?:ReadonlySet<string>;aiTargetsActive?:boolean;hoveredId?:string|null;
   neighborhoodFocus?:string|null;scopeFocusId?:string|null;
-  manualSelectedIds?:ReadonlySet<string>;editorOpen?:boolean;
+  manualSelectedIds?:ReadonlySet<string>;transferIds:readonly string[];editorOpen?:boolean;
   insets?:{left:number;right:number;bottom:number};initialFrame?:SpatialViewFrame|null;
   onFrame?:(frame:SpatialViewFrame)=>void;
   onCameraReport?:(report:SpatialCameraReport)=>void;
@@ -249,12 +263,9 @@ function SpatialScene(props:GranularSpatialProps){
   const appearance=useGraphAppearance();
   const palette=props.lightGrid?lightEdgeAccents:darkEdgeAccents;
   const sphereFrameAccent=props.lightGrid?'#2e6699':'#7ec2ff';
-  const [size,setSize]=useState({width:0,height:0});
-  useLayoutEffect(()=>{
-    if(!svg.current)return;
-    const el=svg.current,measure=()=>{const {width,height}=el.getBoundingClientRect();setSize({width,height});};
-    measure();const observer=new ResizeObserver(measure);observer.observe(el);return ()=>observer.disconnect();
-  },[]);
+  // The SVG fills the observed parent. Use that same size from the first
+  // render instead of mounting the new scene once at zero and measuring again.
+  const {size}=props;
   const dragLockedGapRef=useRef<number|undefined>(undefined);
   const naturalWorld=useMemo(()=>buildSpatialWorld(
     natural,props.index,mode,props.canvasName??'画布',
@@ -316,7 +327,21 @@ function SpatialScene(props:GranularSpatialProps){
     token:number;
   }
   const [nebulaTransition,setNebulaTransition]=useState<NebulaTransitionState|null>(null);
-  const [settledNebula,setSettledNebula]=useState<{focus:string;scene:GranularityProjection;world:SpatialWorld}|null>(null);
+  // The two modes have different full layouts. Reuse the visible local cluster,
+  // not a new solution seeded from the other mode's full graph.
+  const [arrival]=useState(()=>{
+    const old=props.initialFrame?.neighborhood;
+    if(!isNebula||!old||old.canvasId!==props.canvasId||old.focus!==props.neighborhoodFocus||
+      !baseNebulaWorld.shape.nodes.every(n=>old.nodes.has(n.id)))return;
+    const nodes=baseNebulaWorld.shape.nodes.map(n=>({...n,p:subtract(old.nodes.get(n.id)!.p,old.center)}));
+    const world={...baseNebulaWorld,shape:{...baseNebulaWorld.shape,nodes},nodes:new Map(nodes.map(n=>[n.id,n]))};
+    // No horizontal decks are present here. The shared cluster can be
+    // inspected from below in either mode without snapping to the horizon.
+    const camera={...old.camera,target:subtract(old.camera.target,asCameraPoint(old.center))};
+    return {world,camera,focus:old.focus,keepOrientationUntil:old.keepOrientationUntil};
+  });
+  const [settledNebula,setSettledNebula]=useState<{focus:string;scene:GranularityProjection;world:SpatialWorld}|null>(
+    ()=>arrival?{focus:arrival.focus,scene:propScene,world:arrival.world}:null);
   const nebulaTransToken=useRef(0);
   const nebulaTransMetaRef=useRef<{focus:string;sourceScene:GranularityProjection;world:SpatialWorld;targetCenter:WorldPoint}|null>(null);
   const nebulaMoveDelayTimer=useRef<number>();
@@ -358,7 +383,8 @@ function SpatialScene(props:GranularSpatialProps){
   const [inertiaActive,setInertiaActive]=useState(false);
   const wheelEnd=useRef<number>();
   const {animate,cancel:cancelMotion,animating:cameraAnimating}=useCameraTransition();
-  const inMotion=dragging||wheelZooming||cameraAnimating||inertiaActive;
+  const [flatten,applyFlatten]=useState(0);
+  const inMotion=dragging||wheelZooming||cameraAnimating||inertiaActive||flatten>0;
   const inkSize=scene.nodeIds.size+scene.edges.length+scene.relations.length;
   const denseGlobe=Boolean(globe&&inkSize>=2700);
   const progressiveInk=Boolean(globe&&inkSize>=1200);
@@ -383,8 +409,8 @@ function SpatialScene(props:GranularSpatialProps){
     group:createCaptionMeasurer('600 12px system-ui, sans-serif'),
     node:createCaptionMeasurer('12px system-ui, sans-serif'),
   }),[]);
-  const lines=useMemo(()=>spatialLines(world,index,scene,props.scope??'all'),
-    [world,index,scene,props.scope]);
+  const lines=useMemo(()=>props.preparedLines??spatialLines(world,index,scene,props.scope??'all'),
+    [world,index,scene,props.scope,props.preparedLines]);
   const nodePaint=useMemo(()=>new Map([...index.nodeIds].map(id=>[id,appearance(id,'node',props.lightGrid)])),
     [index.nodeIds,appearance,props.lightGrid]);
   const groupPaint=useMemo(()=>new Map([...index.groupIds].map(id=>{
@@ -422,8 +448,27 @@ function SpatialScene(props:GranularSpatialProps){
   const fit=useMemo(()=>globe&&!isSelectedScope?fullWorldFit:fitSpatialScene(world,scene,width,height,undefined,visibleGroupIds),
     [world,scene,width,height,globe,isSelectedScope,fullWorldFit,visibleGroupIds]);
   const userCameraMoveRef=useRef(props.onUserCameraMove);userCameraMoveRef.current=props.onUserCameraMove;
-  const camera=manual??fit;
+  // Tilt the outgoing decks towards the page without overwriting the user's camera.
+  const pose=manual??fit;
+  const camera=useMemo(()=>{
+    if(!flatten)return pose;
+    const flat=interpolateSpatialCamera(pose,{...pose,yaw:0,pitch:Math.PI/2},flatten);
+    const focus=props.transferIds.length===1?anchors(props.transferIds[0]):undefined;
+    if(!focus)return flat;
+    const position=asCameraPoint(focus);
+    const before=createSpatialProjection(pose,{width,height}).point(position);
+    if(!pointInRect({x:before.x+left,y:before.y+top},safeArea,6))return flat;
+    const after=createSpatialProjection(flat,{width,height}).point(position);
+    return shiftSpatialCameraScreen(flat,before.x-after.x,before.y-after.y);
+  },[pose,flatten,props.transferIds,anchors,width,height,left,safeArea]);
+  const keepOrientationUntil=useRef(arrival?.keepOrientationUntil??0);
   const ref=useRef(camera);
+  const setFlatten=useCallback((amount:number)=>{
+    // Interruption should hand the pointer the exact pose it just saw,
+    // including any partial tilt, instead of restoring the pre-switch pose.
+    if(amount===0)applyCamera(ref.current);
+    applyFlatten(amount);
+  },[]);
   const pendingCamRef=useRef<{cam:SpatialCamera;byUser:boolean}|null>(null);
   const camRafRef=useRef<number|null>(null);
   if(!pendingCamRef.current)ref.current=camera;
@@ -462,6 +507,7 @@ function SpatialScene(props:GranularSpatialProps){
   },[stopInertia,flushPendingCamera,cancelMotion]);
   const setManual=useCallback((next:Parameters<typeof applyCamera>[0],byUser=false,coalesce=false)=>{
     cancelMotion();
+    if(byUser)keepOrientationUntil.current=performance.now()+1800;
     const base=pendingCamRef.current?.cam??ref.current;
     const resolved=typeof next==='function'?next(base):next;
     if(!resolved){
@@ -514,12 +560,12 @@ function SpatialScene(props:GranularSpatialProps){
       return;
     }
     animate(t=>{
-      const next=interpolateSpatialCamera(start,targetCam,t,mode==='sphere');
+      const next=interpolateSpatialCamera(start,targetCam,t,mode==='sphere'&&!isNebula);
       ref.current=next;
       applyCamera(next);
       if(t>=1)onSettled?.(next);
     },duration,easing);
-  },[animate,cancelMotion,mode]);
+  },[animate,cancelMotion,mode,isNebula]);
   const manualSelection=props.manualSelectedIds??selectedIds;
   // Separate actual user selection from AI targets so AI highlights never masquerade as data-selected.
   const manualSelected=useMemo(()=>new Set(selectedId?[...manualSelection,selectedId]:manualSelection),[selectedId,manualSelection]);
@@ -532,6 +578,7 @@ function SpatialScene(props:GranularSpatialProps){
     if(!size.width||!first.current)return;
     first.current=false;
     const frame=initial.current;
+    if(arrival){setManual(arrival.camera);return;}
     if(!frame){
       if(manual){
         if(mode==='sphere')return;
@@ -557,7 +604,11 @@ function SpatialScene(props:GranularSpatialProps){
         yaw:hasMultiLayers?-0.22:-0.14,
         pitch:hasMultiLayers?1.04:1.14,
       };
-      moveCameraTo(tilted,true,undefined,480,'easeOut');
+      const focus=frame.hasSelection&&frame.allSelectedInView&&frame.id?anchors(frame.id):undefined;
+      if(focus){
+        const point=createSpatialProjection(tilted,{width,height}).point(asCameraPoint(focus));
+        moveCameraTo(shiftSpatialCameraScreen(tilted,width*frame.u-point.x,height*frame.v-point.y),true,undefined,275,'easeOut');
+      }else moveCameraTo(tilted,true,undefined,275,'easeOut');
     } else if(mode==='sphere'&&world.shape.surface&&frame.fromMode!=='sphere'){
       // Smoothly turn the globe from an approachable entry angle so the active 2D/layered
       // subgraph glides front-and-center; any pointer or wheel input interrupts cleanly.
@@ -566,7 +617,7 @@ function SpatialScene(props:GranularSpatialProps){
       const startCam:SpatialCamera=frame.fromMode==='layered'&&frame.yaw!==undefined&&frame.pitch!==undefined
         ?interpolateSpatialCamera(
           {target:origin,yaw:frame.yaw,pitch:clampPitch(frame.pitch),zoom:Math.min(transferred.zoom,fullWorldFit.zoom*0.95)},
-          transferred,0.35,true,
+          transferred,0.84,true,
         )
         :{
           target:origin,
@@ -575,7 +626,17 @@ function SpatialScene(props:GranularSpatialProps){
           zoom:transferred.zoom*0.94,
         };
       setManual(startCam);
-      moveCameraTo(transferred,true,undefined,380,'easeOut');
+      moveCameraTo(transferred,true,undefined,280,'easeOut');
+    } else if(mode==='layered'&&frame.fromMode==='sphere'&&!isNebula){
+      // The full globe and full deck stack can have very different extents. Keep
+      // an isolated chapter readable instead of fitting all the hidden chapters.
+      const targets=frame.ids?.length?frame.ids:frame.id?[frame.id]:[];
+      const focused=frame.scope==='selected'&&frame.readingZoom===undefined&&targets.length
+        ?frameSpatialTargets(world,index,scene,targets,transferred,{width,height},mode)
+        :undefined;
+      const end=focused&&focused.zoom>transferred.zoom?focused:transferred;
+      setManual({...end,pitch:Math.min(Math.PI/2,end.pitch+.14),zoom:end.zoom*.95});
+      moveCameraTo(end,true,undefined,250,'easeOut');
     } else {
       setManual(transferred);
     }
@@ -715,7 +776,12 @@ function SpatialScene(props:GranularSpatialProps){
       nebulaMoveDelayTimer.current=window.setTimeout(()=>{
         if(nebulaTransToken.current!==token)return;
         const latestCam=ref.current;
-        const fitted=fitSpatialScene(nextWorld,propScene,width,height,latestCam);
+        const edge=index.edgesById.get(neighborhoodId);
+        const focusIds=edge?[edge.sourceNodeId,edge.targetNodeId]:[neighborhoodId];
+        const points=new Map(nextWorld.shape.nodes.map(n=>[n.id,asCameraPoint(n.p)]));
+        const fitted=fitNeighborCamera(latestCam,'sphere',points,focusIds,
+          orientation=>fitSpatialScene(nextWorld,propScene,width,height,orientation),
+          performance.now()<keepOrientationUntil.current||window.matchMedia('(prefers-reduced-motion: reduce)').matches);
         const prevProj=createSpatialProjection(latestCam,{width,height}).point(asCameraPoint(targetCenter));
         const travelPx=Math.hypot(prevProj.x-width/2,prevProj.y-height/2);
         const duration=Math.round(Math.max(300,Math.min(440,280+Math.sqrt(travelPx)*8)));
@@ -815,13 +881,13 @@ function SpatialScene(props:GranularSpatialProps){
     cameraOnLastFrame.current=ref.current;
   },[camera]);
   useEffect(()=>{
-    if(!size.width||isNebula||camera!==ref.current)return;
+    if(!size.width||isNebula||flatten>0||camera!==ref.current)return;
     const withMeta=(cam:SpatialCamera):StoredSpatialCamera=>mode==='layered'?{...cam,layerGap:worldGapRef.current}:cam;
     lastPersistable.current=camera;
     savedCameras.set(key,withMeta(camera));
     const persist=()=>{try{localStorage.setItem(key,JSON.stringify(withMeta(camera)));}catch{/* memory cache is sufficient */}};
     const timer=window.setTimeout(persist,250);return ()=>window.clearTimeout(timer);
-  },[camera,key,mode,size.width,isNebula]);
+  },[camera,key,mode,size.width,isNebula,flatten]);
   useEffect(()=>()=>{
     const cam=lastPersistable.current;
     if(priorScope.current.nebula||!cam)return;
@@ -1014,13 +1080,14 @@ function SpatialScene(props:GranularSpatialProps){
   const sendReport=useRef(props.onCameraReport);sendReport.current=props.onCameraReport;
   useLayoutEffect(()=>{
     if(!size.width)return;
-    const activeIds=props.neighborhoodFocus?[props.neighborhoodFocus]:manualSelection.size?[...manualSelection]:
-      selectedId?[selectedId]:props.aiTargetsActive&&props.aiTargets?.size?[...props.aiTargets]:[];
+    const activeIds=props.transferIds;
     let id:string|null=activeIds[0]??null,p=anchors(id);
     if(!pointerPressed.current){
       const hasSelection=activeIds.length>0;
       const activePoints=activeIds.map(key=>anchors(key)).filter((pt):pt is WorldPoint=>Boolean(pt));
-      const allSelectedInView=activePoints.length>0&&activePoints.every(pt=>pointInRect(project(pt),safeArea,6));
+      const hiddenOnGlobe=globe&&activeIds.length===1&&index.nodeIds.has(activeIds[0])
+        && !nodes.some(n=>n.id===activeIds[0]&&!n.occluded);
+      const allSelectedInView=!hiddenOnGlobe&&activePoints.length>0&&activePoints.every(pt=>pointInRect(project(pt),safeArea,6));
       let centerId:string|null=null,centerPoint:WorldPoint|undefined;
       const screenCx=left+width/2,screenCy=top+height/2;
       // In sphere mode, strongly prefer unoccluded front-facing objects near viewport center
@@ -1066,7 +1133,7 @@ function SpatialScene(props:GranularSpatialProps){
       sendFrame.current?.({
         id:id??undefined,
         centerId:centerId??undefined,
-        ids:activeIds.length>1?activeIds:undefined,
+        ids:activeIds.length>1?[...activeIds]:undefined,
         u:unit(q.x/Math.max(1,width)),
         v:unit(q.y/Math.max(1,height)),
         worldZoom:camera.zoom,
@@ -1079,10 +1146,14 @@ function SpatialScene(props:GranularSpatialProps){
         pitch:camera.pitch,
         fromMode:mode,
         scope:props.scope,
+        neighborhood:isNebula&&props.neighborhoodFocus?{
+          canvasId:props.canvasId,focus:props.neighborhoodFocus,nodes:world.nodes,camera,
+          center:world.nebulaCenter??origin,keepOrientationUntil:keepOrientationUntil.current,
+        }:undefined,
       });
     }
     sendReport.current?.({
-      mode,camera,fitZoom:isNebula?fit.zoom:fullWorldFit.zoom,interrupt,anchorId:id??undefined,worldAnchor:p,
+      mode,camera,fitZoom:isNebula?fit.zoom:fullWorldFit.zoom,interrupt,setFlatten,anchorId:id??undefined,worldAnchor:p,
       isTargetInView:(targetId)=>{
         const pt=anchors(targetId);
         return Boolean(pt&&pointInRect(project(pt),safeArea,4));
@@ -1104,7 +1175,7 @@ function SpatialScene(props:GranularSpatialProps){
       },
     });
   },[camera,dragging,world,index,scene,nodes,groups,fullWorldFit,fit.zoom,width,height,left,top,safeArea,anchors,selectedId,
-    props.neighborhoodFocus,manualSelection,props.aiTargets,props.aiTargetsActive,props.scope,mode,size.width,isNebula,interrupt]);
+    props.neighborhoodFocus,props.transferIds,globe,props.scope,mode,size.width,isNebula,interrupt,setFlatten]);
   const blocks=useMemo(()=>new Map(natural.blocks.filter(b=>scene.groupIds.has(b.id)||scene.nodeIds.has(b.id)).map(b=>[b.id,b])),[natural,scene]);
   const handles:LinkHandle[]=[];
   const selectedNode=nodes.find(n=>n.id===selectedId);
@@ -1280,7 +1351,7 @@ function SpatialScene(props:GranularSpatialProps){
       setManual(cam=>{
         const cur=cam??fit;
         const pivot=resolveCenterOrbitPivot(cur);
-        return orbitSpatialCamera(cur,dx,dy,pivot,mode==='sphere'?SPHERE_PITCH_BOUNDS:undefined);
+        return orbitSpatialCamera(cur,dx,dy,pivot,isNebula||mode==='sphere'?SPHERE_PITCH_BOUNDS:undefined);
       },true,true);
     },
     pinch:(center,ratio,dx,dy)=>{
@@ -1400,176 +1471,240 @@ function SpatialScene(props:GranularSpatialProps){
     );
   },[preparedCues,world,index.groupIds,mode,camera,width,height,left,top,visibleLines,nodes,groupPaint,hovered,props.neighborhoodFocus,visualSelected,pathIds,lineById,palette.neutral]);
   const detailRatio=refiningInk?restored/inkSize:1;
-  const detailedLines=refiningInk?new Set(visibleLines.slice(visibleLines.length-Math.floor(visibleLines.length*detailRatio)).map(line=>line.id)):undefined;
-  // Unified motion batching & Freeze-Set tracking across both Sphere & Layered 3D (covers drag, wheel zoom, inertia, P1-12).
-  const batches=(globe?inMotion||refiningInk||denseLightDraw:inMotion&&visibleLines.length>=36)
-    ?batchOrbitInk(visibleLines,pathIds,id=>{
-      const ink=linePaint.get(id)!;
-      if(detailedLines?.has(id)||visualSelected.has(id)||statusColor(id)||props.neighborhoodFocus===id||jumpHoveredEdges?.has(id))return undefined;
-      return ink.source;
-    },Boolean(globe)):null;
+  const detailedLines=refiningInk
+    ?new Set(visibleLines.slice(visibleLines.length-Math.floor(visibleLines.length*detailRatio)).map(line=>line.id)):undefined;
+  const batchMotionRef=useRef<GranularityProjection>();
+  const batchMotion=inMotion&&(Boolean(globe)||visibleLines.length>=36||batchMotionRef.current===scene);
+  useLayoutEffect(()=>{batchMotionRef.current=batchMotion?scene:undefined;},[batchMotion,scene]);
+  const batchLines=batchMotion||refiningInk||denseLightDraw;
+  const lineHasOwnInk=(id:string)=>visualSelected.has(id)||statusColor(id)||props.neighborhoodFocus===id||jumpHoveredEdges?.has(id)||pathIds.has(id);
+  const batches=batchLines?batchOrbitInk(visibleLines,pathIds,id=>
+    detailedLines?.has(id)||lineHasOwnInk(id)?undefined:linePaint.get(id)?.source,Boolean(globe)):null;
   const renderMotion=inMotion;
-  const simpleInk=renderMotion||refiningInk;
-  const lockedLayeredTitlesRef=useRef<Map<string,Pick<PlatformTitlePlacement,'cornerIdx'|'align'|'dy'>>>(new Map());
-  const lockedNodeLabelsRef=useRef<Map<string,{left:boolean;offsetX:number;subtag?:boolean}>>(new Map());
-  const lockedSphereTitlesRef=useRef<Set<string>>(new Set());
-  const lockedRelationCountsRef=useRef<Map<string,number>>(new Map());
-  // Screen text obeys a fixed pixel budget independent of the world scale.
-  // During drag / wheel / camera glide (`simpleInk`), freeze-track pre-motion visible labels
-  // instead of blanking text, so labels stay smoothly anchored at 60fps (#4).
-  const rows=new Map<number,Rect[]>();
-  const lockedNodeLabels=lockedNodeLabelsRef.current;
-  const useFrozenLabels=simpleInk&&lockedNodeLabels.size>0;
-  const labelObstacles=!simpleInk&&(scene.relations.length||props.endpointPaths?.size)?new RectangleIndex([...(props.occlusions??[])],128):null;
-  const hudOcclusions=props.occlusions??[];
-  const hitsHud=(box:Rect)=>hudOcclusions.some(o=>
-    o.x+o.width+4>box.x&&box.x+box.width>o.x-4&&o.y+o.height+4>box.y&&box.y+box.height>o.y-4);
-  function reserve(box:Rect,check=false){
-    const start=Math.floor(box.y/24),end=Math.floor((box.y+box.height)/24);
-    for(let i=start;check&&i<=end;i++){
-      if(rows.get(i)?.some(b=>b.x+b.width>=box.x&&box.x+box.width>=b.x&&b.y+b.height>=box.y&&box.y+box.height>=b.y))return false;
-    }
-    for(let i=start;i<=end;i++){let row=rows.get(i);if(!row)rows.set(i,row=[]);row.push(box);}
-    labelObstacles?.add(box);
-    return true;
-  }
-  const frame={x:left,y:top,width,height};
-  const batchDots=Boolean(simpleInk&&nodes.length>=150);
-  const anchorCutoff=refiningInk?nodes.length-Math.floor(nodes.length*detailRatio):nodes.length;
-  const orbitDots=new Map<string,{color:string;radius:number;alpha:number;paths:string[]}>();
-  const shownNodes=nodes.filter((n,i)=>{
-    if(!visible(n.at))return false;
-    if(!batchDots||i>=anchorCutoff||n.labelPriority>=3||visualSelected.has(n.id)||(useFrozenLabels&&lockedNodeLabels.has(n.id)))return true;
-    const paint=nodePaint.get(n.id);
-    const alpha=n.alpha<.31?.22:n.alpha<.58?.44:.86;
-    const color=nodeAccent(n.id),radius=nodeCoreRadius(paint?.level,false,isNebula);
-    const key=color+'/'+radius+'/'+alpha;
-    let dots=orbitDots.get(key);
-    if(!dots)orbitDots.set(key,dots={color,radius,alpha,paths:[]});
-    dots.paths.push('M'+Math.round(n.at.x*10)/10+','+Math.round(n.at.y*10)/10+'h.03');
-    return false;
-  });
-  // Pre-project layered deck quads and visual slab geometry once per frame for both title LOD and painting.
-  const deckGeometries=new Map<string,{poly:Point[];visuals:DeckVisualGeometry}>();
-  if(mode==='layered'){
-    for(const g of groups){
-      const poly=corners(g).map(project);
-      deckGeometries.set(g.id,{poly,visuals:computeDeckVisuals(poly,g.depth,camera.yaw,camera.pitch,g.parent==null)});
-    }
-  }
-  // Reserve node dots before assigning text. On the hollow sphere, reserve only focal/hovered
-  // stars so dense background constellations never starve chapter landmarks or hub labels.
+  const simplifyDetails=inMotion||refiningInk;
+  const [,setInformationTick]=useState(0);
+  const refreshClock=useRef<{scene:GranularityProjection;clock:ReturnType<typeof planSpatialInformationRefresh>['clock']}>();
+  const refreshPlan=planSpatialInformationRefresh(refreshClock.current?.scene===scene?refreshClock.current.clock:undefined,
+    camera,performance.now(),inMotion,mode==='sphere',dragging&&!wheelZooming);
+  const {refresh:refreshInformation,checkAt}=refreshPlan;
+  useLayoutEffect(()=>{
+    if(checkAt===undefined)return;
+    const timer=window.setTimeout(()=>setInformationTick(t=>t+1),Math.max(0,Math.ceil(checkAt-performance.now())));
+    return ()=>window.clearTimeout(timer);
+  },[scene,checkAt]);
+
+  type NodeLabel={left:boolean;offsetX:number;subtag?:boolean;fallback?:boolean;box?:Rect};
+  type DeckTitle=Pick<PlatformTitlePlacement,'cornerIdx'|'align'|'dy'>&{box:Rect};
+  type SphereTitle={x:number;y:number;align:'start'|'end'|'middle';text:string;width:number;pill:boolean};
+  const frozenInformation=useRef<{scene:GranularityProjection;nodes:Map<string,NodeLabel>;decks:Map<string,DeckTitle>;
+    sphere:Map<string,SphereTitle&{box:Rect}>;counts:Map<string,number>}>();
+  const previousInformation=inMotion&&frozenInformation.current?.scene===scene?frozenInformation.current:undefined;
+  const frame=useMemo(()=>({x:left,y:top,width,height}),[left,top,width,height]);
   const readableNode=(n:typeof nodes[number])=>!n.occluded||n.labelPriority===3;
-  if(!useFrozenLabels){
-    for(const n of shownNodes){
-      if(!readableNode(n)||n.dimmed)continue;
-      if(globe&&!(n.labelPriority>=3||n.id===hovered||visualSelected.has(n.id)))continue;
+  const starSize=(id:string)=>scene.collapsedGroupIds.has(id)
+    ?7.5+Math.min(4,Math.log2(1+(naturalWorld.shape.surface?.patches.get(id)?.nodeCount??0))*0.66):3.6;
+  // A settled camera can reuse the full labels as successive ink batches arrive.
+  const information=useMemo(()=>{
+    const labels=new Map<string,NodeLabel>();
+    const layeredTitles=new Map<string,{x:number;y:number;align:'start'|'end'}>();
+    const sphereTitles=new Map<string,SphereTitle>();
+    const nextLayeredTitles=new Map<string,DeckTitle>();
+    const nextSphereTitles=new Map<string,SphereTitle&{box:Rect}>();
+    const nextCounts=new Map<string,number>();
+    const rows=new Map<number,Rect[]>();
+    const hudOcclusions=props.occlusions??[];
+    const labelObstacles=refreshInformation&&(scene.relations.length||props.endpointPaths?.size)?new RectangleIndex([...hudOcclusions],128):null;
+    const hitsHud=(box:Rect)=>hudOcclusions.some(o=>
+      o.x+o.width+4>box.x&&box.x+box.width>o.x-4&&o.y+o.height+4>box.y&&box.y+box.height>o.y-4);
+    const boxOnScreen=(box:Rect)=>box.x<frame.x+frame.width&&box.y<frame.y+frame.height&&
+      box.x+box.width>frame.x&&box.y+box.height>frame.y;
+    const offsetBox=(box:Rect,at:Point,direction=1)=>({...box,x:box.x+direction*at.x,y:box.y+direction*at.y});
+    function reserve(box:Rect,check=false){
+      const start=Math.floor(box.y/24),end=Math.floor((box.y+box.height)/24);
+      for(let i=start;check&&i<=end;i++){
+        if(rows.get(i)?.some(b=>b.x+b.width>=box.x&&box.x+box.width>=b.x&&b.y+b.height>=box.y&&box.y+box.height>=b.y))return false;
+      }
+      for(let i=start;i<=end;i++){let row=rows.get(i);if(!row)rows.set(i,row=[]);row.push(box);}
+      labelObstacles?.add(box);
+      return true;
+    }
+    const keepBox=(box:Rect)=>{
+      if(!boxOnScreen(box))return false;
+      if(refreshInformation)reserve(box);
+      return true;
+    };
+    const importantNode=(n:typeof nodes[number])=>n.id===hovered||n.labelPriority>=2||focusIds.has(n.id)||visualSelected.has(n.id);
+    const visibleNodes=nodes.filter(n=>visible(n.at));
+    // Pre-project layered deck quads and visual slab geometry once per frame for both title LOD and painting.
+    const deckGeometries=new Map<string,{poly:Point[];visuals:DeckVisualGeometry}>();
+    if(mode==='layered'){
+      for(const g of groups){
+        const poly=corners(g).map(project);
+        deckGeometries.set(g.id,{poly,visuals:computeDeckVisuals(poly,g.depth,camera.yaw,camera.pitch,g.parent==null)});
+      }
+    }
+    const sphereMarks=mode==='sphere'
+      ?groups.filter(g=>(isNebula||g.parent!=null)&&!(globe&&g.id===soleWrapperId&&!scene.collapsedGroupIds.has(g.id)))
+      :[];
+    const sphereTitleAnchor=new Map<string,{at:Point;occluded:boolean}>();
+    for(const g of sphereMarks){
+      const collapsed=scene.collapsedGroupIds.has(g.id);
+      if(globe&&!collapsed){
+        const titleDir=globe.patches.get(g.id)?.titleDir;
+        const at=titleDir?project(scale(titleDir,globe.radius)):g.at;
+        const occluded=((at.depth-globeDepth)/globe.radius)<-0.02;
+        sphereTitleAnchor.set(g.id,{at,occluded});
+        continue;
+      }
+      sphereTitleAnchor.set(g.id,{at:g.at,occluded:g.occluded});
+      if(!visible(g.at))continue;
+      if(g.occluded&&!collapsed&&!(focusIds.has(g.id)||hovered===g.id))continue;
+      if(refreshInformation){
+        const r=starSize(g.id)+2;
+        reserve({x:g.at.x-r,y:g.at.y-r,width:2*r,height:2*r});
+      }
+    }
+    const globeZoomRatio=globe?camera.zoom/Math.max(1e-5,fullWorldFit.zoom):1;
+    const globeZoomedIn=Boolean(globe&&globeZoomRatio>1.45);
+    const globeScreenDiameter=globe?globe.radius*camera.zoom*2:0;
+    const globeNodeLabelCap=globe
+      ?Math.round(Math.min(48,Math.max(10,globeScreenDiameter/36)*(globeZoomRatio>1.25?Math.min(2.6,globeZoomRatio):1)))
+      :Infinity;
+    let globeExtraLabels=0;
+    const relationLines=scene.relations.length?visibleLines.filter(l=>l.kind==='relation'):[];
+    const relationCounts:Array<{id:string;count:number;width:number;position:NonNullable<ReturnType<typeof samplePolylineAt>>;
+      dimmed:boolean;highlighted:boolean;related:boolean}>=[];
+    const countWidth=(count:number)=>Math.max(20,String(count).length*7+10);
+    const addCount=(line:typeof visibleLines[number],position:NonNullable<ReturnType<typeof samplePolylineAt>>)=>{
+      relationCounts.push({id:line.id,count:line.count,width:countWidth(line.count),position,dimmed:line.dimmed,
+        highlighted:line.highlighted,related:neighbors.summaries.has(line.id)});
+    };
+    const retainedCounts=new Set<string>();
+    if(previousInformation){
+      for(const n of visibleNodes){
+        const saved=previousInformation.nodes.get(n.id);
+        if(!saved?.box||!readableNode(n)||!keepBox(offsetBox(saved.box,n.at)))continue;
+        labels.set(n.id,saved);
+        if(globe&&!importantNode(n))globeExtraLabels++;
+      }
+      for(const [id,saved] of previousInformation.decks){
+        const corner=deckGeometries.get(id)?.poly[saved.cornerIdx];
+        if(!corner||!keepBox(offsetBox(saved.box,corner)))continue;
+        layeredTitles.set(id,{x:corner.x+(saved.align==='end'?-5:5),y:corner.y+saved.dy,align:saved.align});
+        nextLayeredTitles.set(id,saved);
+      }
+      for(const g of sphereMarks){
+        const saved=previousInformation.sphere.get(g.id), anchor=sphereTitleAnchor.get(g.id);
+        if(!saved||!anchor)continue;
+        const emph=focusIds.has(g.id)||hovered===g.id||(!isSelectedScope&&props.aiTargetsActive&&props.aiTargets?.has(g.id));
+        const nearRimStar=Boolean(globe&&scene.collapsedGroupIds.has(g.id)&&!scene.nodeIds.size&&((g.at.depth-globeDepth)/globe.radius>-.28));
+        if((anchor.occluded&&!emph&&!nearRimStar)||!keepBox(offsetBox(saved.box,anchor.at)))continue;
+        sphereTitles.set(g.id,{...saved,x:anchor.at.x+saved.x,y:anchor.at.y+saved.y});
+        nextSphereTitles.set(g.id,saved);
+      }
+      for(const line of relationLines){
+        const ratio=previousInformation.counts.get(line.id);
+        if(ratio===undefined)continue;
+        const position=samplePolylineAt(line.screen,ratio);
+        if(!position||!keepBox(relationLabelBounds(position,countWidth(line.count),16)))continue;
+        addCount(line,position);
+        retainedCounts.add(line.id);
+        nextCounts.set(line.id,ratio);
+      }
+    }
+    if(refreshInformation)for(const n of visibleNodes){
+      if(!readableNode(n)||n.dimmed||globe&&!(n.labelPriority>=3||n.id===hovered||visualSelected.has(n.id)))continue;
       const r=Math.max(5,Math.ceil(nodeCoreRadius(nodePaint.get(n.id)?.level,visualSelected.has(n.id),isNebula)+1));
       reserve({x:n.at.x-r,y:n.at.y-r,width:r*2,height:r*2});
     }
-  }
-  const globeZoomRatio=globe?camera.zoom/Math.max(1e-5,fullWorldFit.zoom):1;
-  const globeZoomedIn=Boolean(globe&&globeZoomRatio>1.45);
-  const globeScreenDiameter=globe?globe.radius*camera.zoom*2:0;
-  const globeNodeLabelCap=globe
-    ?Math.round(Math.min(48,Math.max(10,globeScreenDiameter/36)*(globeZoomRatio>1.25?Math.min(2.6,globeZoomRatio):1)))
-    :Infinity;
-  let globeExtraLabels=0;
-  const labels=new Map<string,{left:boolean;fallback?:boolean;offsetX:number;subtag?:boolean}>();
-  const labelCandidates=useFrozenLabels
-    ?[]
-    :shownNodes.filter(n=>readableNode(n)&&n.labelPriority>=0)
-      .sort((a,b)=>{
-        const h=Number(b.id===hovered)-Number(a.id===hovered);
-        if(h)return h;
-        if(b.labelPriority!==a.labelPriority)return b.labelPriority-a.labelPriority;
-        if(globe){
-          const deg=(index.incidentEdges.get(b.id)?.length??0)-(index.incidentEdges.get(a.id)?.length??0);
-          if(deg)return deg;
-          if(Math.abs(b.at.depth-a.at.depth)>4)return b.at.depth-a.at.depth;
-        }
-        return a.id.localeCompare(b.id);
-      });
-  if(denseGlobe&&!useFrozenLabels){
-    const firstUnfocused=labelCandidates.findIndex(n=>n.id!==hovered&&n.labelPriority<3);
-    if(firstUnfocused>=0)labelCandidates.length=Math.min(labelCandidates.length,Math.max(firstUnfocused,104));
-  }
-  const placeNodeLabel=(n:typeof nodes[number])=>{
-    if(!visible(n.at)||!readableNode(n)||n.labelPriority<0)return;
-    const isImportantFocus=n.id===hovered||n.labelPriority>=2||focusIds.has(n.id);
-    if(globe&&!isImportantFocus&&globeExtraLabels>=globeNodeLabelCap)return;
-    const singleCue=crossCues?.singletonByNode.get(n.id);
-    const neighborSubtag=neighborSubtagByNode?.get(n.id);
-    const tagShortName=singleCue?.shortName??neighborSubtag?.shortName;
-    const isSel=visualSelected.has(n.id);
-    const coreR=nodeCoreRadius(nodePaint.get(n.id)?.level,isSel,isNebula);
-    const visualR=Math.max(
-      coreR,
-      isSel?coreR+4.4:0,
-      props.neighborhoodFocus===n.id?coreR+7.2:0,
-      singleCue?singleCue.radius+1.2:0,
-    );
-    const offsetX=Math.max(8,Math.ceil(visualR+5));
-    const w=Math.ceil(captions.node(nodeCaption(n.name)).advance*1.06)+10;
-    const subW=tagShortName?estimateCaptionWidth(tagShortName,10)+14:0;
-    const tallW=Math.max(w,subW);
-    const padX=globe&&!isImportantFocus?8:2;
-    const padY=globe&&!isImportantFocus?5:0;
-    const tryBox=(box:Rect)=>pointInRect({x:box.x,y:box.y},safeArea,-6)&&box.x+box.width<=safeArea.x+safeArea.width+6&&
-      (isImportantFocus||!hitsHud(box))&&reserve(box,true);
-    if(tagShortName&&!simpleInk){
-      const rightTall={x:n.at.x+offsetX-2,y:n.at.y-13,width:tallW+4,height:32};
-      if(tryBox(rightTall)){labels.set(n.id,{left:false,offsetX,subtag:true});return;}
-      const leftTall={x:n.at.x-offsetX-tallW-2,y:n.at.y-13,width:tallW+4,height:32};
-      if(tryBox(leftTall)){labels.set(n.id,{left:true,offsetX,subtag:true});return;}
+    const labelCandidates=refreshInformation
+      ?visibleNodes.filter(n=>readableNode(n)&&n.labelPriority>=0)
+        .sort((a,b)=>{
+          const h=Number(b.id===hovered||visualSelected.has(b.id))-Number(a.id===hovered||visualSelected.has(a.id));
+          if(h)return h;
+          if(b.labelPriority!==a.labelPriority)return b.labelPriority-a.labelPriority;
+          if(globe){
+            const deg=(index.incidentEdges.get(b.id)?.length??0)-(index.incidentEdges.get(a.id)?.length??0);
+            if(deg)return deg;
+            if(Math.abs(b.at.depth-a.at.depth)>4)return b.at.depth-a.at.depth;
+          }
+          return a.id.localeCompare(b.id);
+        })
+      :[];
+    if(denseGlobe&&refreshInformation){
+      const firstUnfocused=labelCandidates.findIndex(n=>!importantNode(n));
+      if(firstUnfocused>=0)labelCandidates.length=Math.min(labelCandidates.length,Math.max(firstUnfocused,104));
     }
-    const rightBox={x:n.at.x+offsetX-padX,y:n.at.y-13-padY,width:w+padX*2,height:20+padY*2};
-    if(tryBox(rightBox)){
-      labels.set(n.id,{left:false,offsetX});
-      if(globe&&!isImportantFocus)globeExtraLabels++;
-    }else if(tryBox({...rightBox,x:n.at.x-offsetX-w-padX})){
-      labels.set(n.id,{left:true,offsetX});
-      if(globe&&!isImportantFocus)globeExtraLabels++;
-    }else if(focusIds.has(n.id)||n.id===hovered){
-      labels.set(n.id,{left:false,offsetX,fallback:true});
-    }
-  };
-  if(useFrozenLabels){
-    // Freeze-Set Tracking (#4): retain pre-motion visible labels directly with zero collision recomputation.
-    for(const n of shownNodes){
-      if(!readableNode(n))continue;
-      const saved=lockedNodeLabels.get(n.id);
-      if(saved){
-        labels.set(n.id,saved);
-      } else if(n.id===hovered||n.labelPriority>=3){
+    const placeNodeLabel=(n:typeof nodes[number])=>{
+      if(labels.has(n.id))return;
+      const isImportantFocus=importantNode(n);
+      if(globe&&!isImportantFocus&&globeExtraLabels>=globeNodeLabelCap)return;
+      const singleCue=crossCues?.singletonByNode.get(n.id);
+      const neighborSubtag=neighborSubtagByNode?.get(n.id);
+      const tagShortName=singleCue?.shortName??neighborSubtag?.shortName;
+      const isSel=visualSelected.has(n.id);
+      const coreR=nodeCoreRadius(nodePaint.get(n.id)?.level,isSel,isNebula);
+      const visualR=Math.max(
+        coreR,
+        isSel?coreR+4.4:0,
+        props.neighborhoodFocus===n.id?coreR+7.2:0,
+        singleCue?singleCue.radius+1.2:0,
+      );
+      const offsetX=Math.max(8,Math.ceil(visualR+5));
+      const w=Math.ceil(captions.node(nodeCaption(n.name)).advance*1.06)+10;
+      const subW=tagShortName?estimateCaptionWidth(tagShortName,10)+14:0;
+      const tallW=Math.max(w,subW);
+      const padX=globe&&!isImportantFocus?8:2;
+      const padY=globe&&!isImportantFocus?5:0;
+      const tryBox=(box:Rect)=>pointInRect({x:box.x,y:box.y},safeArea,-6)&&box.x+box.width<=safeArea.x+safeArea.width+6&&
+        (isImportantFocus||!hitsHud(box))&&reserve(box,true);
+      const place=(box:Rect,left:boolean,subtag?:boolean)=>{
+        labels.set(n.id,{left,offsetX,subtag,box:offsetBox(box,n.at,-1)});
+        if(globe&&!isImportantFocus)globeExtraLabels++;
+      };
+      if(tagShortName){
+        const rightTall={x:n.at.x+offsetX-2,y:n.at.y-13,width:tallW+4,height:32};
+        if(tryBox(rightTall)){place(rightTall,false,true);return;}
+        const leftTall={x:n.at.x-offsetX-tallW-2,y:n.at.y-13,width:tallW+4,height:32};
+        if(tryBox(leftTall)){place(leftTall,true,true);return;}
+      }
+      const rightBox={x:n.at.x+offsetX-padX,y:n.at.y-13-padY,width:w+padX*2,height:20+padY*2};
+      const leftBox={...rightBox,x:n.at.x-offsetX-w-padX};
+      if(tryBox(rightBox)){
+        place(rightBox,false);
+      }else if(tryBox(leftBox)){
+        place(leftBox,true);
+      }else if(focusIds.has(n.id)||n.id===hovered){
+        labels.set(n.id,{left:false,offsetX,fallback:true,box:offsetBox(rightBox,n.at,-1)});
+      }
+    };
+    const rankFirst=(n:typeof nodes[number])=>n.id===hovered||n.labelPriority>=3||visualSelected.has(n.id);
+    if(refreshInformation){
+      for(const n of labelCandidates)if(rankFirst(n))placeNodeLabel(n);
+    }else{
+      for(const n of visibleNodes){
+        if(labels.has(n.id)||!readableNode(n)||!rankFirst(n))continue;
         const isSel=visualSelected.has(n.id);
         const coreR=nodeCoreRadius(nodePaint.get(n.id)?.level,isSel,isNebula);
         const visualR=Math.max(coreR,isSel?coreR+4.4:0,props.neighborhoodFocus===n.id?coreR+7.2:0);
         labels.set(n.id,{left:false,offsetX:Math.max(8,Math.ceil(visualR+5))});
       }
     }
-  } else {
-    // Place focus/hovered node labels first so cluster badges and deck titles never displace focal node names.
-    for(const n of labelCandidates)if(n.id===hovered||n.labelPriority>=3)placeNodeLabel(n);
-  }
-  const clusterVisible=(cue:NonNullable<typeof crossCues>['clusters'][number])=>{
-    if(cue.polygon)return lineVisible(cue.polygon);
-    if(!cue.center||cue.screenRadius===undefined)return false;
-    const r=cue.screenRadius;
-    return cue.center.x+r>=-80&&cue.center.x-r<=size.width+80&&cue.center.y+r>=-30&&cue.center.y-r<=size.height+30;
-  };
-  const clusterBadges=new Map<string,Point>();
-  if(crossCues?.clusters.length&&!simpleInk){
-    const visibleNodeIds=new Set(shownNodes.map(n=>n.id));
-    for(const cue of crossCues.clusters){
-      if(!clusterVisible(cue)||!cue.memberNodeIds.some(id=>visibleNodeIds.has(id)))continue;
-      clusterBadges.set(cue.groupId,placeClusterBadge(cue,frame,reserve));
+    const clusterVisible=(cue:NonNullable<typeof crossCues>['clusters'][number])=>{
+      if(cue.polygon)return lineVisible(cue.polygon);
+      if(!cue.center||cue.screenRadius===undefined)return false;
+      const r=cue.screenRadius;
+      return cue.center.x+r>=-80&&cue.center.x-r<=size.width+80&&cue.center.y+r>=-30&&cue.center.y-r<=size.height+30;
+    };
+    const clusterBadges=new Map<string,Point>();
+    if(crossCues?.clusters.length&&refreshInformation){
+      const visibleNodeIds=new Set(visibleNodes.map(n=>n.id));
+      for(const cue of crossCues.clusters){
+        if(!clusterVisible(cue)||!cue.memberNodeIds.some(id=>visibleNodeIds.has(id)))continue;
+        clusterBadges.set(cue.groupId,placeClusterBadge(cue,frame,reserve));
+      }
     }
-  }
-  const layeredTitles=new Map<string,{x:number;y:number;align:'start'|'end'}>();
-  if(mode==='layered'){
-    if(!renderMotion||lockedLayeredTitlesRef.current.size===0){
-      const nextLock=new Map<string,Pick<PlatformTitlePlacement,'cornerIdx'|'align'|'dy'>>();
+    if(mode==='layered'&&refreshInformation){
       const priority=(g:typeof groups[number])=>{
         if(visualSelected.has(g.id)||hovered===g.id||props.neighborhoodFocus===g.id)return 3;
         if(!g.dimmed&&(neighbors.groups.has(g.id)||g.parent==null))return 2;
@@ -1586,6 +1721,7 @@ function SpatialScene(props:GranularSpatialProps){
         return a.id.localeCompare(b.id);
       });
       for(const g of ordered){
+        if(layeredTitles.has(g.id))continue;
         const geom=deckGeometries.get(g.id);
         if(!geom)continue;
         const prio=priority(g);
@@ -1593,132 +1729,151 @@ function SpatialScene(props:GranularSpatialProps){
         if(prio===0&&(geom.visuals.spanW<76||geom.visuals.spanH<46))continue;
         if(prio<=1&&geom.visuals.spanW<64&&geom.visuals.spanH<44)continue;
         const ink=captions.group(groupCaption(g.name));
-        let placed=placePlatformTitle(geom.poly,ink,frame,box=>!hitsHud(box)&&reserve(box,true));
-        if(!placed&&prio>=3){
-          placed=placePlatformTitle(geom.poly,ink,frame,box=>reserve(box,true));
-        }
+        let bounds:Rect|undefined;
+        const tryReserve=(box:Rect,allowHud=false)=>{
+          if((!allowHud&&hitsHud(box))||!reserve(box,true))return false;
+          bounds=box;
+          return true;
+        };
+        let placed=placePlatformTitle(geom.poly,ink,frame,box=>tryReserve(box));
+        if(!placed&&prio>=3)placed=placePlatformTitle(geom.poly,ink,frame,box=>tryReserve(box,true));
         if(placed){
           layeredTitles.set(g.id,{x:placed.x,y:placed.y,align:placed.align});
-          nextLock.set(g.id,{cornerIdx:placed.cornerIdx,align:placed.align,dy:placed.dy});
+          nextLayeredTitles.set(g.id,{...placed,box:offsetBox(bounds!,geom.poly[placed.cornerIdx],-1)});
         }
       }
-      lockedLayeredTitlesRef.current=nextLock;
-    } else {
-      // Freeze the pre-drag visible deck title set and corner anchors while orbiting for 60fps zero-flicker motion.
-      for(const [id,saved] of lockedLayeredTitlesRef.current){
-        const geom=deckGeometries.get(id);
-        if(!geom)continue;
-        const corner=geom.poly[saved.cornerIdx];
-        if(!corner||!visible(corner))continue;
-        layeredTitles.set(id,{x:corner.x+(saved.align==='end'?-5:5),y:corner.y+saved.dy,align:saved.align});
-      }
     }
-  }
-  const sphereMarks=mode==='sphere'
-    ?groups.filter(g=>(isNebula||g.parent!=null)&&!(globe&&g.id===soleWrapperId&&!scene.collapsedGroupIds.has(g.id)))
-    :[];
-  const starSize=(id:string)=>scene.collapsedGroupIds.has(id)
-    ?7.5+Math.min(4,Math.log2(1+(naturalWorld.shape.surface?.patches.get(id)?.nodeCount??0))*0.66):3.6;
-  const sphereTitleAnchor=new Map<string,{at:Point;occluded:boolean}>();
-  const sphereTitles=new Map<string,{x:number;y:number;align:'start'|'end'|'middle';text:string;width:number;pill:boolean}>();
-  for(const g of sphereMarks){
-    const collapsed=scene.collapsedGroupIds.has(g.id);
-    if(globe&&!collapsed){
-      const titleDir=globe.patches.get(g.id)?.titleDir;
-      const at=titleDir?project(scale(titleDir,globe.radius)):g.at;
-      const occluded=((at.depth-globeDepth)/globe.radius)<-0.02;
-      sphereTitleAnchor.set(g.id,{at,occluded});
-      continue;
-    }
-    sphereTitleAnchor.set(g.id,{at:g.at,occluded:g.occluded});
-    if(!visible(g.at))continue;
-    if(g.occluded&&!collapsed&&!(focusIds.has(g.id)||hovered===g.id))continue;
-    if(!useFrozenLabels){
-      const r=starSize(g.id)+2;
-      reserve({x:g.at.x-r,y:g.at.y-r,width:2*r,height:2*r});
-    }
-  }
-  const sphereMarkPriority=(g:typeof groups[number])=>{
-    if(focusIds.has(g.id)||hovered===g.id||(!isSelectedScope&&props.aiTargetsActive&&props.aiTargets?.has(g.id)))return 4;
-    if(scene.collapsedGroupIds.has(g.id))return 3;
-    if(primaryChapters.has(g.id))return 2;
-    return 1;
-  };
-  const useFrozenSphereTitles=simpleInk&&lockedSphereTitlesRef.current.size>0;
-  for(const g of [...sphereMarks].sort((a,b)=>{
-    const p=sphereMarkPriority(b)-sphereMarkPriority(a);
-    if(p)return p;
-    if(Math.abs(b.at.depth-a.at.depth)>4)return b.at.depth-a.at.depth;
-    return a.id.localeCompare(b.id);
-  })){
-    const collapsed=scene.collapsedGroupIds.has(g.id);
-    const anchorInfo=sphereTitleAnchor.get(g.id)??{at:g.at,occluded:g.occluded};
-    if(!visible(anchorInfo.at))continue;
-    const isPrimary=primaryChapters.has(g.id);
-    const parentEmph=Boolean(g.parent&&(focusIds.has(g.parent)||hovered===g.parent));
-    const emph=focusIds.has(g.id)||hovered===g.id||(!isSelectedScope&&props.aiTargetsActive&&props.aiTargets?.has(g.id));
-    const nearRimStar=Boolean(globe&&collapsed&&scene.nodeIds.size===0&&((g.at.depth-globeDepth)/globe.radius>-0.28));
-    if(anchorInfo.occluded&&!emph&&!nearRimStar)continue;
-    if(useFrozenSphereTitles){
-      if(!lockedSphereTitlesRef.current.has(g.id)&&!emph&&!collapsed&&!isPrimary)continue;
+    const sphereMarkPriority=(g:typeof groups[number])=>{
+      if(focusIds.has(g.id)||hovered===g.id||(!isSelectedScope&&props.aiTargetsActive&&props.aiTargets?.has(g.id)))return 4;
+      if(scene.collapsedGroupIds.has(g.id))return 3;
+      if(primaryChapters.has(g.id))return 2;
+      return 1;
+    };
+    if(refreshInformation)for(const g of [...sphereMarks].sort((a,b)=>{
+      const p=sphereMarkPriority(b)-sphereMarkPriority(a);
+      if(p)return p;
+      if(Math.abs(b.at.depth-a.at.depth)>4)return b.at.depth-a.at.depth;
+      return a.id.localeCompare(b.id);
+    })){
+      if(sphereTitles.has(g.id))continue;
+      const collapsed=scene.collapsedGroupIds.has(g.id);
+      const anchorInfo=sphereTitleAnchor.get(g.id)??{at:g.at,occluded:g.occluded};
+      if(!visible(anchorInfo.at))continue;
+      const isPrimary=primaryChapters.has(g.id);
+      const parentEmph=Boolean(g.parent&&(focusIds.has(g.parent)||hovered===g.parent));
+      const emph=focusIds.has(g.id)||hovered===g.id||(!isSelectedScope&&props.aiTargetsActive&&props.aiTargets?.has(g.id));
+      const nearRimStar=Boolean(globe&&collapsed&&scene.nodeIds.size===0&&((g.at.depth-globeDepth)/globe.radius>-0.28));
+      if(anchorInfo.occluded&&!emph&&!nearRimStar)continue;
+      if(globe&&!collapsed&&!isPrimary&&!globeZoomedIn&&!emph&&!parentEmph)continue;
       const text=globe?sphereChapterCaption(g.name,emph||globeZoomedIn):groupCaption(g.name);
       const pill=Boolean(globe&&!collapsed&&isPrimary||globe&&collapsed);
       const textW=Math.ceil(captions.group(text).advance);
       const w=pill?textW+20:textW+8;
+      const h=pill?21:19;
       const offset=starSize(g.id)+(pill?8:7);
       const ax=anchorInfo.at.x,ay=anchorInfo.at.y;
-      sphereTitles.set(g.id,pill&&!collapsed
-        ?{x:ax,y:ay-4,align:'middle',text,width:w,pill}
+      const candidates:Array<{x:number;y:number;align:'start'|'end'|'middle';box:Rect}>=pill&&!collapsed
+        ?[
+          {x:ax,y:ay-4,align:'middle',box:{x:ax-w/2-2,y:ay-4-h/2-2,width:w+4,height:h+4}},
+          {x:ax,y:ay-16,align:'middle',box:{x:ax-w/2-2,y:ay-16-h/2-2,width:w+4,height:h+4}},
+          {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-2,y:ay-h/2-2,width:w+4,height:h+4}},
+        ]
         :!collapsed&&globe
-        ?{x:ax,y:ay-2,align:'middle',text,width:w,pill}
-        :{x:ax+offset,y:ay,align:'start',text,width:w,pill});
-      continue;
-    }
-    if(globe&&!collapsed&&!isPrimary&&!globeZoomedIn&&!emph&&!parentEmph)continue;
-    const text=globe?sphereChapterCaption(g.name,emph||globeZoomedIn):groupCaption(g.name);
-    const pill=Boolean(globe&&!collapsed&&isPrimary||globe&&collapsed);
-    const textW=Math.ceil(captions.group(text).advance);
-    const w=pill?textW+20:textW+8;
-    const h=pill?21:19;
-    const offset=starSize(g.id)+(pill?8:7);
-    const ax=anchorInfo.at.x,ay=anchorInfo.at.y;
-    const candidates:Array<{x:number;y:number;align:'start'|'end'|'middle';box:Rect}>=pill&&!collapsed
-      ?[
-        {x:ax,y:ay-4,align:'middle',box:{x:ax-w/2-2,y:ay-4-h/2-2,width:w+4,height:h+4}},
-        {x:ax,y:ay-16,align:'middle',box:{x:ax-w/2-2,y:ay-16-h/2-2,width:w+4,height:h+4}},
-        {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-2,y:ay-h/2-2,width:w+4,height:h+4}},
-      ]
-      :!collapsed&&globe
-      ?[
-        {x:ax,y:ay-2,align:'middle',box:{x:ax-w/2-2,y:ay-2-h/2-2,width:w+4,height:h+4}},
-        {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-2,y:ay-h/2-2,width:w+4,height:h+4}},
-      ]
-      :[
-        {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-4,y:ay-h/2-2,width:w+4,height:h+4}},
-        {x:ax-offset,y:ay,align:'end',box:{x:ax-offset-w,y:ay-h/2-2,width:w+4,height:h+4}},
-        {x:ax,y:ay-offset-8,align:'middle',box:{x:ax-w/2-2,y:ay-offset-8-h/2-2,width:w+4,height:h+4}},
-      ];
-    for(const cand of candidates){
-      if(!pointInRect({x:cand.box.x,y:cand.box.y},safeArea,-10)||cand.box.x+cand.box.width>safeArea.x+safeArea.width+10||
-        hitsHud(cand.box)||!reserve(cand.box,true))continue;
-      sphereTitles.set(g.id,{x:cand.x,y:cand.y,align:cand.align,text,width:w,pill});
-      break;
-    }
-    if((emph||(collapsed&&!anchorInfo.occluded))&&!sphereTitles.has(g.id)){
-      sphereTitles.set(g.id,{x:ax+(pill&&!collapsed?0:offset),y:ay,align:pill&&!collapsed?'middle':'start',text,width:w,pill});
-    }
-  }
-  if(!simpleInk)lockedSphereTitlesRef.current=new Set(sphereTitles.keys());
-  if(!useFrozenLabels){
-    for(const n of labelCandidates)if(!(n.id===hovered||n.labelPriority>=3))placeNodeLabel(n);
-    if(!simpleInk){
-      const nextNodeLock=new Map<string,{left:boolean;offsetX:number;subtag?:boolean}>();
-      for(const [id,val] of labels){
-        if(!val.fallback)nextNodeLock.set(id,{left:val.left,offsetX:val.offsetX,subtag:val.subtag});
+        ?[
+          {x:ax,y:ay-2,align:'middle',box:{x:ax-w/2-2,y:ay-2-h/2-2,width:w+4,height:h+4}},
+          {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-2,y:ay-h/2-2,width:w+4,height:h+4}},
+        ]
+        :[
+          {x:ax+offset,y:ay,align:'start',box:{x:ax+offset-4,y:ay-h/2-2,width:w+4,height:h+4}},
+          {x:ax-offset,y:ay,align:'end',box:{x:ax-offset-w,y:ay-h/2-2,width:w+4,height:h+4}},
+          {x:ax,y:ay-offset-8,align:'middle',box:{x:ax-w/2-2,y:ay-offset-8-h/2-2,width:w+4,height:h+4}},
+        ];
+      const place=(x:number,y:number,align:SphereTitle['align'],box:Rect)=>{
+        sphereTitles.set(g.id,{x,y,align,text,width:w,pill});
+        nextSphereTitles.set(g.id,{x:x-ax,y:y-ay,align,text,width:w,pill,box:offsetBox(box,anchorInfo.at,-1)});
+      };
+      for(const cand of candidates){
+        if(!pointInRect({x:cand.box.x,y:cand.box.y},safeArea,-10)||cand.box.x+cand.box.width>safeArea.x+safeArea.width+10||
+          hitsHud(cand.box)||!reserve(cand.box,true))continue;
+        place(cand.x,cand.y,cand.align,cand.box);
+        break;
       }
-      lockedNodeLabelsRef.current=nextNodeLock;
+      if((emph||(collapsed&&!anchorInfo.occluded))&&!sphereTitles.has(g.id)){
+        const centered=pill&&!collapsed, x=ax+(centered?0:offset);
+        place(x,ay,centered?'middle':'start',{x:centered?x-w/2:x,y:ay-h/2,width:w,height:h});
+      }
     }
-  }
+    if(refreshInformation)for(const n of labelCandidates)if(!rankFirst(n))placeNodeLabel(n);
+
+    if(labelObstacles){
+      const candidates=relationLines.filter(line=>!retainedCounts.has(line.id)).sort((a,b)=>
+        Number(b.highlighted)-Number(a.highlighted)||(globe?b.count-a.count:0)||a.id.localeCompare(b.id));
+      if(globe&&scene.nodeIds.size>500){
+        const budget=Math.max(24,Math.floor(width*height/15000))-retainedCounts.size;
+        const important=candidates.findIndex(line=>!line.highlighted);
+        if(important>=0)candidates.length=Math.min(candidates.length,Math.max(budget,important));
+      }
+      for(const line of relationLines){
+        for(const p of [line.screen[0],line.screen.at(-1)!])labelObstacles.add({x:p.x-4,y:p.y-4,width:8,height:8});
+      }
+      for(const line of candidates){
+        const width=countWidth(line.count);
+        let position;
+        if(mode==='sphere'){
+          position=labelOnPolyline(line.screen,frame,width,16,box=>!labelObstacles.collides(box,2));
+          if(!position&&line.highlighted)position=labelOnPolyline(line.screen,frame,width,16,box=>!hitsHud(box));
+        }else{
+          const xs=line.screen.map(p=>p.x),ys=line.screen.map(p=>p.y),x=Math.min(...xs),y=Math.min(...ys);
+          const masks=labelObstacles.query({x,y,width:Math.max(...xs)-x,height:Math.max(...ys)-y},width);
+          const spans=line.runs.filter(run=>!run.occluded);
+          const obstacleSets=line.highlighted?[masks,hudOcclusions]:[masks];
+          for(const obstacles of obstacleSets){
+            for(const span of spans){
+              position=polylineLabel(span.points,frame,obstacles,width,16);
+              if(position)break;
+            }
+            if(position)break;
+          }
+        }
+        if(!position)continue;
+        labelObstacles.add(relationLabelBounds(position,width,16));
+        addCount(line,position);
+        nextCounts.set(line.id,nearestPolylineRatio(line.screen,position));
+      }
+    }else for(const line of relationLines){
+      if(!line.highlighted||retainedCounts.has(line.id))continue;
+      const position=samplePolylineAt(line.screen,.5);
+      if(position&&visible(position))addCount(line,position);
+    }
+    const nextFreeze=refreshInformation?{scene,nodes:new Map([...labels].filter(([,label])=>label.box)),
+      decks:nextLayeredTitles,sphere:nextSphereTitles,counts:nextCounts}:undefined;
+    return {labels,layeredTitles,sphereTitles,sphereMarks,deckGeometries,clusterBadges,clusterVisible,relationCounts,labelObstacles,nextFreeze};
+  },[refreshInformation,previousInformation,scene,nodes,groups,visibleLines,frame,safeArea,size.width,size.height,camera,
+    isNebula,mode,globe,globeDepth,fullWorldFit.zoom,denseGlobe,naturalWorld.shape.surface,soleWrapperId,primaryChapters,
+    props.occlusions,props.endpointPaths,props.neighborhoodFocus,props.aiTargets,props.aiTargetsActive,isSelectedScope,
+    hovered,visualSelected,focusIds,nodePaint,crossCues,neighborSubtagByNode,index.incidentEdges,captions,neighbors]);
+  const {labels,layeredTitles,sphereTitles,sphereMarks,deckGeometries,clusterBadges,clusterVisible,relationCounts,labelObstacles,nextFreeze}=information;
+  useLayoutEffect(()=>{
+    if(inMotion||nextFreeze!==frozenInformation.current)refreshClock.current={scene,clock:refreshPlan.clock};
+    if(nextFreeze)frozenInformation.current=nextFreeze;
+  });
+
+  const batchDots=Boolean(simplifyDetails&&nodes.length>=150);
+  const anchorCutoff=refiningInk?nodes.length-Math.floor(nodes.length*detailRatio):nodes.length;
+  const orbitDots=new Map<string,{color:string;radius:number;alpha:number;paths:string[]}>();
+  const shownNodes=nodes.filter((n,i)=>{
+    if(!visible(n.at))return false;
+    if(!batchDots||i>=anchorCutoff||n.labelPriority>=3||visualSelected.has(n.id)||labels.has(n.id))return true;
+    const paint=nodePaint.get(n.id);
+    const alpha=n.alpha<.31?.22:n.alpha<.58?.44:.86;
+    const color=nodeAccent(n.id),radius=nodeCoreRadius(paint?.level,false,isNebula);
+    const key=color+'/'+radius+'/'+alpha;
+    let dots=orbitDots.get(key);
+    if(!dots)orbitDots.set(key,dots={color,radius,alpha,paths:[]});
+    dots.paths.push('M'+Math.round(n.at.x*10)/10+','+Math.round(n.at.y*10)/10+'h.03');
+    return false;
+  });
+
   const sphereFrameInk=globe?projectSphericalFrames({
     frames:globe.frames,
     radius:globe.radius,
@@ -1736,83 +1891,9 @@ function SpatialScene(props:GranularSpatialProps){
     dimmedGroups:new Set(groups.filter(g=>g.dimmed).map(g=>g.id)),
     hovered:hovered??null,
     aiTargets:!isSelectedScope&&props.aiTargetsActive?props.aiTargets:undefined,
-    simpleInk,
+    simpleInk:simplifyDetails,
     lightGrid:props.lightGrid,
   }):null;
-  const relationLines=scene.relations.length?visibleLines.filter(l=>l.kind==='relation').sort((a,b)=>
-    (globe?Number(b.highlighted)-Number(a.highlighted)||b.count-a.count:0)||a.id.localeCompare(b.id)):[];
-  if(!simpleInk&&globe&&scene.nodeIds.size>500){
-    // Keep the count badges readable in a dense overview. Each relation
-    // remains selectable even when there is no room for its badge.
-    const budget=Math.max(24,Math.floor(width*height/15000));
-    const important=relationLines.findIndex(line=>!line.highlighted);
-    if(important>=0)relationLines.length=Math.min(relationLines.length,Math.max(budget,important));
-  }
-  if(!simpleInk&&labelObstacles){
-    for(const line of relationLines){
-      for(const p of [line.screen[0],line.screen.at(-1)!])labelObstacles.add({x:p.x-4,y:p.y-4,width:8,height:8});
-    }
-  }
-  const relationCounts=simpleInk
-    ?(lockedRelationCountsRef.current.size>0
-      ?relationLines.flatMap(line=>{
-        const savedRatio=lockedRelationCountsRef.current.get(line.id);
-        if(savedRatio===undefined&&!line.highlighted)return [];
-        const position=samplePolylineAt(line.screen,savedRatio??0.5);
-        if(!position||!visible(position))return [];
-        return [{
-          id:line.id,
-          count:line.count,
-          width:Math.max(20,String(line.count).length*7+10),
-          position,
-          dimmed:line.dimmed,
-          highlighted:line.highlighted,
-          related:neighbors.summaries.has(line.id),
-        }];
-      })
-      :[])
-    :relationLines.flatMap(line=>{
-      const width=Math.max(20,String(line.count).length*7+10);
-      let position;
-      if(mode==='sphere'){
-        position=labelOnPolyline(line.screen,frame,width,16,box=>!labelObstacles!.collides(box,2));
-        if(!position&&line.highlighted)position=labelOnPolyline(line.screen,frame,width,16,box=>!hitsHud(box));
-      }else{
-        const xs=line.screen.map(p=>p.x),ys=line.screen.map(p=>p.y),x=Math.min(...xs),y=Math.min(...ys);
-        const masks=labelObstacles!.query({x,y,width:Math.max(...xs)-x,height:Math.max(...ys)-y},width);
-        const spans=line.runs.filter(run=>!run.occluded);
-        const obstacleSets=line.highlighted?[masks,props.occlusions??[]]:[masks];
-        for(const obstacles of obstacleSets){
-          for(const span of spans){
-            position=polylineLabel(span.points,frame,obstacles,width,16);
-            if(position)break;
-          }
-          if(position)break;
-        }
-      }
-      if(!position)return [];
-      labelObstacles!.add(relationLabelBounds(position,width,16));
-      return [{
-        id:line.id,
-        count:line.count,
-        width,
-        position,
-        dimmed:line.dimmed,
-        highlighted:line.highlighted,
-        related:neighbors.summaries.has(line.id),
-      }];
-    });
-  if(!simpleInk){
-    const nextRelLock=new Map<string,number>();
-    if(relationCounts.length){
-      const screenById=new Map(relationLines.map(l=>[l.id,l.screen]));
-      for(const r of relationCounts){
-        const pts=screenById.get(r.id);
-        if(pts)nextRelLock.set(r.id,nearestPolylineRatio(pts,r.position));
-      }
-    }
-    lockedRelationCountsRef.current=nextRelLock;
-  }
   const mountedGroupSet=useMemo(()=>new Set(groups.map(g=>g.id)),[groups]);
   const offscreenArrows=useMemo(()=>{
     if(!props.aiTargetsActive||!props.aiTargets?.size||!size.width)return [];
@@ -1935,7 +2016,7 @@ function SpatialScene(props:GranularSpatialProps){
           const cur=ref.current;
           const pivot=resolveCenterOrbitPivot(cur);
           setManual(e.shiftKey?panCamera(cur,delta[0],delta[1])
-            :orbitSpatialCamera(cur,delta[0],delta[1],pivot,mode==='sphere'?SPHERE_PITCH_BOUNDS:undefined),true);
+            :orbitSpatialCamera(cur,delta[0],delta[1],pivot,isNebula||mode==='sphere'?SPHERE_PITCH_BOUNDS:undefined),true);
         }
       }else if(e.key==='+'||e.key==='='||e.key==='-'){nebulaInterruptFinalizeRef.current?.();stopInertia();setManual(zoomCamera(ref.current,e.key==='-'?1/1.2:1.2),true);}
       else if(e.key==='Home'){nebulaInterruptFinalizeRef.current?.();stopInertia();moveCameraTo(fitSpatialScene(world,globe&&!isSelectedScope?undefined:scene,width,height,globe?.layoutKind==='cap'?undefined:ref.current,visibleGroupIds),true);}
@@ -1945,7 +2026,7 @@ function SpatialScene(props:GranularSpatialProps){
     }}>
     {globe&&(()=>{const center=project(origin);return <circle className="sphere-reference" data-sphere-reference
       cx={center.x} cy={center.y} r={globe.radius*camera.zoom} aria-hidden="true"/>;})()}
-    {sphereFrameInk&&(simpleInk
+    {sphereFrameInk&&(simplifyDetails
       ?<g className="sphere-patch-motion" pointerEvents="none" aria-hidden="true" data-sphere-frame-batches={sphereFrameInk.motionBatches.length}>
         {sphereFrameInk.motionBatches.map(b=><path key={b.key} className="sphere-patch-ink" d={b.paths.join(' ')}
           style={{stroke:b.color,strokeWidth:b.width,strokeOpacity:b.alpha}}/>)}
@@ -2034,7 +2115,7 @@ function SpatialScene(props:GranularSpatialProps){
     </g>}
     {mode==='layered'&&visibleLines.map(line=>line.branches?.map(branch=>{
       if(!branch.ink)return null;
-      if(inMotion&&batches?.ids.has(line.id)&&!branch.highlighted)return null;
+      if(batches?.ids.has(line.id)&&!branch.highlighted)return null;
       const ids=branch.memberEdgeIds,selectedObject=ids.length===1?ids[0]:line.id;
       const color=linePaint.get(line.id)![branch.side];
       const points=branch.screen.map(p=>p.x+','+p.y).join(' ');
@@ -2049,8 +2130,7 @@ function SpatialScene(props:GranularSpatialProps){
       </g>;
     }))}
     {visibleLines.map(l=>{
-      const isBatched=Boolean(batches?.ids.has(l.id));
-      if(isBatched&&(globe||inMotion))return null;
+      if(batches?.ids.has(l.id))return null;
       const arrowLine=l.deckRoute?.trunk??l.screen;
       const mid=Math.max(1,Math.floor(arrowLine.length/2)),a=arrowLine[mid-1],b=arrowLine[mid];
       if(!a||!b)return null;
@@ -2058,20 +2138,15 @@ function SpatialScene(props:GranularSpatialProps){
       const angle=Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI;
       const onPath=pathIds.has(l.id);
       const ink=linePaint.get(l.id)!;
-      if(denseGlobe&&!l.highlighted&&l.kind==='edge'&&!l.crossSubgraph&&!visualSelected.has(l.id)){
-        const len=Math.hypot(b.x-a.x,b.y-a.y)||1,dx=(b.x-a.x)/len,dy=(b.y-a.y)/len;
-        const arrow=l.directed?svgPath([
-          {x:at.x-dx*3-dy*2.7,y:at.y-dy*3+dx*2.7},
-          {x:at.x+dx*4,y:at.y+dy*4},
-          {x:at.x-dx*3+dy*2.7,y:at.y-dy*3-dx*2.7},
-        ]):'';
+      if(denseGlobe&&!l.highlighted&&l.kind==='edge'&&!l.crossSubgraph&&!lineHasOwnInk(l.id)){
+        const arrow=showsOrbitArrow(l,Boolean(globe))?openOrbitArrow(arrowLine):'';
         const sparseD=l.screenBeziers?.length?svgBezierPath(l.screenBeziers):svgPath(l.screen);
         return <path key={l.id} data-space-object={l.id} data-spatial-edge={l.id} data-granular-line={l.kind}
           data-directed={l.directed} className="sphere-sparse-stroke" role="button" tabIndex={0} aria-label={l.name}
           d={sparseD+arrow} stroke={ink.source} strokeWidth={l.runs[0]?.width} opacity={l.arrowAlpha}/>;
       }
       const from=l.screen[0],to=l.screen.at(-1)!;
-      const gradient=!isBatched&&(!globe||!inMotion||l.highlighted)&&ink.source!==ink.target&&(from.x!==to.x||from.y!==to.y)&&l.kind!=='outside';
+      const gradient=(!globe||!inMotion||l.highlighted)&&ink.source!==ink.target&&(from.x!==to.x||from.y!==to.y)&&l.kind!=='outside';
       const target=l.kind==='outside'?palette.outside:ink.target;
       const runs=onPath?[{points:l.screen,alpha:1,width:l.id===activeStep?3.6:2.6,dashed:false,occluded:false}]:l.runs;
       const smoothStroke=l.screenBeziers?.length
@@ -2097,12 +2172,12 @@ function SpatialScene(props:GranularSpatialProps){
         {l.deckRoute&&runs[0]?(['source','trunk','target'] as const).map(part=><polyline key={part}
           className="line-ink" data-original-section={part} points={l.deckRoute![part].map(p=>p.x+','+p.y).join(' ')}
           style={{strokeWidth:part==='trunk'?runs[0].width:Math.min(runs[0].width,1.6),strokeOpacity:runs[0].alpha}}/>):
-        !isBatched&&runs.map((r,i)=><path key={i} className="line-ink" data-occluded={r.occluded||undefined}
+        runs.map((r,i)=><path key={i} className="line-ink" data-occluded={r.occluded||undefined}
           d={runs.length===1&&!r.occluded&&hitPath?hitPath:(smoothStroke||svgPath(r.points))}
           style={{strokeWidth:l.kind==='relation'?`calc(${r.width}px + var(--relation-width-add, 0px))`:r.width,
             strokeOpacity:r.alpha,strokeDasharray:r.dashed?'4 5':l.kind==='outside'&&!visualSelected.has(l.id)?'6 4':undefined}}/>)}
         {l.compacted&&<path className="compacted-edge-mark" d={svgPath(l.screen.slice(4,11))}/>}
-        {l.directed&&(!globe||l.kind==='relation'||l.highlighted||l.contextVisible||!l.crossSubgraph)&&<path className="line-arrow" opacity={onPath?1:l.arrowAlpha} pointerEvents="none" d="M-4,-3 L4,0 L-4,3 Z" transform={`translate(${at.x} ${at.y}) rotate(${angle})`}/>}
+        {showsOrbitArrow(l,Boolean(globe))&&<path className="line-arrow" opacity={onPath?1:l.arrowAlpha} pointerEvents="none" d="M-4,-3 L4,0 L-4,3 Z" transform={`translate(${at.x} ${at.y}) rotate(${angle})`}/>}
         {l.kind==='outside'&&visible(at)&&<text className="relation-count" x={at.x+4} y={at.y-4} opacity={l.arrowOccluded?.36:1}>画布外</text>}
       </g>;
     })}

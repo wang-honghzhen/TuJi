@@ -56,11 +56,16 @@ const intersects = (a: Rect, b: Rect) => a.x <= b.x + b.width && a.x + a.width >
   && a.y <= b.y + b.height && a.y + a.height >= b.y;
 
 export function prepareRelationCurve(curve: Cubic) {
-  const xs = curve.map(p => p.x), ys = curve.map(p => p.y);
+  const x = extrema(curve, 'x'), y = extrema(curve, 'y');
+  const xs = x.map(t => coordinate(curve, 'x', t)), ys = y.map(t => coordinate(curve, 'y', t));
   const bounds = { x: Math.min(...xs), y: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
-  return { curve, bounds, x: extrema(curve, 'x'), y: extrema(curve, 'y'), middle: anchor(curve, .5) };
+  return { curve, bounds, x, y, middle: anchor(curve, .5) };
 }
 type PreparedCurve = ReturnType<typeof prepareRelationCurve>;
+
+export function relationCurveInViewport(path: PreparedCurve, area: Rect, margin: number) {
+  return intersects(path.bounds, pad(area, margin));
+}
 
 function visibleParameter(path: PreparedCurve, area: Rect, masks: readonly Rect[]): number | undefined {
   if (area.width <= 0 || area.height <= 0 || !intersects(path.bounds, area)) return;
@@ -110,6 +115,13 @@ export function fitLabel(point: Point, area: Rect, masks: Rect[]) {
     }
   }
   return best;
+}
+
+export function relationMiddleLabel(path: PreparedCurve): Point & { angle: number } {
+  const c = path.curve;
+  const tangent = (k: Axis) => .25 * (c[1][k] - c[0][k]) + .5 * (c[2][k] - c[1][k]) + .25 * (c[3][k] - c[2][k]);
+  const radians = Math.atan2(tangent('y'), tangent('x'));
+  return { ...path.middle, angle: ((radians * 180 / Math.PI + 270) % 180) - 90 };
 }
 
 export function relationLabel(path: PreparedCurve, area: Rect, masks: readonly Rect[], width: number, height: number) {

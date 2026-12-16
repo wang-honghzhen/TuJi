@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ProviderConfig } from './providers';
-import { officialDeepSeek, webAccessEnabled, webUrl } from '../webAccess';
+import type { AppSnapshot, Task } from '../domain';
+import { DEFAULT_WEB_BASE_URL, resolveWebSearchAllowed, usableCredential, webCapabilityAvailable, webConnectionHasCredential, webUrl } from '../webAccess';
 import { DomainError, requireValue } from './errors';
 
 // https://api-docs.deepseek.com/guides/search/
@@ -13,6 +14,10 @@ export interface WebData extends Record<string, unknown> {
 }
 export interface WebConnection { baseUrl: string; credential?: string; timeoutMs: number }
 export interface WebCallOptions { signal: AbortSignal; timeoutMs: number; fetcher?: typeof fetch; connection?: WebConnection }
+
+export function requireWebSearchAllowed(state: AppSnapshot, task: Task) {
+  requireValue(resolveWebSearchAllowed(state, task.webSearchAllowed), '本轮未允许联网搜索，未执行外部请求。', 'WEB_SEARCH_DISABLED');
+}
 
 export function webRequest(name: string, args: Record<string, unknown>): Record<string, unknown> {
   requireValue(isWebTool(name), '未知联网函数', 'TOOL_NOT_ALLOWED');
@@ -71,12 +76,10 @@ async function boundedJson(response: Response): Promise<unknown> {
 
 /** One deadline spans the request, body download and at most one transient retry. */
 export async function callWeb(config: ProviderConfig, credential: string, name: string, args: Record<string, unknown>, options: WebCallOptions): Promise<WebData> {
-  requireValue(webAccessEnabled(config), '请在 api-config.json 中配置并开启联网 API', 'TOOL_NOT_ALLOWED');
-  const baseUrl = options.connection?.baseUrl ?? 'https://api.deepseek.com/v1/tools';
-  requireValue(!!options.connection?.credential || officialDeepSeek(config) && baseUrl.replace(/\/+$/, '') === 'https://api.deepseek.com/v1/tools',
-    '请在配置文件中填写独立的联网 API 密钥', 'WEB_AUTH_REQUIRED');
-  credential = options.connection?.credential ?? credential;
-  requireValue(!!credential, '尚未配置 DeepSeek 密钥', 'WEB_AUTH_REQUIRED');
+  const independent = webConnectionHasCredential(options.connection) ? options.connection : undefined;
+  requireValue(webCapabilityAvailable(config, usableCredential(credential), !!independent), '当前模型没有可用的联网服务', 'WEB_AUTH_REQUIRED');
+  const baseUrl = independent?.baseUrl ?? DEFAULT_WEB_BASE_URL;
+  credential = independent?.credential ?? credential;
   const request = webRequest(name, args);
   requireValue(options.timeoutMs > 0, '任务已达到运行时间预算', 'WEB_TIMEOUT');
   const controller = new AbortController(), abort = () => controller.abort();

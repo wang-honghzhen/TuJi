@@ -1,4 +1,3 @@
-import { canvasDirectories } from '@/v3/canvas';
 import { MessagesSquare, PanelRightClose } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -18,18 +17,22 @@ import { NewChatInput } from './components/NewChatInput';
 import { CanvasAiDrawer } from './components/CanvasAiDrawer';
 import { flushDraftActions } from '@/ai/draftTransfers';
 import { panelCommand, usePanelState } from '@/desktop/panelState';
-import { trackCanvasMutation } from './canvasEditFlush';
+import { flushCanvasEdits, trackCanvasMutation } from './canvasEditFlush';
+import { canvasInteractionBlocked } from './canvasInteractionScope';
 import { AiTemporarySidebar } from '@/ai/ui/AiTemporarySidebar';
 import { openGlobalTemporarySession, openTemporarySession } from '@/ai/temporaryWindows';
 import { DraftCanvasLeaveDialog } from './components/DraftCanvasLeaveDialog';
 import { CanvasCreateDialog } from './components/CanvasCreateDialog';
 import { NameDialog } from './components/NameDialog';
-import { modeOf } from '@/v3/design';
+import { MODE_LABELS, modeOf } from '@/v3/design';
+import { isDraftPreviewOnly } from '@/v3/canvasProjection';
 import { GraphActionDialog } from './components/GraphActionDialog';
+import { DocumentDeleteDialog } from './components/DocumentDeleteDialog';
 import { LayoutOrganizeDialog } from './components/LayoutOrganizeDialog';
 import type { CanvasFocusRequest, GraphActionRequest, GraphMutation, GraphMutationResult } from './graphActions';
 import { ownershipNotice } from '@/v3/structure';
 import { useNewUiStore, useSidebarInsets } from './newUiStore';
+import { useSessionSeenStore } from './sessionSeenStore';
 import { getCanvasDocumentIds } from '@/v3/layout';
 import type { Point, GraphState } from '@/v3/types';
 import { bootstrap, DRAFT_ID, emptyGraph, listDocumentMeta } from '@/v3/storage';
@@ -47,6 +50,12 @@ import type { SidebarSearchKind, SidebarSearchValues } from './components/Search
 
 const expandButtonClass = (visible: boolean) => `absolute top-3 z-30 ${visible ? 'opacity-100' : 'opacity-0 pointer-events-none'}`;
 const EMPTY_TARGETS: string[] = [];
+function canvasHistoryVisible(canvasId: string) {
+  const { view, settingsOpen, snapshot } = useAiStore.getState();
+  return view === 'canvas' && !settingsOpen && snapshot?.setupCompleted
+    && snapshot.graph?.canvases.some(canvas => canvas.canvasId === canvasId)
+    && !usePanelState.getState().background && document.visibilityState === 'visible' && document.hasFocus();
+}
 /** Browser records are the one-time migration source. Records written by an older format
  *  cannot be read at all, and the first start must still succeed: report what was skipped
  *  and start from an empty canvas. Browser storage is only read here, never rewritten. */
@@ -92,12 +101,31 @@ export default function NewApp() {
   const [aiDrawerWidth, setAiDrawerWidth] = useState(0);
   const aiExpanded = dockedAi && openAiCanvas === activeCanvasId && !notebookOpen && !inBackground && view === 'canvas';
   const presenting = view === 'canvas' && !dockedAi && !inBackground;
-  const currentCanvas = useRef(activeCanvasId); currentCanvas.current = activeCanvasId;
+  const currentCanvas = useRef(activeCanvasId);
+  const canvasGeneration = useRef(0);
   useEffect(() => { setOpenAiCanvas(undefined); }, [activeCanvasId, view]);
   useEffect(() => { if (notebookOpen || inBackground) setOpenAiCanvas(undefined); }, [notebookOpen, inBackground]);
   const storedTaskId = usePlaybackStore(s => s.byCanvas[activeCanvasId]?.taskId);
   const cursor = usePlaybackStore(s => s.byCanvas[activeCanvasId]?.cursor ?? 1);
   const enteredSessionId = useAiStore(s => s.activeSessionByCanvas[activeCanvasId]);
+  const explicitEnteredSessionId = useAiStore(s => s.enteredSessionByCanvas[activeCanvasId]);
+  const taskList = useAiStore(s => s.snapshot?.tasks);
+  useEffect(() => {
+    const sync = () => {
+      const snapshot = useAiStore.getState().snapshot;
+      if (!snapshot) return;
+      const seen = useSessionSeenStore.getState();
+      seen.syncBaseline(snapshot);
+      const visibleInForeground = !canvas?.isDraft && !inBackground && document.visibilityState === 'visible'
+        && (view === 'chat' || !dockedAi || aiExpanded);
+      if (visibleInForeground && explicitEnteredSessionId && explicitEnteredSessionId === enteredSessionId) {
+        seen.markSessionSeen(explicitEnteredSessionId, snapshot);
+      }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, [canvas?.isDraft, inBackground, view, dockedAi, aiExpanded, explicitEnteredSessionId, enteredSessionId, taskList]);
   const playbackTaskId = useAiStore(s => !canvas?.isDraft && storedTaskId && enteredSessionId &&
     s.snapshot?.tasks.some(t => t.id === storedTaskId && t.sessionId === enteredSessionId) ? storedTaskId : undefined);
   const drawerTaskId = useAiStore(s => dockedAi ? latestSessionTask(s.snapshot, enteredSessionId)?.id : undefined);
@@ -115,17 +143,30 @@ export default function NewApp() {
     if(previous&&previous!==next)void useAiStore.getState().command('presentation.control',{taskId:previous,owner:presentationOwner,action:'background'}).catch(()=>undefined);
   },[presenting,playbackTaskId,activeCanvasId]);
   const initialCanvasChosen = useRef(false), mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const canvasHistoryQueue = useRef<Promise<unknown>>(Promise.resolve());
   const canvasEntryVersion = useRef(0);
   const placementQueue = useRef<Promise<unknown>>(Promise.resolve());
   const originalFields = useRef(new Map<string, string>());
   const composer = useRef<HTMLDivElement>(null);
   const [composerBottomInset, setComposerBottomInset] = useState(360);
   const [migrationError, setMigrationError] = useState('');
+  const readyNotified = useRef(false);
+  const interfaceReady = setupNeeded || Boolean(graphState && canvas) || Boolean(migrationError || serviceError);
+  useEffect(() => {
+    if (!interfaceReady || readyNotified.current) return;
+    const frame = requestAnimationFrame(() => {
+      readyNotified.current = true;
+      window.tujiWindow?.notifyReady?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [interfaceReady]);
   const [skippedLegacy, setSkippedLegacy] = useState('');
   const [pendingNavigation, setPendingNavigation] = useState<{ proceed: () => Promise<void>; draftCanvasId: string } | null>(null);
+  const leavingDraft = useRef(false);
   const [creatingCanvas, setCreatingCanvas] = useState(false);
   const [naming, setNaming] = useState<'canvas' | 'document' | null>(null);
   const [rename, setRename] = useState<{ kind: 'canvas' | 'document'; id: string; original: string } | null>(null);
+  const [deletingDocumentId, setDeletingDocumentId] = useState<string>();
   const [actionRequest, setActionRequest] = useState<GraphActionRequest | null>(null);
   const [organizeRegionId, setOrganizeRegionId] = useState<string | null>(null);
   const [layoutPreviewGraph, setLayoutPreviewGraph] = useState<GraphState | null>(null);
@@ -143,12 +184,62 @@ export default function NewApp() {
   useEffect(() => { if (pendingMigration) void migrateBrowserData()
     .then(result => { if (result.skipped) setSkippedLegacy(result.skipped); })
     .catch(cause => setMigrationError(cause instanceof Error ? cause.message : '旧数据迁移失败')); }, [pendingMigration]);
+  const switchActiveCanvas = useCallback((nextId: string, redirectFrom?: string) => {
+    const transition = canvasHistoryQueue.current.then(async () => {
+      const previous = currentCanvas.current;
+      if (redirectFrom !== undefined && redirectFrom !== previous) return false;
+      if (previous === nextId) return true;
+      const canvasExists = (id: string) => useAiStore.getState().snapshot?.graph?.canvases.some(canvas => canvas.canvasId === id);
+      if (!canvasExists(nextId)) return false;
+      try { await flushCanvasEdits(previous, '画布修改尚未成功保存，请处理编辑错误后再切换画布。'); }
+      catch (cause) { if (canvasExists(previous)) throw cause; }
+      if (!canvasExists(nextId)) return false;
+      await useAiStore.getState().command('graph.userUndo.seal', { canvasId: nextId, reason: 'canvas-switch' }, { reportError: false });
+      currentCanvas.current = nextId;
+      canvasGeneration.current++;
+      setActiveCanvasId(nextId);
+      return true;
+    });
+    canvasHistoryQueue.current = transition.catch(() => undefined);
+    return transition;
+  }, []);
   useEffect(() => {
     if (graphState && (!initialCanvasChosen.current || !graphState.canvases.some(c => c.canvasId === activeCanvasId))) {
       initialCanvasChosen.current = true;
-      setActiveCanvasId(graphState.canvases.find(c => c.isDraft)?.canvasId ?? graphState.canvases[0]?.canvasId ?? DRAFT_ID);
+      const nextId = graphState.canvases.find(c => c.isDraft)?.canvasId ?? graphState.canvases[0]?.canvasId;
+      if (nextId && nextId !== activeCanvasId) void switchActiveCanvas(nextId, activeCanvasId)
+        .catch(cause => setNotice(cause instanceof Error ? cause.message : '切换失败'));
     }
-  }, [graphState, activeCanvasId]);
+  }, [graphState, activeCanvasId, connection, switchActiveCanvas]);
+  useEffect(() => {
+    let mounted = true;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+      const undo = key === 'z' && !event.shiftKey;
+      const redo = event.shiftKey ? key === 'z' : key === 'y';
+      if ((!undo && !redo) || canvasInteractionBlocked(event.target, true)) return;
+      const canvasId = currentCanvas.current, generation = canvasGeneration.current;
+      if (!canvasHistoryVisible(canvasId)) return;
+      event.preventDefault();
+      const stillActive = () => mounted && currentCanvas.current === canvasId && canvasGeneration.current === generation
+        && canvasHistoryVisible(canvasId) && !canvasInteractionBlocked(undefined, true);
+      const operation = canvasHistoryQueue.current.then(async () => {
+        if (!stillActive()) return;
+        await flushCanvasEdits(canvasId);
+        if (!stillActive()) return;
+        const request = mutationQueue.current.then(() => {
+          if (stillActive()) return useAiStore.getState().command(undo ? 'graph.userUndo' : 'graph.userRedo',
+            { canvasId, operationId: `user-history:${crypto.randomUUID()}` }, { reportError: false });
+        });
+        mutationQueue.current = request.catch(() => undefined);
+        await request;
+      });
+      canvasHistoryQueue.current = operation.catch(() => undefined);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => { mounted = false; window.removeEventListener('keydown', onKeyDown); };
+  }, []);
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(''), 5500); return () => clearTimeout(timer); }, [notice]);
   useEffect(() => { setActionRequest(null); setFocusRequest(null); setOrganizeRegionId(null); setLayoutPreviewGraph(null); }, [activeCanvasId]);
   useEffect(() => {
@@ -161,21 +252,25 @@ export default function NewApp() {
   }, [view, dockedAi, Boolean(graphState), activeCanvasId]);
 
   const visibleDocuments = useMemo(() => graphState && canvas ? getCanvasDocumentIds(graphState, canvas) : new Set<string>(), [graphState?.documents, canvas]);
-  const documents = useMemo(() => graphState && canvas ? listDocumentMeta(graphState).filter(doc => modeOf(graphState.documents[doc.documentId]) === modeOf(canvas)) : [], [graphState?.documents, graphState?.edges, canvas?.canvasId, canvas?.mode]);
+  const documents = useMemo(() => graphState ? listDocumentMeta(graphState) : [], [graphState?.documents, graphState?.edges]);
   const canvases = useMemo(() => graphState ? graphState.canvases.filter(c => !c.isDraft).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [], [graphState?.canvases]);
   const navigate = (id: string, forceSelect = false) => { useAiStore.getState().setView('canvas'); setFocusRequest({ id, forceSelect, sequence: ++focusSequence.current }); };
-  const executeGraph = (command: object, canvasId = activeCanvasId, expectedFields?: Array<{ refId: string; field: string; value: string }>): Promise<GraphMutationResult & { cleanedEdges?: number; graphRevision: number }> => {
+  const executeGraph = (command: object, canvasId = activeCanvasId, expectedFields?: Array<{ refId: string; field: string; value: string }>,
+    expectedGraphRevision?: number): Promise<GraphMutationResult & { cleanedEdges?: number; graphRevision: number }> => {
     const operationId = `user-op:${crypto.randomUUID()}`;
     const operation = mutationQueue.current.then(async () => {
       const current = useAiStore.getState().snapshot; if (!current?.graph) throw new Error('数据尚未加载');
       const result = await useAiStore.getState().command<GraphMutationResult & { cleanedEdges?: number; graphRevision: number; changeSetId?: string }>('graph.mutate',
-        { canvasId, command, operationId, expectedFields, expectedGraphRevision: current.graphRevision });
+        { canvasId, command, operationId, expectedFields, expectedGraphRevision: expectedGraphRevision ?? current.graphRevision });
       return result;
     });
     mutationQueue.current = operation.catch(() => undefined); return trackCanvasMutation(canvasId,operation);
   };
   const mutate = async (command: GraphMutation): Promise<GraphMutationResult> => {
     try {
+      if (canvas?.isDraft && command.type === 'deleteDocument') {
+        await flushCanvasEdits(canvas.canvasId, '画布修改尚未成功保存，请处理编辑错误后再移出图文档。');
+      }
       const result = await executeGraph(command);
       if (result.id) navigate(result.id, true); if (result.cleanedEdges) setNotice(`已清理 ${result.cleanedEdges} 条失效边`);
       return result;
@@ -186,18 +281,36 @@ export default function NewApp() {
   const saveDirect = async (command: object) => {
     try { return await executeGraph(command); } catch (cause) { setNotice(cause instanceof Error ? cause.message : '保存失败'); return null; }
   };
-  const requestNavigation = (proceed: () => Promise<void>) => {
+  const requestNavigation = async (proceed: () => Promise<void>) => {
     useNewUiStore.getState().setPreviewCanvasId(null);
-    const finish = proceed;
-    const store = useAiStore.getState();
-    const snapshot = store.snapshot;
-    const sessionIds = new Set(snapshot?.sessions.filter(session => session.canvasId === activeCanvasId && session.lifecycle !== 'deleted').map(session => session.workspaceId));
-    const hasContent = canvas && (canvasDirectories(canvas).some(directory => directory.childIds.length > 0)
-      || snapshot?.messages.some(message => sessionIds.has(message.workspaceId))
-      || snapshot?.workspaces.some(workspace => sessionIds.has(workspace.id) && (workspace.workNotes.length || workspace.pinnedNotes.length || workspace.artifactIds.length))
-      || Object.entries(store.draftsBySession).some(([ref, draft]) => (ref === `canvas:${activeCanvasId}` || snapshot?.sessions.some(session => session.canvasId === activeCanvasId && session.id === ref)) && Boolean(draft.text.trim() || draft.artifactIds.length)));
-    if (canvas?.isDraft && hasContent) setPendingNavigation({ proceed: finish, draftCanvasId: canvas.canvasId });
-    else void finish().catch(cause => setNotice(cause instanceof Error ? cause.message : '切换失败'));
+    if (leavingDraft.current) return;
+    const fromDraft = Boolean(useAiStore.getState().snapshot?.graph?.canvases.find(item => item.canvasId === activeCanvasId)?.isDraft);
+    if (fromDraft) leavingDraft.current = true;
+    try {
+      if (!fromDraft) { await proceed(); return; }
+      await flushCanvasEdits(activeCanvasId, '画布修改尚未成功保存，请处理编辑错误后再切换画布。');
+      if (currentCanvas.current !== activeCanvasId) return;
+      const store = useAiStore.getState();
+      const snapshot = store.snapshot, graph = snapshot?.graph;
+      const latestCanvas = graph?.canvases.find(item => item.canvasId === activeCanvasId);
+      if (!snapshot || !graph || !latestCanvas) throw new Error('当前画布数据尚未同步，请重试。');
+      if (!latestCanvas.isDraft) { await proceed(); return; }
+      const sessions = snapshot.sessions.filter(session => session.canvasId === activeCanvasId && session.lifecycle !== 'deleted');
+      const workspaceIds = new Set(sessions.map(session => session.workspaceId));
+      const sessionIds = new Set(sessions.map(session => session.id));
+      const hasSessionDraft = snapshot.messages.some(message => workspaceIds.has(message.workspaceId))
+        || snapshot.workspaces.some(workspace => workspaceIds.has(workspace.id) && (workspace.workNotes.length || workspace.pinnedNotes.length || workspace.artifactIds.length))
+        || Object.entries(store.draftsBySession).some(([ref, draft]) => (ref === `canvas:${activeCanvasId}` || sessionIds.has(ref))
+          && Boolean(draft.text.trim() || draft.artifactIds.length || draft.targetGroups?.length || draft.progressSelection?.length));
+      if (!hasSessionDraft && isDraftPreviewOnly(graph, latestCanvas)) {
+        if (!latestCanvas.childIds.length) { await proceed(); return; }
+        const result = await executeGraph({ type: 'clearDraftPreviews' }, latestCanvas.canvasId);
+        if (!result.ok) throw new Error(result.error ?? '无法移出临时预览，请重试。');
+        if (result.cleared === true) { await proceed(); return; }
+      }
+      setPendingNavigation({ proceed, draftCanvasId: latestCanvas.canvasId });
+    } catch (cause) { setNotice(cause instanceof Error ? cause.message : '切换失败'); }
+    finally { if (fromDraft) leavingDraft.current = false; }
   };
   const commitCanvasEntry = async (id: string, sessionId?: string) => {
     const version = ++canvasEntryVersion.current;
@@ -208,10 +321,15 @@ export default function NewApp() {
     if (!target.isDraft && !selectedId && !store.snapshot?.sessions.some(s => s.canvasId === id && s.mode !== 'temporary' && s.lifecycle !== 'deleted'))
       selectedId = (await store.command<Session>('session.ensure', { canvasId: id })).id;
     if (version !== canvasEntryVersion.current) return;
-    store.clearActiveSession(activeCanvasId);
+    const previous = currentCanvas.current;
+    if (!await switchActiveCanvas(id) || version !== canvasEntryVersion.current) return;
+    store.clearActiveSession(previous);
     store.clearActiveSession(id);
-    if (!target.isDraft && selectedId) store.setActiveSession(id, selectedId);
-    setActiveCanvasId(id); store.setView('canvas');
+    if (!target.isDraft && selectedId) {
+      store.setActiveSession(id, selectedId);
+      useSessionSeenStore.getState().markSessionSeen(selectedId, store.snapshot);
+    }
+    store.setView('canvas');
     useNewUiStore.getState().setPreviewCanvasId(null);
   };
   const openCanvas = (id: string, toggle = false, sessionId?: string) => {
@@ -240,9 +358,33 @@ export default function NewApp() {
     <button type="button" className="mt-4 rounded bg-blue-500/20 px-4 py-2" onClick={() => { setMigrationError(''); void useAiStore.getState().refresh().catch(() => undefined); }}>重新连接</button>
   </div>;
 
-  const add = (id: string, point?: Point) => { if (!visibleDocuments.has(id)) openAction({ type: 'importDocument', origin: 'library', id, point }); };
+  const add = async (id: string, point?: Point) => {
+    if (currentCanvas.current !== activeCanvasId) return;
+    const graph = useAiStore.getState().snapshot?.graph;
+    const current = graph?.canvases.find(item => item.canvasId === activeCanvasId);
+    const doc = graph?.documents[id];
+    if (!graph || !current || doc?.kind !== 'document') return;
+    if (getCanvasDocumentIds(graph, current).has(id)) {
+      if (current.isDraft) navigate(id, true);
+      return;
+    }
+    if (current.isDraft) {
+      const result = await saveDirect({ type: 'mountDraftDocument', id, ...(point ? { point } : {}) });
+      if (result?.ok && currentCanvas.current === current.canvasId) navigate(id, true);
+    } else if (modeOf(current) !== modeOf(doc)) {
+      setNotice(`当前为${MODE_LABELS[modeOf(current)]}画布，无法引入${MODE_LABELS[modeOf(doc)]}图文档；请切换到${MODE_LABELS[modeOf(doc)]}画布，或在空白临时画布中预览。`);
+    } else openAction({ type: 'importDocument', origin: 'library', id, point });
+  };
+  const removeDraftDocument = async (id: string) => {
+    try {
+      await flushCanvasEdits(activeCanvasId, '画布修改尚未成功保存，请处理编辑错误后再移出图文档。');
+      const graph = useAiStore.getState().snapshot?.graph;
+      const current = graph?.canvases.find(item => item.canvasId === activeCanvasId);
+      if (current?.isDraft && currentCanvas.current === activeCanvasId) await saveDirect({ type: 'removeDocument', id });
+    } catch (cause) { setNotice(cause instanceof Error ? cause.message : '移出图文档失败'); }
+  };
   const createNewDocument = async (name: string) => {
-    const result = await executeGraph({ type: 'createDocument', name }); setNaming(null); if (result?.id) add(result.id);
+    const result = await executeGraph({ type: 'createDocument', name }); setNaming(null); if (result?.id) await add(result.id);
   };
   const createNewCanvas = () => setCreatingCanvas(true);
   const directoryPanel = <NewCanvasDirectoryPanel canvas={canvas} state={graphState} onNavigate={navigate} onAction={openAction} onMove={moveDirectoryItems} onNotice={setNotice} onOrganize={setOrganizeRegionId}
@@ -265,11 +407,12 @@ export default function NewApp() {
       if (action === 'restore' && currentCanvas.current === activeCanvasId) useAiStore.getState().setView('chat');
     } catch (error) { setNotice(error instanceof Error ? error.message : '切换 AI 视图失败'); }
   };
-  return <CanvasBackgroundProvider><GraphAppearanceProvider state={graphState} light={lightGrid}><div className="canvas-ai-workspace relative w-screen h-screen bg-space-950 text-slate-200 overflow-hidden">
+  return <CanvasBackgroundProvider><GraphAppearanceProvider state={graphState} canvas={canvas ?? undefined} light={lightGrid}><div className="canvas-ai-workspace relative w-screen h-screen bg-space-950 text-slate-200 overflow-hidden">
     <CanvasBackground />
     <main className={`absolute inset-0 z-10 min-w-0 h-full`}>
       {view === 'canvas' || canvas.isDraft ? <>
-        <NewStageLayer state={stageState} canvas={stageCanvas} graphRevision={graphRevision} onAddDocument={add} onAction={openAction} onOrganize={setOrganizeRegionId} focusRequest={focusRequest} composerBottomInset={dockedAi ? 0 : composerBottomInset} aiDrawerWidth={aiExpanded ? aiDrawerWidth : 0}
+        <NewStageLayer state={stageState} canvas={stageCanvas} draftPreviewActive={Boolean(canvas.isDraft && visibleDocuments.size)}
+          graphRevision={graphRevision} onAddDocument={add} onAction={openAction} onOrganize={setOrganizeRegionId} focusRequest={focusRequest} composerBottomInset={dockedAi ? 0 : composerBottomInset} aiDrawerWidth={aiExpanded ? aiDrawerWidth : 0}
           onCreateTemporary={point => { void (canvas.isDraft ? openGlobalTemporarySession() : openTemporarySession(canvas.canvasId, { point })).catch(cause => setNotice(cause instanceof Error ? cause.message : '无法打开临时会话')); }}
           onPlacementOccupancy={(refId, active) => {
             const request = placementQueue.current.catch(() => undefined).then(() => useAiStore.getState().command('graph.positioning', { refId, active }));
@@ -322,6 +465,8 @@ export default function NewApp() {
       onOpenCanvas={id => openCanvas(id, true)} onCreateCanvas={() => { void createNewCanvas(); }} directoryPanel={directoryPanel} reviewPanel={reviewPanel}
       onSettings={() => { useNewUiStore.getState().setPreviewCanvasId(null); useAiStore.getState().setSettingsOpen(true); }} /></div>
     <div className={`absolute inset-y-0 right-0 z-30`}><NewRightSidebar documents={documents}
+      canvasMode={modeOf(canvas)} isDraftCanvas={Boolean(canvas.isDraft)} onRemoveDocument={removeDraftDocument}
+      onDeleteDocument={target => setDeletingDocumentId(target.documentId)}
       onRenameDocument={target => setRename({ kind: 'document', id: target.documentId, original: target.documentName })}
       activeDocumentIds={visibleDocuments}
       onAddDocument={add} onCreateDocument={() => setNaming('document')} directoryPanel={directoryPanel} reviewPanel={reviewPanel} canvasId={canvas.canvasId}
@@ -355,17 +500,23 @@ export default function NewApp() {
       }} />}
     {actionRequest && <GraphActionDialog key={`${activeCanvasId}:${actionRequest.type}:${actionRequest.id ?? ''}:${actionRequest.ids?.join(',') ?? ''}`}
       request={actionRequest} state={graphState} canvas={canvas} onSubmit={mutate} onClose={() => setActionRequest(null)} />}
+    {deletingDocumentId && <DocumentDeleteDialog key={deletingDocumentId} documentId={deletingDocumentId} onClose={() => setDeletingDocumentId(undefined)}
+      onDelete={async (mode, revision) => {
+        const result = await executeGraph({ type: 'destroyDocument', id: deletingDocumentId, mode }, activeCanvasId, undefined, revision);
+        if (!result.ok) throw new Error(result.error ?? '删除图文档失败');
+        setNotice(mode === 'keepSubgraphs' ? '已解除图文档，正式画布中的挂载已转为普通子图。' : '已删除图文档。');
+      }} />}
     {organizeRegionId && <LayoutOrganizeDialog state={graphState} canvas={canvas} graphRevision={graphRevision} initialRegionId={organizeRegionId}
       onInspect={id => setFocusRequest({ id, sequence: ++focusSequence.current })}
       onPreview={setLayoutPreviewGraph} onClose={() => { setOrganizeRegionId(null); setLayoutPreviewGraph(null); }} />}
 
     <AiSettingsDialog />
-    {connection !== 'connected' && <div role="status" className="fixed top-3 left-1/2 -translate-x-1/2 z-[210] rounded border border-amber-400/30 bg-slate-950/95 px-3 py-2 text-xs text-amber-200">本地服务连接中；正在恢复记录…</div>}
-    {notice && <div role="status" data-graph-notice className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[210] max-w-lg rounded-xl border border-slate-600 bg-slate-950/95 px-4 py-3 text-xs text-slate-200 shadow-lg pointer-events-none">{notice}</div>}
-    {skippedLegacy && <div role="status" data-legacy-browser-skip className="fixed top-3 left-1/2 -translate-x-1/2 z-[211] max-w-xl rounded-xl border border-amber-400/40 bg-slate-950/95 px-4 py-3 text-xs text-amber-100 shadow-lg">
+    {connection !== 'connected' && <div role="status" className="space-toast space-toast-warn fixed top-3 left-1/2 -translate-x-1/2 z-[210] px-3.5 py-2 text-xs">本地服务连接中；正在恢复记录…</div>}
+    {notice && <div role="status" data-graph-notice className="space-toast fixed bottom-24 left-1/2 -translate-x-1/2 z-[210] max-w-lg px-4 py-2.5 text-xs pointer-events-none">{notice}</div>}
+    {skippedLegacy && <div role="status" data-legacy-browser-skip className="space-toast space-toast-warn fixed top-3 left-1/2 -translate-x-1/2 z-[211] max-w-xl px-4 py-3 text-xs">
       <div>浏览器中的旧画布没有迁移：{skippedLegacy}。已按空画布启动。</div>
-      <div className="mt-1 text-amber-200/80">旧记录仍完整保留在浏览器存储中，没有被上传或删除。</div>
-      <button type="button" data-legacy-browser-dismiss className="mt-2 rounded bg-amber-400/20 px-2 py-1 text-amber-100" onClick={() => setSkippedLegacy('')}>知道了</button>
+      <div className="mt-1 opacity-80">旧记录仍完整保留在浏览器存储中，没有被上传或删除。</div>
+      <button type="button" data-legacy-browser-dismiss className="ai-button mt-2 !py-1 !px-2.5 !text-[11px]" onClick={() => setSkippedLegacy('')}>知道了</button>
     </div>}
   </div></GraphAppearanceProvider></CanvasBackgroundProvider>;
 }

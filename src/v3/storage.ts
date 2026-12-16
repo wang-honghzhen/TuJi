@@ -6,8 +6,8 @@ import { findFreeDocumentPlacement } from './layout';
 import type { CanvasRecord, EdgeRouteStyle, GraphEdge, GraphRecord, GraphState, Point } from './types';
 import { inheritRegionGeometry, invalidateRegionGeometry, isRegionPreview, normalizeRegionLayout, previewBlockMove,
   REGION_LAYOUT_VERSION, retainRegionGeometry, validateRegionLayout, type PlacementFrame } from './regionLayout';
-import { planDocumentImport } from './canvasProjection';
-import { invalidateHierarchyIndex, retainHierarchyIndex } from './hierarchyIndex';
+import { planDocumentImport, type DocumentImportPlan } from './canvasProjection';
+import { invalidateHierarchyIndex, isDocumentOwnedEntity, retainHierarchyIndex } from './hierarchyIndex';
 import { migrateProposalEvaluations, modeOf, reconcileDesign, remapDesign, validateDesign } from './design';
 import type { CanvasMode } from './types';
 import { avoidExpandedRegion, prunePresentationPlacements } from './presentationLayout';
@@ -289,11 +289,12 @@ export function createDocument(state: GraphState, name: string, mode: CanvasMode
   write(documentKey(id), document);
   return { ...state, documents: { ...state.documents, [id]: document } };
 }
-export function prepareDocumentAddition(state: GraphState, canvasId: string, id: string, preferredWorld?: Point): GraphState {
+export function prepareDocumentAddition(state: GraphState, canvasId: string, id: string, preferredWorld?: Point,
+  importPlan?: DocumentImportPlan): GraphState {
   const canvas = state.canvases.find((c) => c.canvasId === canvasId);
   if (!canvas || state.documents[id]?.kind !== 'document') throw new Error('画布或图文档不存在');
   if (modeOf(canvas) !== modeOf(state.documents[id])) throw new Error('探索与设计图文档不能互相引入');
-  const plan = planDocumentImport(state, canvas, id);
+  const plan = importPlan ?? planDocumentImport(state, canvas, id);
   const base = plan.canvas;
   const directoryId = canvas.canvasId;
   const position = findFreeDocumentPlacement(state, base, directoryId, id, preferredWorld);
@@ -445,8 +446,9 @@ export function updateEdge(state: GraphState, edgeId: string, patch: EdgePatch):
 
 export function listDocumentMeta(state: GraphState): DocumentMeta[] {
   const incidentEdges = new Map<string, number[]>();
+  retainHierarchyIndex(state);
   state.edges.forEach((edge, index) => {
-    if (edge.removed) return;
+    if (edge.removed || !isDocumentOwnedEntity(state, edge.sourceNodeId) || !isDocumentOwnedEntity(state, edge.targetNodeId)) return;
     for (const id of new Set([edge.sourceNodeId, edge.targetNodeId])) {
       const indexes = incidentEdges.get(id);
       if (indexes) indexes.push(index); else incidentEdges.set(id, [index]);
@@ -459,7 +461,7 @@ export function listDocumentMeta(state: GraphState): DocumentMeta[] {
     visit(doc.documentId);
     const edges = new Set<number>();
     for (const id of [...all, ...nodes]) for (const index of incidentEdges.get(id) ?? []) edges.add(index);
-    return { documentId: doc.documentId, documentName: doc.name, description: doc.metadata.description,
+    return { documentId: doc.documentId, documentName: doc.name, mode: modeOf(doc), description: doc.metadata.description,
       createdAt: doc.metadata.createdAt, updatedAt: doc.metadata.updatedAt, currentVersion: doc.metadata.version,
       stats: { nodeCount: nodes.size, subgraphCount: subgraphs.size,
         edgeCount: edges.size } };

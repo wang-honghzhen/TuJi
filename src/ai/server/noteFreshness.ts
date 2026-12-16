@@ -3,6 +3,8 @@ import type { ContextStage, PromptEntry } from '../contextState';
 import { notebookWorkspace, notePayload, sameNoteContent } from '../notebook';
 import { allRetainedCalls, isReceipted, originResultId } from './readVisibility';
 import { pageOrigin, returnedReadPages } from './readPageEvidence';
+import { isReferenceHistoryEntry, referenceInheritedTaskIds } from './inheritedReadScope';
+import { isArchiveReadCall } from './toolContextKinds';
 
 function visibleNoteWrites(stage: ContextStage, calls: ToolCallRecord[]): ToolCallRecord[] {
   const byId = new Map(calls.map(c => [c.id, c]));
@@ -29,8 +31,10 @@ export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextSta
   if(!notebook)return evidence;
   const deletions=new Set<string>();
   const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
+  const referenceTaskIds=referenceInheritedTaskIds(state,workspace);
   const notices=new Map([...workspace.taskNotices??[],...state.snapshots.filter(s=>workspace.snapshotIds.includes(s.id)&&!s.revoked).flatMap(s=>s.taskNotices??[])].map(n=>[n.id,n]));
   for(const entry of stage.entries){
+    if(isReferenceHistoryEntry(entry,referenceTaskIds))continue;
     if(entry.contextUpdate?.kind==='note'&&entry.contextUpdate.notebookId===notebook.id){
       if(entry.contextUpdate.deleted||entry.contextUpdate.archived)deletions.add(entry.contextUpdate.refId);
       else {deletions.delete(entry.contextUpdate.refId);add(entry.contextUpdate.refId,Number(entry.contextUpdate.version),true);}
@@ -53,7 +57,7 @@ export function visibleNoteEvidence(state:AppSnapshot,task:Task,stage:ContextSta
   }
   const groups=new Map<string,{id:string;version:number;total:number;pages:Set<number>}>();
   for(const call of calls){
-    if(isReceipted(state,call)||!visible.has(call.id)&&!visible.has(originResultId(call)))continue;
+    if(referenceTaskIds.has(call.taskId)||isArchiveReadCall(call)||isReceipted(state,call)||!visible.has(call.id)&&!visible.has(originResultId(call)))continue;
     for(const page of returnedReadPages(call)){
       const origin=pageOrigin(state,call,page);if(origin?.kind!=='note')continue;
       if(origin.noteBinding&&origin.noteBinding.notebookId!==notebook.id)continue;

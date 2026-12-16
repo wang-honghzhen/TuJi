@@ -1,9 +1,9 @@
-import { getCanvasMembership, getHierarchyIndex, retainHierarchyIndex } from './hierarchyIndex';
-import type { GraphEdge, GraphState } from './types';
+import { getCanvasMembership, getHierarchyIndex, retainHierarchyIndex, visibleCanvasEdges } from './hierarchyIndex';
+import type { CanvasRecord, GraphEdge, GraphState } from './types';
 
 const cache = new WeakMap<readonly GraphEdge[], ReadonlyMap<string, number>>();
 
-/** Canonical edges, independent of canvas projection, folding, viewport or placement. */
+/** Count incident edges independently of folding, viewport or placement. */
 export function nodeConnectionCounts(edges: readonly GraphEdge[]): ReadonlyMap<string, number> {
   const previous = cache.get(edges);
   if (previous) return previous;
@@ -19,17 +19,14 @@ export function nodeConnectionCounts(edges: readonly GraphEdge[]): ReadonlyMap<s
 
 export const connectionLevel = (count: number): 'low' | 'medium' | 'high' => count >= 8 ? 'high' : count >= 3 ? 'medium' : 'low';
 
-const subgraphCache = new WeakMap<GraphState, ReadonlyMap<string, number>>();
-
 /** A raw edge crosses a group's boundary when exactly one endpoint belongs
  * to that group. Mounted documents keep their canonical groups and acquire
  * the enclosing local directories of each canvas that actually includes them. */
-export function subgraphConnectionCounts(state: GraphState): ReadonlyMap<string, number> {
-  const cached = subgraphCache.get(state);
-  if (cached) return cached;
+export function subgraphConnectionCounts(state: GraphState, scope?: CanvasRecord): ReadonlyMap<string, number> {
   const counts = new Map<string, number>();
+  const canvases = scope ? [scope] : state.canvases;
   const valid = new Set([...Object.keys(state.nodes), ...Object.keys(state.documents)]);
-  for (const canvas of state.canvases) {
+  for (const canvas of canvases) {
     valid.add(canvas.canvasId);
     for (const id of Object.keys(canvas.directories)) valid.add(id);
   }
@@ -49,7 +46,7 @@ export function subgraphConnectionCounts(state: GraphState): ReadonlyMap<string,
   const ancestors = new Map<string, ReadonlySet<string>>();
   for (const [id, owner] of canonical.nodeParents) ancestors.set(id, documentGroups(owner));
   for (const id of Object.keys(state.documents)) ancestors.set(id, documentGroups(id));
-  for (const canvas of state.canvases) {
+  for (const canvas of canvases) {
     if (!Object.keys(canvas.directories).length) continue;
     const { parents } = getCanvasMembership(state, canvas);
     const localGroups = new Map<string, ReadonlySet<string>>();
@@ -70,7 +67,7 @@ export function subgraphConnectionCounts(state: GraphState): ReadonlyMap<string,
     }
   }
   const seen = new Set<string>();
-  for (const edge of state.edges) {
+  for (const edge of scope ? visibleCanvasEdges(state, scope) : state.edges) {
     const { edgeId, sourceNodeId, targetNodeId } = edge;
     if (edge.removed || edge.membershipFor || seen.has(edgeId) || !valid.has(sourceNodeId) || !valid.has(targetNodeId)) continue;
     seen.add(edgeId);
@@ -79,6 +76,5 @@ export function subgraphConnectionCounts(state: GraphState): ReadonlyMap<string,
     for (const id of from) if (!to.has(id)) counts.set(id, (counts.get(id) ?? 0) + 1);
     for (const id of to) if (!from.has(id)) counts.set(id, (counts.get(id) ?? 0) + 1);
   }
-  subgraphCache.set(state, counts);
   return counts;
 }

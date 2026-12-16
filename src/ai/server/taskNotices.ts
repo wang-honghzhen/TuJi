@@ -3,6 +3,7 @@ import type { AppSnapshot, Note, SourceRef, Task, Workspace } from '../domain';
 import type { ContextStage, PromptEntry } from '../contextState';
 import { notebookWorkspace } from '../notebook';
 import { requireValue } from './errors';
+import { transactionFor } from './repositoryTransaction';
 
 /** Once submitted, an edit notice is immutable task history. */
 export interface TaskNotice {
@@ -37,6 +38,7 @@ const newPending = (key: string, kind: TaskNotice['kind'], data: Record<string, 
 
 /** User edits reach every bound session. AI writes reach its peers; an existing local batch still follows the final value. */
 export function queueNotebookNotices(state: AppSnapshot, notebook: Workspace, kind: 'work' | 'pinned', before: Note[], aiSessionId?: string): void {
+  const tx = transactionFor(state);
   const after = kind === 'work' ? notebook.workNotes : notebook.pinnedNotes;
   const changes = kind === 'work'
     ? [...new Set([...before, ...after].map(note => note.id))].map(id => {
@@ -58,6 +60,7 @@ export function queueNotebookNotices(state: AppSnapshot, notebook: Workspace, ki
     for (const item of changes) {
       const existing = workspace.pendingTaskNotices?.changes.find(value => value.key === item.key);
       if (!existing && (item.before === item.after || session.id === aiSessionId)) continue;
+      tx?.touch('workspaces', workspace);
       const pending = workspace.pendingTaskNotices ??= { revision: 0, changes: [] };
       const change = existing ?? { ...newPending(item.key, kind === 'work' ? 'note_edit' : 'requirements_edit', item.data), notebookId: notebook.id, baseline: item.before };
       if (change.baseline === item.after) pending.changes = pending.changes.filter(value => value !== change);
@@ -112,14 +115,19 @@ export function commitTaskNoticeBatch(state: AppSnapshot, task: Task, stage: Con
 
 /** Upgrade only records that never reached an execution request; submitted history is never rewritten. */
 export function migratePendingTaskNotices(state:AppSnapshot):void {
+  const tx = transactionFor(state);
   const sent=new Set(state.contextManifests.filter(manifest=>manifest.stepId).flatMap(manifest=>manifest.items.flatMap(item=>item.derivedFrom)));
   for(const snapshot of state.snapshots)for(const notice of snapshot.taskNotices??[])sent.add(notice.id);
   for(const workspace of state.workspaces){
     for(const entry of workspace.contextStage?.entries??[])for(const span of entry.coverage)sent.add(span.recordId);
     const legacy=(workspace.taskNotices??[]).filter(notice=>!notice.delivered&&!sent.has(notice.id)
       &&(!notice.taskId||state.tasks.find(task=>task.id===notice.taskId)?.status!=='completed'));
-    for(const notice of workspace.taskNotices??[])if(!legacy.includes(notice))notice.delivered=true;
+    for (const notice of workspace.taskNotices ?? []) if (!notice.delivered && !legacy.includes(notice)) {
+      tx?.touch('workspaces', workspace);
+      notice.delivered = true;
+    }
     if(!legacy.length)continue;
+    tx?.touch('workspaces', workspace);
     const session=state.sessions.find(value=>value.id===workspace.sessionId),notebook=notebookWorkspace(state,session);
     const grouped=new Map<string,TaskNotice[]>();
     for(const notice of legacy.sort((a,b)=>a.sequence-b.sequence)){

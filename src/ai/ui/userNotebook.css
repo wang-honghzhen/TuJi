@@ -10,7 +10,7 @@
 .note-navigation { display: flex; align-items: center; gap: 8px; min-height: 53px; padding: 9px 14px; border-bottom: 1px solid var(--note-rule); flex-shrink: 0; background: #f6f7f2; }
 .note-library-title { display: flex; align-items: center; gap: 9px; flex: 1; font-size: 13px; font-weight: 600; }
 .note-library-title small { color: var(--note-muted); font-size: 11px; margin-left: 4px; font-weight: 400; }
-.note-icon { width: 30px; height: 30px; border: 0; padding: 0; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; background: transparent; color: #718079; }
+.note-icon { width: 30px; height: 30px; border: 0; padding: 0; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; background: transparent; color: #718079; transition: color .14s ease, background-color .14s ease; }
 .note-icon:hover, .note-icon.is-active { color: var(--note-accent); background: #e8efe9; }
 .note-address-wrap { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
 .note-address { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid #d8dfd9; border-radius: 7px; color: #708579; background: #fff; }
@@ -35,8 +35,8 @@
 .note-directory-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 16px 10px; }
 .note-text-button { display: inline-flex; align-items: center; gap: 5px; padding: 7px 8px; border-radius: 6px; font-size: 12px !important; color: #517765; white-space: nowrap; }
 .note-text-button:hover { background: #e7eee7; }
-.note-folder-row { display: flex; align-items: center; gap: 4px; margin-bottom: 7px; padding: 3px 7px 3px 3px; background: #fff; border: 1px solid #e3e8df; border-radius: 10px; }
-.note-folder-row:hover { border-color: #a9bfae; box-shadow: 0 2px 9px #2f493409; }
+.note-folder-row { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; padding: 3px 7px 3px 3px; background: #fff; border: 1px solid #e3e8df; border-radius: 11px; transition: border-color .15s ease, box-shadow .15s ease; }
+.note-folder-row:hover { border-color: #a9bfae; box-shadow: 0 3px 12px rgba(47, 73, 52, .06); }
 .note-folder-open { display: flex; align-items: center; min-width: 0; flex: 1; gap: 12px; padding: 11px 7px; text-align: left; }
 .note-folder-icon { display: grid; place-items: center; width: 37px; height: 37px; border-radius: 9px; color: #8a9b6d; background: #f1f3e8; flex-shrink: 0; }
 .note-folder-open > span:nth-child(2) { min-width: 0; flex: 1; }

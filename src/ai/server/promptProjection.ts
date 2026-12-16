@@ -7,8 +7,9 @@ import { historicalGraphEncoder, translateGraphPayload } from './graphReferences
 import { historyReferenceProjection } from './historyReferenceProjection';
 import { publicReadEntries } from './toolVersionProtocol';
 import { promptReceipt } from './promptReceipts';
+import { figureHistory } from './figureHistory';
 
-export const PROMPT_PROJECTION_VERSION = 33;
+export const PROMPT_PROJECTION_VERSION = 34;
 const RETIRED_CONTEXT_TOOLS = new Set(['context_read_children', 'context_read_summary_tree', 'context_view']);
 
 /** Projection is draft-only. The caller commits the complete stage with the request. */
@@ -99,6 +100,10 @@ export function projectPromptEntriesWithLayout(state: AppSnapshot, task: Task, s
         message.role==='user'&&['history','progress','current_protocol'].includes(entry.category)),
       ...(message.toolCalls ? { toolCalls: message.toolCalls.map(call => ({ ...call, arguments: translate(call.arguments,entry) })) } : {}),
     }));
+  }
+  for (const entry of stage.entries) {
+    if (entry.wireMessages && (entry.category==='history' || (entry.category==='current_protocol' && entry.taskId && entry.taskId!==task.id)))
+      entry.wireMessages=figureHistory(entry.wireMessages);
   }
   // Runtime attaches private continuation to this separate copy, never to the frozen public entries.
   return attachmentPromptLayout(state,task,stage.entries);

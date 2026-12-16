@@ -12,7 +12,8 @@ export function claimPresentationAutoFocus(repo: Repository, payload: Record<str
   requireValue(part && part.seq > 0 && part.targets.length && task?.sessionId === sessionId
     && session?.canvasId === canvasId && session.lifecycle !== 'deleted', '引用段落不属于当前画布会话');
   if (repo.state.presentationAutoFocus?.[partId]) return { claimed: false };
-  return repo.transaction(state => {
+  return repo.transaction((state, tx) => {
+    tx.touchMeta('presentationAutoFocus');
     const handled = state.presentationAutoFocus ??= {};
     if (handled[partId]) return { claimed: false };
     handled[partId] = true;

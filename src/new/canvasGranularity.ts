@@ -1,5 +1,5 @@
 import { canvasDirectoryEntries } from '../v3/canvas';
-import { canvasEdgeScope, getCanvasMembership, type CanvasEdgeScope } from '../v3/hierarchyIndex';
+import { canvasEdgeScope, getCanvasMembership, isEdgeVisibleOnCanvas, type CanvasEdgeScope } from '../v3/hierarchyIndex';
 import { isEdgeScopeVisible, type EdgeVisibilityOptions } from '../v3/layout';
 import type { CanvasRecord, GraphEdge, GraphState } from '../v3/types';
 
@@ -218,7 +218,7 @@ export function buildGranularityIndex(graph: GraphState, canvas: CanvasRecord): 
   const owner = (id: string) => groupIds.has(id) ? id : membership.parents.get(id);
   for (const edge of graph.edges) {
     const { sourceNodeId: a, targetNodeId: b, edgeId } = edge;
-    if (edge.removed || (!membership.members.has(a) && !membership.members.has(b))) continue;
+    if (!isEdgeVisibleOnCanvas(graph, membership, edge)) continue;
     if (!endpoints.has(a) || !endpoints.has(b)) continue;
     edgesById.set(edgeId, edge);
     const scope = canvasEdgeScope(graph, membership, edge);

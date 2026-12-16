@@ -59,6 +59,7 @@ export interface AgentGraphReferences { version: 1; aliases: Record<string, stri
    *  g change sets, o canvas operations. */
   next: { n: number; d: number; e: number; r: number; f: number; w: number; s: number; m: number; t: number; c: number; p: number; g: number; o: number; h: number; k: number } }
 export interface CanvasSeenEntry {
+  figurePrefix?: number; figureRead?: string; figureTaskId?: string;
   kind: 'node' | 'subgraph' | 'document' | 'edge'; hash: string; edgeHash?: string;
   fullBody: boolean; bodyRanges?: Array<[number, number]>; hasMeta?: boolean; hasName?: boolean; hasDesign?: boolean;
   metaPrefix?: { name?: number; design?: number }; hasMembers?: boolean;
@@ -97,6 +98,7 @@ export interface Workspace {
   memoryAttempt?: { hash: string; reason: string; calls: number; at: string } }
 export interface InheritanceEdge { id: string; canvasId: string; parentSessionId: string; childSessionId: string; snapshotIds: string[]; createdAt: string; structuralOnly?: boolean }
 export interface MemorySnapshot { id: string; sourceSessionId: string; sourceTaskIds: string[]; cutoffSeq: number; messages: ChatMessage[];
+  referenceTaskIds?: string[];
   taskNotices?: import('./server/taskNotices').TaskNotice[];
   sourceTitle?: string;
   sourceReferenceAliases?: Record<string,string>;
@@ -120,6 +122,8 @@ export interface Task { stepBaseSeen?: Record<string, CanvasSeenEntry>; id: stri
   presentationFocus?: string[];
   clientRequestId: string; instructionRevision: number; appliedInstructionRevision: number; status: TaskStatus; createdAt: string; updatedAt: string;
   finishedAt?: string; finishedSequence?: number;
+  /** User choice for the current instruction revision. Older tasks use the saved default. */
+  webSearchAllowed?: boolean;
   inputBindings: InputBinding; modelSelection?: ModelSelection; maxSteps: number; maxTokens: number; usedTokens: number; stepCount: number;
   readHashes?: Record<string, string>; maxDurationMs?: number; startedAt?: string;
   /** Versions sent in the response being executed, advanced only by its own committed writes. */
@@ -130,6 +134,11 @@ export interface Task { stepBaseSeen?: Record<string, CanvasSeenEntry>; id: stri
   contextCapacity?: { fenceStepId?: string; organizing?: boolean; lastTokens?: number; noProgress?: number;
     grantedStep?: number; instructionRevision?: number; blockedPlan?: string };
   retryCount?: number; noProgressCount?:number;
+  noProgressEvaluatedStepId?: string;
+  canvasRecheckRevision?: number;
+  /** A retry cannot silently broaden an explicitly local edit under the same instruction. */
+  blockedLocalRefs?: string[];
+  stepBaseFocus?: string[];
   modelRetryHint?: { code: 'tool_arguments'; instructionRevision: number };
   activeRunId?: string; fencingToken: number; relatedTaskId?: string;
   waitReason?: string; error?: string; outcome?: 'success' | 'partial' | 'declined'; interaction?: Interaction;
@@ -147,12 +156,13 @@ export interface ChatMessage { id: string; workspaceId: string; taskId: string; 
   partSeq?: number;
   viewedPart?: { taskMessageId: string; part: number; targets: string[]; graphRevision: number; recordIds?: string[] };
   viewedPartUnavailable?: boolean;
+  canvasReadNotice?: string;
   presentationCallId?: string;
   version: number; status: 'streaming' | 'complete' | 'incomplete'; phase: 'request' | 'amendment' | 'progress' | 'final' | 'status';
   createdAt: string; sequence?: number; relatedOperationIds: string[]; targetRefs: string[]; sourceRefs: SourceRef[]; instructionRevision?: number;
   attachments?: SourceRef[]; stepId?: string }
 export interface ModelStep { transport?: { requestBytes: number; imageTransportBytes: number; estimatedImageTokens: number }; id: string; taskId: string; runId: string; ordinal: number; purpose: 'agent' | 'context_compaction';
-  completedSequence?: number;
+  completedSequence?: number; chargedTokens?: number;
   status: 'prepared' | 'streaming' | 'completed' | 'aborted' | 'failed'; inputInstructionRevision: number; contextManifestId: string;
   provider: string; model: string; createdAt: string; providerResponseId?: string; error?: string }
 export interface ToolCallRecord { id: string; providerCallId: string; taskId: string; stepId: string; operationId: string; name: string; arguments: string;
@@ -161,6 +171,7 @@ export interface ToolCallRecord { id: string; providerCallId: string; taskId: st
   attachmentRead?: { artifactIds: string[]; versions: Record<string, number | string>; representation: 'index' | 'text' | 'image'; ranges?: unknown };
   readPageOrigins?:import('./server/readPageEvidence').ReadPageOrigin[];
   canvasOrigins?:import('./server/canvasReadEvidence').CanvasReadDelivery[];
+  canvasReadSignature?: string;
   unavailableRead?: { version: 1; canvasId: string; digest: string };
   originResultId?: string; readOriginIds?: string[]; frozenSourceCallId?: string; resultRepresentation?: 'body' | 'receipt';
   readPageRefs?: import('./contextState').ReadPageRef[]; resultReadHashes?: Record<string, string>;
@@ -178,7 +189,7 @@ export interface GraphPatch { collection: 'nodes' | 'documents' | 'canvases' | '
 export interface PresentationEvent { id:string; kind:'text'|'user'|'tools'|'focus'; messageId?:string; callId?:string; stepId?:string;
   start?:number; end?:number; graphRevision:number; targets:string[]; calls?:ToolCallRecord[] }
 export interface PresentationPart { id:string; taskId:string; seq:number; stepId?:string; revision:number;
-  /** The successful br call opening this part; absent for the step's default part. */
+  /** The br or target-changing ui_present opening this part. */
   breakCallId?:string;
   events?: PresentationEvent[]; version?:number; stable?:boolean; partial?:boolean;
   views?:Array<{version:number;graphRevision:number;eventId?:string;unavailable?:boolean}>;
@@ -186,6 +197,8 @@ export interface PresentationPart { id:string; taskId:string; seq:number; stepId
   graphRevision:number; messageId?:string; start?:number; end?:number; text?:string;
   kind:'input'|'text'|'tools'|'focus'; sealed:boolean; targets:string[]; calls?:ToolCallRecord[]; dwellMs:number }
 export interface ChangeSet { id: string; operationId: string; workspaceId: string; taskId: string; stepId: string;
+  affectedCanvasCount?: number;
+  replacements?: { operationIndex: number; matches: number; changedObjects: number }[];
   sourceBasis?: import('./server/requestSourceEvidence').ProposalSourceBasis;
   reviewArchive?: { sessionId?:string; title?:string; request?:string; createdAt:string };
   review?: import('./reviewTypes').ChangeReview;
@@ -259,7 +272,9 @@ export interface ProviderConfig { protocol: 'responses' | 'chat-completions'; ba
   maxInputTokens?: number;
   /** Percentage of the usable prompt input budget reserved for AI notes. */
   workNotesPercent?: number;
-  maxOutputTokens: number; supportsTools: boolean; webSearchEnabled?: boolean; webSearchProvider?: 'deepseek'; timeoutMs: number; apiFamily?: 'deepseek'; thinkingEffort?: ThinkingEffort }
+  /** Default for new input when the active model has web access. */
+  webSearchEnabled?: boolean;
+  maxOutputTokens: number; supportsTools: boolean; webSearchProvider?: 'deepseek'; timeoutMs: number; apiFamily?: 'deepseek'; thinkingEffort?: ThinkingEffort }
 // API ID and display name are distinct. See https://api-docs.deepseek.com/api/list-models/
 export const DEEPSEEK_FLASH_MODEL = 'deepseek-flash';
 export const DEEPSEEK_MODELS = [{ id: DEEPSEEK_FLASH_MODEL, name: 'DeepSeek V4.1 Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }] as const;
@@ -282,6 +297,9 @@ export interface AppSnapshot { canvasChangelog?: GraphChangeLogEntry[]; oldestCh
   presentationParts?: PresentationPart[];
   inheritanceEdges: InheritanceEdge[]; snapshots: MemorySnapshot[]; tasks: Task[]; messages: ChatMessage[]; steps: ModelStep[];
   changes: ChangeSet[]; reviewChanges?: ChangeSet[]; toolCalls: ToolCallRecord[]; artifacts: Artifact[]; contextManifests: ContextManifest[]; events: WorkspaceEvent[];
+  readonly webCapabilityAvailable?: boolean;
+  readonly webCredentialConfigured?: boolean;
+  readonly webSearchBaseUrl?: string;
   provider: ProviderConfig; credentialConfigured: boolean; setupCompleted: boolean; lastSeq: number }
 export interface SendInput { sessionId: string; text: string; clientMessageId: string; intent: 'new' | 'amend';
   targetGroups?: CanvasTargetGroup[];
@@ -290,7 +308,8 @@ export interface SendInput { sessionId: string; text: string; clientMessageId: s
   viewedPart?: { taskId: string; part: number; version?:number };
   targetTaskId?: string; targetIds: string[]; artifactIds: string[];
   artifactBindings?: Array<{ id: string; version?: number; parseGeneration?: number; versionKey?: string }>;
-  modelSelection?: ModelSelection }
+  modelSelection?: ModelSelection; webSearch?: boolean }
+export interface ConnectionTestResult { ok: boolean; message: string; latencyMs?: number }
 export interface ProgressSelection { taskId: string; stepIds?: string[]; recordIds?: string[] }
 export interface OrderedTaskSelection { sessionId: string; taskId: string }
 export interface ApiError { error: string; code?: string; details?: unknown }

@@ -2,7 +2,8 @@ import { attachmentTaskCatalog } from './attachmentReads';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AppSnapshot, MemorySnapshot, SourceRef, Task, ToolCallRecord } from '../domain';
 import type { FrozenRead } from '../contextState';
-import { inheritedReadScope } from './inheritedReadScope';
+import { inheritedReadScope, referenceInheritedTaskIds, unscopedReadState } from './inheritedReadScope';
+import { transactionFor } from './repositoryTransaction';
 import { visibleCallArguments, visibleCallResult, isReceipted, isWriteReceipted } from './readVisibility';
 import { canReceiptTaskNotice, taskNoticeReceipt } from './taskNotices';
 import { requireValue } from './errors';
@@ -272,6 +273,8 @@ export function taskArchiveRecords(input: AppSnapshot, task: Task, cold?: ColdSo
 }
 
 function freshness(state: AppSnapshot, task: Task, record: TaskArchiveRecord): 'current' | 'stale' | 'unknown' {
+  const workspace = state.workspaces.find(w => w.id === task.workspaceId);
+  if (workspace && referenceInheritedTaskIds(state, workspace).has(record.taskId)) return 'unknown';
   const call = record.call;
   if (call && !isDataRead(call.name)) return 'unknown'; // A historical write never proves current data.
   if (call?.resultReadHashes && !call.resultSources?.length) return 'unknown';
@@ -431,10 +434,12 @@ export function directHistorySearch(
   const formatCrossTaskHandle = (item: { crossSession: boolean; sessionId: string; sessionRef?: string; taskId: string }): string | undefined => {
     if (!item.taskId) return undefined;
     if (!item.crossSession || !item.sessionRef) return item.taskId;
-    const peerRefs = sessionGraphReferences(state, item.sessionId, true);
+    const root = unscopedReadState(state);
+    const peerRefs = sessionGraphReferences(root, item.sessionId, true);
     if (!peerRefs) return item.taskId;
     const existing = Object.entries(peerRefs.aliases).find(([alias, raw]) => raw === item.taskId && /^k\d+$/.test(alias))?.[0];
     if (existing) return formatCompoundAlias(item.sessionRef, existing);
+    transactionFor(root)?.touchMeta('sessionReferences');
     let alias: string;
     do { alias = `k${peerRefs.next.k++}`; } while (Object.hasOwn(peerRefs.aliases, alias));
     peerRefs.aliases[alias] = item.taskId;
@@ -488,6 +493,7 @@ export function directHistorySearch(
     createdAt: new Date().toISOString(), expiresAt: Date.now() + GRAPH_READ_LIMITS.ttlMs,
   };
   checkFrozenStorage(workspace.frozenReads ?? [], [read]);
+  transactionFor(unscopedReadState(state))?.touch('workspaces', workspace);
   (workspace.frozenReads ??= []).push(read);
   rememberReadPage(call, pointerId, 1);
   rememberPageOrigin(call, read, 1);
@@ -604,6 +610,7 @@ export function directTaskArchiveRead(state: AppSnapshot, task: Task, call: Tool
       observation: { id: `observation:${randomUUID()}`, taskId: task.id, canvasId: task.canvasId, refs: [], sources: [], directories: {}, paths: {}, completeDirectories: [] },
       createdAt: new Date().toISOString(), expiresAt: Date.now() + GRAPH_READ_LIMITS.ttlMs };
     checkFrozenStorage(workspace.frozenReads ?? [], [read]);
+    transactionFor(unscopedReadState(state))?.touch('workspaces', workspace);
     (workspace.frozenReads ??= []).push(read);
   }
   const data = structuredClone(read.pages[page - 1]);
@@ -644,7 +651,7 @@ export function directTaskArchiveRead(state: AppSnapshot, task: Task, call: Tool
     }
     if (record.call && isDataRead(record.call.name)) {
       const pages = read.pages.flatMap((data, index) => pageRecordIds(data).includes(recordId) ? [index + 1] : []);
-      if (pages.length === 1) deliveredSources.push(...record.sources);
+      if (pages.length === 1) deliveredSources.push(...record.sources.map(source => ({ ...source, tracking: 'historical' as const })));
     }
   }
   call.resultSources = [...new Map(deliveredSources.map(s => [JSON.stringify(s), s])).values()];

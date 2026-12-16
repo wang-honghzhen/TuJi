@@ -1,9 +1,11 @@
-import { useRef, useState, type ReactNode, type CSSProperties } from 'react';
+import { useRef, useState, type ReactNode, type CSSProperties, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import type { GraphEdge, Point } from '@/v3/types';
 import type { CanvasNodeOption } from '@/v3/layout';
 import type { EdgePatch } from '@/v3/storage';
+import { ReadingContent } from '@/rich/Content';
+import { NodeArtwork } from '@/rich/NodeFigure';
 import { CanvasTextField } from './CanvasTextField';
 import { CanvasEdgePicker, type EdgePickerAnchor, type EdgePickerKind } from './CanvasEdgePicker';
 import type { PathSegment } from '@/v3/paths';
@@ -11,6 +13,8 @@ import { GraphNameLabel, GraphPathLabel } from './GraphPathLabel';
 
 export interface CanvasDetail {
   kind: 'node' | 'edge' | 'record';
+  canvasId?: string;
+  figure?: import('@/shared/figures').NodeFigure;
   id: string;
   title: string;
   content: string;
@@ -22,6 +26,7 @@ export interface CanvasDetail {
 interface Props {
   detail: CanvasDetail;
   position: Point;
+  panelRef?: Ref<HTMLElement>;
   size: { width: number; height: number };
   maxWidth: number;
   maxHeight: number;
@@ -40,7 +45,7 @@ interface Props {
   onEdgeChange: (patch: EdgePatch) => void;
 }
 
-export function CanvasDetailPanel({ detail, position, size, maxWidth, maxHeight, onResize, onMove, onEnter, onLeave,
+export function CanvasDetailPanel({ detail, position, panelRef, size, maxWidth, maxHeight, onResize, onMove, onEnter, onLeave,
   selected, onActivate, onClose, edge, designDetails, dependencyLinks, nodeOptions, endpointName, onEdgeChange }: Props) {
   const resizing = useRef<{ pointerId: number; start: Point; size: typeof size } | null>(null);
   const moving = useRef<{ pointerId: number; start: Point; position: Point; width: number; height: number } | null>(null);
@@ -48,9 +53,9 @@ export function CanvasDetailPanel({ detail, position, size, maxWidth, maxHeight,
   const [picker, setPicker] = useState<EdgePickerAnchor | null>(null);
   const openPicker = (kind: EdgePickerKind, element: HTMLButtonElement) => { if (edge?.membershipFor) return; onActivate(); setPicker(picker?.kind === kind ? null : { kind, element }); };
   const closePicker = () => setPicker(null);
-  return <>{createPortal(<aside data-canvas-interactive data-canvas-detail data-detail-id={detail.id} data-detail-selected={Boolean(selected)}
+  return <>{createPortal(<aside ref={panelRef} data-canvas-interactive data-canvas-detail data-detail-id={detail.id} data-detail-selected={Boolean(selected)}
     className="space-panel canvas-detail-panel fixed z-[160] flex flex-col"
-    style={{ left: position.x, top: position.y, width: size.width, height: size.height, minWidth: 230, minHeight: 150,
+    style={{ left: 0, top: 0, transform: `translate3d(${position.x}px, ${position.y}px, 0)`, width: size.width, height: size.height, minWidth: 230, minHeight: 150,
       maxWidth: Math.max(230, maxWidth), maxHeight: Math.max(150, maxHeight), overflow: 'hidden', userSelect: 'text',
       '--detail-accent': detail.accent, '--detail-target': detail.targetAccent ?? detail.accent } as CSSProperties}
     onPointerEnter={onEnter} onPointerLeave={onLeave} onPointerDown={(event) => { event.stopPropagation(); onActivate(); }}>
@@ -59,7 +64,7 @@ export function CanvasDetailPanel({ detail, position, size, maxWidth, maxHeight,
         if (event.button !== 0 || (event.target instanceof Element && event.target.closest('button, input, label, textarea, [data-text-key]'))) return;
         event.preventDefault(); event.stopPropagation(); onActivate(); onEnter(); closePicker();
         const rect = event.currentTarget.parentElement!.getBoundingClientRect();
-        moving.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, position,
+        moving.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, position: { x: rect.left, y: rect.top },
           width: rect.width, height: rect.height };
         setDragging(true); event.currentTarget.setPointerCapture(event.pointerId);
       }}
@@ -96,7 +101,8 @@ export function CanvasDetailPanel({ detail, position, size, maxWidth, maxHeight,
       </div>
     </div>
     <div className="flex-1 min-h-0 overflow-y-auto new-scroll px-4 py-3 text-[14px] leading-6 whitespace-pre-wrap break-words">
-      {detail.kind === 'record' || edge?.membershipFor ? <div>{detail.content || '暂无内容'}</div> : <CanvasTextField
+      {detail.kind==='node' && detail.canvasId && <NodeArtwork key={detail.id} canvasId={detail.canvasId} id={detail.id} figure={detail.figure}/>}
+      {detail.kind === 'record' || edge?.membershipFor ? <div><ReadingContent text={detail.content || '暂无内容'}/></div> : <CanvasTextField
         target={detail.kind === 'edge' ? { kind: 'edge', id: detail.id, field: 'edgeContent' } : { kind: 'node', id: detail.id, field: 'content' }}
         value={detail.content} surface="detail" className="min-h-24" placeholder={detail.kind === 'edge' ? '点击输入关系描述' : '点击输入节点内容'} onActivate={onActivate} />}
       {designDetails}

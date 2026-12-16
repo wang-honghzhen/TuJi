@@ -28,7 +28,7 @@ export function nextTemporaryNumber(sessions: Session[], type: TemporaryLabelTyp
 }
 
 /** Preserve valid persisted identities before filling legacy gaps, once per service startup. */
-export function normalizeTemporaryNumbers(sessions: Session[]): boolean {
+export function normalizeTemporaryNumbers(sessions: Session[], beforeWrite?: (session: Session) => void): boolean {
   const active = sessions.filter(session => session.mode === 'temporary' && session.lifecycle !== 'deleted')
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   const used = new Map<TemporaryLabelType, Set<number>>(), missing: Session[] = [];
@@ -38,12 +38,13 @@ export function normalizeTemporaryNumbers(sessions: Session[]): boolean {
     const occupied = used.get(type) ?? new Set<number>(); used.set(type, occupied);
     if (number === undefined || !Number.isSafeInteger(number) || number < 1 || occupied.has(number)) { missing.push(session); continue; }
     occupied.add(number);
-    if (session.temporaryContext?.number !== number) { session.temporaryContext!.number = number; changed = true; }
+    if (session.temporaryContext?.number !== number) { beforeWrite?.(session); session.temporaryContext!.number = number; changed = true; }
   }
   for (const session of missing) {
     const occupied = used.get(temporaryLabelType(session))!;
     let number = 1; while (occupied.has(number)) number++;
     occupied.add(number);
+    beforeWrite?.(session);
     session.temporaryContext ??= { revision: 1, mode: 'custom' };
     session.temporaryContext.number = number;
     changed = true;

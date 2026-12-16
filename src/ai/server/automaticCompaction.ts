@@ -10,7 +10,7 @@ import { Repository } from './repository';
 import { callModel, ProviderError, type CallModelOptions } from './providers';
 import { summaryConnection } from './apiConfiguration';
 import { digest } from './directGraph';
-import { inheritedReadScope } from './inheritedReadScope';
+import { inheritedReadScope, isReferenceOnlyInheritance, measureReferenceHistoryTokens, referenceHistoryCapTokens, referenceInheritedTaskIds } from './inheritedReadScope';
 import { allEvidence, summaryArchive } from './historyRepresentations';
 import { previewReceipts } from './readVisibility';
 import { previewWriteReceipts } from './writeReceipts';
@@ -24,7 +24,7 @@ import { selectProjectedSummaries, summaryProjectionBenefits } from './summaryAd
 interface PrepareOptions {repo:Repository;task:Task;caller:typeof callModel;signal:AbortSignal;guard:()=>void;
   resolveImage?:CallModelOptions['resolveImage'];
   forkContext?:(manifest:ContextManifest)=>PrefixForkContext|undefined;
-  build?:(options?:ContextBuildOptions)=>ContextManifest;preview?:(clean?:boolean)=>ContextManifest}
+  build?:(options:ContextBuildOptions, state:AppSnapshot)=>ContextManifest;preview?:(clean:boolean, state:AppSnapshot)=>ContextManifest}
 
 /** Live graph/notebook versions do not change the historical bytes sent to the summary
  * model. Keep their original source bindings; the rebuilt executor request checks them.
@@ -65,10 +65,26 @@ export function progressRegionTokens(manifest:ContextManifest){
 
 /** Creation must settle residency without any model request or summary-count mutation. */
 export function prepareInitialContext(state:AppSnapshot,task:Task,build:(options:ContextBuildOptions)=>ContextManifest):ContextManifest {
-  const capacity=inputCapacity(state),reserve=Math.min(AUTO_CONTEXT.readTokens,capacity*AUTO_CONTEXT.recentShare)+Math.min(AUTO_CONTEXT.readTokens,capacity*.05);
+  const capacity=inputCapacity(state),reserve=Math.min(AUTO_CONTEXT.readTokens,capacity*AUTO_CONTEXT.recentShare)+Math.min(AUTO_CONTEXT.readTokens,capacity*AUTO_CONTEXT.directoryShare);
   const trigger=capacity*AUTO_CONTEXT.trigger-reserve,target=capacity*AUTO_CONTEXT.target-reserve;
-  let resident=residentSessionTaskIds(state,task.sessionId).filter(id=>id!==task.id);
+  const liveIds=residentSessionTaskIds(state,task.sessionId,task.id);
+  let resident=liveIds.filter(id=>id!==task.id);
   const candidate=(preferOriginals:boolean,mode:ContextBuildOptions['mode'])=>build({phase:'task_end',mode,maintenanceIntent:'capacity',residentTaskIds:resident,preferOriginals});
+  const workspace=state.workspaces.find(w=>w.id===task.workspaceId)!;
+  const referenceTaskIds=referenceInheritedTaskIds(state,workspace);
+  if(referenceTaskIds.size&&isReferenceOnlyInheritance(state,workspace)){
+    const cap=referenceHistoryCapTokens(capacity,target);
+    let result=candidate(false,'refactor');
+    for(const oldest of resident.filter(id=>referenceTaskIds.has(id))){
+      if(!result.error&&result.requestTokens<=target&&measureReferenceHistoryTokens(result.stageDraft,referenceTaskIds)<=cap)break;
+      resident=resident.filter(id=>id!==oldest);result=candidate(false,'refactor');
+    }
+    if(result.stageDraft){
+      const keep=new Set([...resident,task.id]);
+      result.stageDraft.residentTaskIds=liveIds.filter(id=>keep.has(id));
+    }
+    return result;
+  }
   let result=candidate(true,'append');
   if(result.error||result.requestTokens>trigger){
     result=candidate(true,'refactor');
@@ -90,9 +106,9 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
   let resident=residentSessionTaskIds(repo.state,task.sessionId,task.id),builds=0,calls=0,successfulCalls=0;
   let summaryMaintenance=createSummaryMaintenance();
   const resetMaintenance=()=>{summaryMaintenance=createSummaryMaintenance();};
-  const build=(mode:ContextBuildOptions['mode']='append',intent:ContextBuildOptions['maintenanceIntent']='ordinary')=>{
-    const result=options.build?options.build({mode,maintenanceIntent:intent,residentTaskIds:resident,summaryMaintenance})
-      :options.preview!(mode!=='append');
+  const build=(mode:ContextBuildOptions['mode']='append',intent:ContextBuildOptions['maintenanceIntent']='ordinary', state=repo.state)=>{
+    const result=options.build?options.build({mode,maintenanceIntent:intent,residentTaskIds:resident,summaryMaintenance}, state)
+      :options.preview!(mode!=='append', state);
     builds+=result.contextMetrics?.maintenance?.candidateBuilds??(mode==='append'?0:1);
     return result;
   };
@@ -157,13 +173,14 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
     // Apply the workspace's private read-retention scope before layering candidate
     // receipts so allEvidence() preserves the previewed receipts instead of overwriting them.
     let materialState=inheritedReadScope(repo.state,task);
-    if(draft?.receiptIds.length)materialState=previewReceipts(materialState,draft.receiptIds);
+    if(draft?.receiptIds.length)materialState=previewReceipts(materialState,draft.receiptIds,new Set(draft.referenceReceiptIds));
     materialState=previewWriteReceipts(materialState,draft?.writeReceiptIds??[]);
     if(workspace.sessionContext&&candidate.stageDraft?.receiptedNoticeIds)materialState={...materialState,workspaces:materialState.workspaces.map(w=>w.id===workspace.id?{...w,sessionContext:{...w.sessionContext!,receiptedNoticeIds:candidate.stageDraft!.receiptedNoticeIds}}:w)};
     const mustReduce=!!candidate.error||candidate.requestTokens>target;
     const tryHistory=needHistory||mustReduce&&sizes.history>0||needCapacity&&sizes.history>budgets.low;
     const tryCurrent=needCurrent||mustReduce&&sizes.progress>0||needCapacity&&sizes.progress>budgets.low;
-    const selection=tryHistory?resident.filter(id=>id!==task.id):[];
+    const referenceTaskIds=referenceInheritedTaskIds(repo.state,workspace);
+    const selection=tryHistory?resident.filter(id=>id!==task.id&&!referenceTaskIds.has(id)):[];
     if(tryCurrent)selection.unshift(task.id);
     const connection=summaryConnection(repo,task.modelSelection);
     const summaryOutputCap=Math.min(connection.provider.maxOutputTokens,
@@ -260,7 +277,7 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
     }
     const roundId=randomUUID();calls++;
     const reservedTokens=tokens+provider.maxOutputTokens;
-    repo.transaction(()=>{task.memoryCalls=(task.memoryCalls??0)+1;task.usedTokens+=reservedTokens;
+    repo.transaction((_, tx)=>{tx.touch('tasks', task);task.memoryCalls=(task.memoryCalls??0)+1;task.usedTokens+=reservedTokens;
       repo.event(task.workspaceId,'context.compaction_started',{roundId,phase:'summary'},task.id);});
     let accepted:SummarySnapshot[]=[];
     let commitFailed=false,invalidReferences=0,reason='no_output',usageSettled=false;
@@ -271,9 +288,9 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
       // The original reservation already includes the locally estimated input and output cap.
       const usage=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:undefined;
       const inputUsage=usage(response.inputTokens),outputUsage=usage(response.outputTokens);
-      repo.transaction(()=>{
+      repo.transaction((_, tx)=>{
         const live=repo.state.tasks.find(t=>t.id===task.id);
-        if(live)live.usedTokens+=(inputUsage&&inputUsage>0?inputUsage:tokens)-tokens
+        if(live)tx.touch('tasks', live).usedTokens+=(inputUsage&&inputUsage>0?inputUsage:tokens)-tokens
           +(outputUsage??estimateTokens(response.text))-provider.maxOutputTokens;
       });
       usageSettled=true;
@@ -298,8 +315,9 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
         const project=(summaries:SummarySnapshot[])=>{
           guard();
           summaryMaintenance={...baseSummary,memo:new Map(),evicted:new Set(baseSummary.evicted),deferred:new Set(baseSummary.deferred)};
-          owner.summaries=[...(prior??[]),...summaries];
-          try{return build('compact','capacity');}finally{owner.summaries=prior;}
+          const projection = { ...repo.state, workspaces: repo.state.workspaces.map(w => w === owner
+            ? { ...w, summaries: [...(prior ?? []), ...summaries] } : w) };
+          return build('compact', 'capacity', projection);
         };
         try{
           const chosen=selectProjectedSummaries({before:candidate,preferred:proposals.filter(s=>summaryStorageBenefit(s,inputs)),
@@ -310,8 +328,9 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
             if(summaryProjectionBenefits(projected,candidate)){
               // Probe failures are recoverable; only the final durable write owns
               // a transaction. A failed commit must stop before using a stale task.
-              try{repo.transaction(state=>{
+              try{repo.transaction((state, tx)=>{
                 if(sourceFence!==summaryInputFence(repo,task,inputs))throw new Error('摘要来源已变化');
+                tx.touch('workspaces', owner);
                 const context=ensureSessionContext(state,owner);
                 // Separate root-hiding from physical deletion: only prune local superseded
                 // summaries that have no remaining legacy-tree, frozen-page, stage or fork consumer.
@@ -365,7 +384,7 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
             }
           }
         }finally{
-          if(!committed){owner.summaries=prior;summaryMaintenance=baseSummary;}
+          if(!committed)summaryMaintenance=baseSummary;
         }
       }
       if(accepted.length){summaryStatus='completed';successfulCalls++;reason=invalidReferences?'partial_invalid_reference':'adopted';}
@@ -378,9 +397,9 @@ export async function prepareAutomaticContext(options:PrepareOptions):Promise<Co
       );
       if(!usageSettled&&preRequestFailure){
         calls=Math.max(0,calls-1);
-        repo.transaction(()=>{
+        repo.transaction((_, tx)=>{
           const live=repo.state.tasks.find(t=>t.id===task.id);
-          if(live){live.usedTokens=Math.max(0,live.usedTokens-reservedTokens);live.memoryCalls=Math.max(0,(live.memoryCalls??0)-1);}
+          if(live){tx.touch('tasks', live);live.usedTokens=Math.max(0,live.usedTokens-reservedTokens);live.memoryCalls=Math.max(0,(live.memoryCalls??0)-1);}
         });
       }
       summaryStatus=signal.aborted?'cancelled':'failed';

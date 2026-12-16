@@ -7,6 +7,8 @@ import { DesktopAuxiliary } from './desktop/DesktopAuxiliary';
 import { initializePanelBridge } from './desktop/panelState';
 import './new/new-ui.css';
 import './new/space-theme.css';
+import 'katex/dist/katex.min.css';
+import './rich/rich.css';
 
 const rootElement = document.getElementById('root');
 document.documentElement.dataset.desktopRole = window.tujiDesktop?.role ?? 'main';

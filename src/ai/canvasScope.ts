@@ -1,9 +1,11 @@
 import type { GraphState } from '@/v3/types';
-import { getCanvasPaths } from '@/v3/paths';
+import { getCanvasMembership, isEdgeVisibleOnCanvas } from '@/v3/hierarchyIndex';
 
 export function canvasMemberIds(graph: GraphState, canvasId: string): Set<string> {
   const canvas = graph.canvases.find(value => value.canvasId === canvasId);
-  const members = new Set(canvas ? getCanvasPaths(graph, canvas).map(row => row.id) : []);
-  for (const edge of graph.edges) if (!edge.removed && (members.has(edge.sourceNodeId) || members.has(edge.targetNodeId))) members.add(edge.edgeId);
+  if (!canvas) return new Set();
+  const membership = getCanvasMembership(graph, canvas);
+  const members = new Set(membership.members);
+  for (const edge of graph.edges) if (isEdgeVisibleOnCanvas(graph, membership, edge)) members.add(edge.edgeId);
   return members;
 }

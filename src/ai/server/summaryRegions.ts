@@ -9,6 +9,7 @@ import { digest } from './directGraph';
 import { contextProtection } from './contextProtection';
 import { allRetainedCalls, isReceipted, originResultId, receiptFamily } from './readVisibility';
 import { translateGraphPayload } from './graphReferences';
+import { effectiveModelProvider } from './apiConfiguration';
 import { requestTokens } from './providers';
 import { requireValue } from './errors';
 import { GRAPH_READ_LIMITS } from './graphReadLimits';
@@ -235,7 +236,7 @@ export function prepareSummaryRegions(state:AppSnapshot,task:Task,maintenance:Su
   }
   const limits=maintenance.limits??SUMMARY_REGION_LIMITS,budget=Math.floor(inputCapacity(state)*AUTO_CONTEXT.attachmentCacheShare);
   const costs=(members:SummaryRegionMember[])=>{
-    const entries=renderSummaryRegions(state,task,members),provider={...state.provider,...task.modelSelection};
+    const entries=renderSummaryRegions(state,task,members),provider=effectiveModelProvider(state.provider,task.modelSelection);
     const count=(entries:PromptEntry[])=>requestTokens(provider,{messages:entries.flatMap(e=>e.messages.map(m=>({...m,
       content:JSON.stringify(renderSummaryReferences(translateGraphPayload(JSON.parse(m.content),encode)))}))),tools:[]})
       -requestTokens(provider,{messages:[],tools:[]});
@@ -294,7 +295,7 @@ export function relieveSummaryResources(state:AppSnapshot,task:Task,stage:Contex
 }
 
 export function summaryRegionBudget(state:AppSnapshot,task:Task,stage:ContextStage){
-  const provider={...state.provider,...task.modelSelection};
+  const provider=effectiveModelProvider(state.provider,task.modelSelection);
   const count=(entries:PromptEntry[])=>requestTokens(provider,{messages:entries.flatMap(e=>e.wireMessages??e.messages),tools:[]})
     -requestTokens(provider,{messages:[],tools:[]});
   const entries=stage.entries.filter(e=>e.id.startsWith('summary-region:'));

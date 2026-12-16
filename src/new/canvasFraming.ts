@@ -8,6 +8,7 @@ import type { WorldPoint } from './spatialGeometry/layout.mjs';
 import { sphereAnchor } from './spatialGeometry/sphericalBundles';
 import { add, dot, length, origin, perpendicular, scale, subtract, unit } from './spatialGeometry/worldVectors';
 import type { Point, Rect } from '../v3/types';
+import { orientGlobeAt, READING_RATIO, transferOffset } from './viewTransfer';
 
 export type CanvasViewKind = '2d' | 'layered' | 'sphere';
 
@@ -20,6 +21,8 @@ export interface TransferFrame {
   v: number;
   /** Exact world zoom in 2D / layered views (1:1 world units). */
   worldZoom?: number;
+  /** Shared 2D / layered scale to restore after an uninterrupted visit to the globe. */
+  readingZoom?: number;
   /** World X/Y at safe viewport center (used for 2D ↔ layered). */
   worldCenter?: Point;
   /** Zoom divided by full-world fit zoom (invariant scale for 1/2 ↔ 3). */
@@ -578,9 +581,8 @@ export function transferToSpatialCamera(
   const carriedPitch = frame.pitch ?? DEFAULT_SPATIAL_CAMERA.pitch;
   const overviewRatio = frame.overviewRatio ?? frame.zoomRatio ?? 1;
   if (world.nebula) {
-    const pitchBounds: readonly [number, number] = mode === 'sphere' ? SPHERE_PITCH_BOUNDS : [0.14, Math.PI / 2];
     const pitch = frame.fromMode === 'sphere' || frame.fromMode === 'layered'
-      ? clamp(carriedPitch, pitchBounds[0], pitchBounds[1])
+      ? clamp(carriedPitch, ...SPHERE_PITCH_BOUNDS)
       : DEFAULT_SPATIAL_CAMERA.pitch;
     const fitted = fitSpatialScene(world, scene, viewport.width, viewport.height, { yaw: carriedYaw, pitch });
     // Preserve relative user zoom & focus screen anchor when switching between Layered 3D & Sphere 3D Neighbors (P1-10).
@@ -627,10 +629,9 @@ export function transferToSpatialCamera(
 
   // 2) Cross-geometry transfer (↔ sphere, or sphere → layered):
   // Keep steady overviewRatio (no abrupt zoom shift) and keep the viewport center / selected object anchored.
-  const selectedIds = frame.ids?.length ? [...new Set(frame.ids)] : frame.hasSelection && frame.id ? [frame.id] : [];
-  const anchorId = frame.scope === 'neighbors' || mode === 'sphere' && frame.hasSelection
-    ? (frame.id ?? selectedIds[0] ?? frame.centerId)
-    : (frame.centerId ?? frame.id ?? selectedIds[0]);
+  // The outgoing frame already substituted the nearest visible object when
+  // a single selection was panned away. Its u/v belong to id, never centerId.
+  const anchorId = frame.id ?? frame.ids?.[0] ?? frame.centerId;
 
   const anchorPoint = anchorId
     ? (spatialAnchor(world, anchorId) ?? resolveSpatialEndpoints(world, index, anchorId, scene).points[0])
@@ -645,18 +646,24 @@ export function transferToSpatialCamera(
       ? homeOrient.pitch
       : Math.abs(carriedPitch - Math.PI / 2) < 0.08 ? homeOrient.pitch : carriedPitch;
     pitch = clamp(pitch, ...SPHERE_PITCH_BOUNDS);
-    if (anchorPoint && length(anchorPoint) > 1e-5) {
-      if (frame.fromMode === '2d' || frame.hasSelection || dot(unit(anchorPoint), directionOf({ yaw, pitch })) < 0.24) {
-        ({ yaw, pitch } = faceSpherePoint(anchorPoint, { yaw, pitch }));
-      }
-    }
     const zoom = frame.hasSelection
       ? clamp(fullWorldFit.zoom * Math.min(Math.max(overviewRatio, 1), 1.45), fullWorldFit.zoom * 0.92, fullWorldFit.zoom * 1.55)
       : fullWorldFit.zoom;
+    if (anchorPoint && length(anchorPoint) > 1e-5) {
+      const facing = faceSpherePoint(anchorPoint, { yaw, pitch });
+      if (frame.scope === 'all' && frame.hasSelection && frame.allSelectedInView
+        && anchorId && scene.nodeIds.has(anchorId) && !frame.ids?.length) {
+        ({ yaw, pitch } = orientGlobeAt(anchorPoint, {
+          x: viewport.width * (frame.u - .5) / zoom, y: viewport.height * (frame.v - .5) / zoom,
+        }, facing, SPHERE_PITCH_BOUNDS));
+      } else if (frame.fromMode === '2d' || frame.hasSelection || dot(unit(anchorPoint), directionOf({ yaw, pitch })) < 0.24) {
+        ({ yaw, pitch } = facing);
+      }
+    }
     return { target: origin, yaw, pitch, zoom };
   }
 
-  const carriedZoom = clamp(fullWorldFit.zoom * overviewRatio, 0.003, 4);
+  const carriedZoom = clamp(frame.readingZoom ?? fullWorldFit.zoom * overviewRatio, 0.003, 4);
 
   if (anchorPoint) {
     // When coming from sphere into layered, reset to an upright readable 3D angle so the deck
@@ -665,10 +672,25 @@ export function transferToSpatialCamera(
     const pitch = frame.fromMode === 'sphere' && mode === 'layered'
       ? DEFAULT_SPATIAL_CAMERA.pitch
       : carriedPitch;
-    // Center the anchored object steadily so switching views never disorients the user.
-    const keepScreenUV = frame.scope === 'neighbors' || frame.fromMode !== 'sphere';
-    if (keepScreenUV) {
-      const u = clamp(frame.u, 0.14, 0.86), v = clamp(frame.v, 0.14, 0.86);
+    if (frame.fromMode === 'sphere' && frame.scope === 'all' && overviewRatio < READING_RATIO) {
+      const camera = { ...fullWorldFit, zoom: carriedZoom };
+      const project = createSpatialProjection(camera, viewport).point;
+      let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+      for (const deck of world.shape.groups) {
+        for (const corner of platformCorners(deck)) {
+          const q = project(asCameraPoint(corner));
+          x = Math.min(x, q.x); right = Math.max(right, q.x);
+          y = Math.min(y, q.y); bottom = Math.max(bottom, q.y);
+        }
+      }
+      if (Number.isFinite(x)) {
+        const offset = transferOffset(project(asCameraPoint(anchorPoint)),
+          { x, y, width: right - x, height: bottom - y }, viewport, frame);
+        return shiftSpatialCameraScreen(camera, offset.x, offset.y);
+      }
+    }
+    if (frame.scope !== 'selected' || frame.fromMode !== 'sphere' || frame.readingZoom !== undefined) {
+      const u = clamp(frame.u, 0.12, 0.88), v = clamp(frame.v, 0.12, 0.88);
       return shiftSpatialCameraScreen({ target: asCameraPoint(anchorPoint), yaw, pitch, zoom: carriedZoom }, viewport.width * (u - 0.5), viewport.height * (v - 0.5));
     }
     return { target: asCameraPoint(anchorPoint), yaw, pitch, zoom: carriedZoom };
@@ -686,6 +708,7 @@ export function transferToPlanarView(
   safeArea: Rect,
   fullPlanarFitZoom: number,
   currentView: CanvasViewport,
+  planarBounds?: Rect,
 ): CanvasViewport | null {
   if (!frame) return null;
   const overviewRatio = frame.overviewRatio ?? frame.zoomRatio ?? 1;
@@ -693,7 +716,8 @@ export function transferToPlanarView(
   // 1) layered → 2D: 1:1 world zoom aligned to the exact layered viewport center.
   if (frame.fromMode === 'layered') {
     const zoom = clamp(frame.worldZoom ?? fullPlanarFitZoom * overviewRatio, 0.12, 3);
-    if (frame.worldCenter && (frame.scope !== 'neighbors' || !primaryAnchor)) {
+    const pin = frame.hasSelection && frame.allSelectedInView && !frame.ids?.length;
+    if (frame.worldCenter && (!primaryAnchor || (!pin && frame.scope !== 'neighbors' && zoom === frame.worldZoom))) {
       return {
         zoom,
         x: safeArea.x + safeArea.width / 2 - frame.worldCenter.x * zoom,
@@ -710,12 +734,20 @@ export function transferToPlanarView(
     }
   }
 
-  // 2) sphere → 2D: preserve steady overviewRatio and keep the viewport center object dead-center.
-  const carriedZoom = clamp(fullPlanarFitZoom * overviewRatio, 0.12, 3);
+  // 2) sphere → 2D: apply the same overview vs reading policy as the deck stack.
+  const carriedZoom = clamp(frame.readingZoom ?? fullPlanarFitZoom * overviewRatio, 0.12, 3);
   const pt = primaryAnchor ?? (items.length ? { x: items[0].rect.x + items[0].rect.width / 2, y: items[0].rect.y + items[0].rect.height / 2 } : undefined);
   if (pt) {
-    const u = frame.scope === 'neighbors' ? clamp(frame.u, 0.08, 0.92) : 0.5;
-    const v = frame.scope === 'neighbors' ? clamp(frame.v, 0.08, 0.92) : 0.5;
+    if (frame.scope === 'all' && planarBounds) {
+      const offset = transferOffset({ x: pt.x * carriedZoom, y: pt.y * carriedZoom }, {
+        x: planarBounds.x * carriedZoom, y: planarBounds.y * carriedZoom,
+        width: planarBounds.width * carriedZoom, height: planarBounds.height * carriedZoom,
+      }, safeArea, frame);
+      return { zoom: carriedZoom, x: safeArea.x + offset.x, y: safeArea.y + offset.y };
+    }
+    const pin = frame.scope === 'neighbors' || frame.readingZoom !== undefined;
+    const u = pin ? clamp(frame.u, 0.08, 0.92) : 0.5;
+    const v = pin ? clamp(frame.v, 0.08, 0.92) : 0.5;
     return {
       zoom: carriedZoom,
       x: safeArea.x + u * safeArea.width - pt.x * carriedZoom,

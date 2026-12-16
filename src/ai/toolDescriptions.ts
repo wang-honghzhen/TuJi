@@ -13,11 +13,27 @@ export function graphTargetName(snapshot:Pick<AppSnapshot,'graph'>|null|undefine
 
 export type ToolDescriptionState = Pick<AppSnapshot, 'graph' | 'canvasGraphReferences' | 'tasks' | 'artifacts' | 'snapshots' | 'changes'>;
 
+/** Translate rejected figure attempts for the reader, including stored pre-fix receipts.
+ * Do not show diagnostics from unrelated operation variants or alter the original record. */
+export function figureRejection(call: Pick<ToolCallRecord, 'name'|'status'>, result: Record<string, unknown>) {
+  if (call.name !== 'graph_edit' || call.status !== 'rejected' || result?.executed !== false) return;
+  const message = compact(result.message, 400);
+  if (result.code === 'INVALID_FIGURE') {
+    return { title:'配图源码或图注无效', detail:message };
+  }
+  if (result.code === 'INVALID_REQUEST' && message.includes('.figure')) {
+    const detail = message.split('；').find(part => part.includes('.figure')) ?? message;
+    return { title:'配图参数不符合要求', detail:detail.replace(/^.*?不符合任何允许形式：/, '') };
+  }
+}
+
 /** Summaries describe the requested scope and delivered result, without dumping bodies. */
 export function toolDescription(call:ToolCallRecord,snapshot?:ToolDescriptionState|null):string {
   let args:Record<string,any>={},result:Record<string,any>={};
   try{args=JSON.parse(call.arguments);}catch{/* Keep invalid calls inspectable. */}
   try{result=JSON.parse(call.result??'{}');}catch{/* No result yet. */}
+  const failure=figureRejection(call,result);
+  if (failure) return failure.title+'，本次未修改画布';
   const task=snapshot?.tasks.find(t=>t.id===call.taskId);
   const name=(ref:unknown)=>{
     if(typeof ref!=='string')return '';

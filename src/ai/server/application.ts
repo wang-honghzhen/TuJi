@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, promises as fs } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
-import type { AppSnapshot,Artifact,ContextManifest,ProtocolMessage,ProviderConfig,SendInput,Task } from '../domain';
+import { DEFAULT_PROVIDER, type AppSnapshot, type Artifact, type ConnectionTestResult, type ContextManifest, type ProtocolMessage, type ProviderConfig, type SendInput, type Session, type Task } from '../domain';
 import { makeVersionKey, type SourceMetrics } from '../sources';
 import { estimateTokens } from '../tokens';
 import { effectiveArtifacts } from '../memory';
@@ -19,7 +19,7 @@ import { selectedProgressPayload, normalizeProgressSelection,registerSessionTask
 import { defaultTaskBudget } from '../taskBudget';
 import { isMinimalSession, touchTemporary } from '../temporaryModes';
 import { notebookWorkspace } from '../notebook';
-import { ApiConfiguration } from './apiConfiguration';
+import { ApiConfiguration, assertCredentialOrigin, EMPTY_CREDENTIALS, executionCredential, isLegacyCredential, packCredentials, parseModelSelection, sameConnectionEndpoint, updateExecutionProvider } from './apiConfiguration';
 import { detectSourceFormat, parseArtifactRich, readArtifact, storeOriginalBytes, type ParseArtifactOptions } from './artifacts';
 import { imageHeader, validateImageDimensions } from './artifactImages';
 import { ColdSourceStore } from './coldStore';
@@ -32,15 +32,21 @@ import { exportDocumentPackage, importDocumentPackage } from './documentPackages
 import { claimPresentationAutoFocus } from './presentationAutoFocus';
 import { DomainError,requireValue,strings,text } from './errors';
 import { compactEdges,compactCanvasPresentation,memberIds,normalizedGraph } from './graph';
-import { validateProviderConfig,type ProviderConfig as TransportProviderConfig } from './providers';
+import { callModel, ProviderError, type ProviderConfig as TransportProviderConfig } from './providers';
+import { promptRouteSignature } from './promptPrefix';
+import { connectionOrigin, DEFAULT_WEB_BASE_URL, resolveWebSearchAllowed, usableCredential, webCapabilityAvailable, webConnectionHasCredential } from '../webAccess';
+import type { WebConnection } from './webTools';
 import { hash,id,now,Repository } from './repository';
 import { Runtime } from './runtime';
 import { reconcileSessionRoots,SessionService } from './sessions';
 import { claimTaskNotices } from './taskNotices';
 import { userNotebookCommand } from './userNotebook';
+import { loadFigure, storeFigure } from './figureStore';
+import { canvasObjects } from './canvasFreshness';
 import { UserNoteImages } from './userNoteImages';
 
 export interface CredentialStorage {
+  /** null means the file does not exist. I/O and decryption failures must reject. */
   get(): string | null | Promise<string | null>;
   set(value: string): void | Promise<void>;
   clear(): void | Promise<void>;
@@ -54,6 +60,14 @@ const maximumFileBytes = 50 * 1024 * 1024;
 const active = (task: Task) => task.status!=='completed';
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const payloadObject = (value: unknown): Record<string, unknown> => { requireValue(object(value), '操作参数必须是对象'); return value; };
+const providerFingerprint = (provider: ProviderConfig) => hash(Object.entries(provider).filter(([, value]) => value !== undefined).sort(([a], [b]) => a.localeCompare(b)));
+const continuationRoute = (provider: TransportProviderConfig) => promptRouteSignature({ ...provider,
+  thinkingEffort: provider.apiFamily === 'deepseek' ? provider.thinkingEffort ?? 'high' : undefined,
+  includeEncryptedReasoning: provider.protocol === 'responses' ? provider.includeEncryptedReasoning !== false : undefined });
+function continuationRouteChanged(previous: TransportProviderConfig, next: TransportProviderConfig): boolean {
+  return continuationRoute(previous) !== continuationRoute(next) || previous.supportsTools !== next.supportsTools
+    || (previous.toolCallProtocol ?? previous.protocol) !== (next.toolCallProtocol ?? next.protocol);
+}
 function decodeBase64(value: unknown, maximum = maximumFileBytes): Uint8Array {
   requireValue(typeof value === 'string' && value.length <= Math.ceil(maximum / 3) * 4
     && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value), '附件编码无效或文件过大', 'INVALID_BASE64');
@@ -77,6 +91,8 @@ export class Application {
   private closing?: Promise<void>;
   private maintenance = false;
   private settingsChain: Promise<unknown> = Promise.resolve();
+  private credentialStorageUnavailable = false;
+  private credentialFilePresent = false;
   private temporaryCleanupChain: Promise<unknown> = Promise.resolve();
   private temporaryTimer?: ReturnType<typeof setInterval>;
   private expiryRunning = false;
@@ -137,55 +153,99 @@ export class Application {
     requireValue(stored.checksum === backup.checksum && hash({ graph: stored.graph }) === backup.checksum, '迁移备份校验失败');
     return { ...backup, createdAt: stored.createdAt };
   }
+  private async readCredentials() {
+    const storage = this.options.credentialStorage;
+    if (!storage) return null;
+    try {
+      const saved = await storage.get();
+      if (saved === null && !this.credentialFilePresent) return null;
+      if (typeof saved === 'string' && saved.length) return saved;
+    } catch { /* Never forward storage or decryption details to the client. */ }
+    throw new DomainError('无法读取本地加密凭据。请检查系统加密服务和数据目录权限后重试。', 'CREDENTIAL_STORAGE_FAILED', 500);
+  }
+  /** Only discard the inactive generation once the config has selected the other one. */
+  private async compactCredentials(storage: CredentialStorage, selected: { committed: string; empty: boolean }) {
+    if (selected.empty) {
+      try {
+        await storage.clear();
+        this.credentialFilePresent = false;
+        return true;
+      } catch { /* An encrypted empty generation is also a durable revocation. */ }
+    }
+    try {
+      await storage.set(selected.committed);
+      this.credentialFilePresent = true;
+      return true;
+    } catch { return false; } // Startup retries cleanup using the same revision.
+  }
   private async initialize() {
     const raw = this.repo.state.graph;
     const flatten = !!raw && needsDocumentMigration(raw);
     if (flatten) await this.backupGraph(raw!, 'flatten-docs-');
     const compactedGraph = flatten ? normalizedGraph(flattenNestedDocuments(raw!)) : this.planCompactStoredGraph();
-    if (this.needsSessionRootRepair() || compactedGraph) this.repo.transaction(state => {
+    if (this.needsSessionRootRepair() || compactedGraph) this.repo.transaction((state, tx) => {
       if (compactedGraph) {
         state.graph = compactedGraph; state.graphRevision++;
         this.repo.event('system', flatten ? 'graph.documents_flattened' : 'graph.compacted', { graphRevision: state.graphRevision });
+        tx.afterCommit(() => this.runtime.sealUserUndo(undefined, 'graph.migrate'));
       }
       reconcileSessionRoots(this.repo);
     });
     this.runtime.recover();
-    const [, , saved] = await Promise.all([
+    await Promise.all([
       fs.mkdir(this.artifactDirectory, { recursive: true }),
       this.backgroundAssets.cleanup(normalizePersonalizationSettings(this.repo.state.personalizationSettings).customBackgroundAssetId),
-      this.options.credentialStorage ? this.options.credentialStorage.get() : Promise.resolve(null),
     ]);
-    if (saved !== null) {
-      requireValue(typeof saved === 'string' && saved.length < 20000 && !/[\r\n]/.test(saved), '系统凭据存储返回无效凭据');
-      this.repo.credential = saved;
-    }
-    if (this.options.apiConfiguration) {
-      const configured = this.options.apiConfiguration.load(this.repo.state.provider, this.repo.credential);
-      this.repo.summaryConnection = configured.summaryConnection;
-      this.repo.webConnection = configured.webConnection;
-      // Preserve application-policy fields (contextPresetTokens / workNotesPercent) that api-config.json intentionally omits.
-      const effectiveProvider: ProviderConfig = {
-        ...configured.provider,
-        ...(this.repo.state.provider.contextPresetTokens !== undefined ? { contextPresetTokens: this.repo.state.provider.contextPresetTokens } : {}),
-        ...(this.repo.state.provider.workNotesPercent !== undefined ? { workNotesPercent: this.repo.state.provider.workNotesPercent } : {}),
-      };
-      const sortedHash = (value: ProviderConfig) => hash(Object.entries(value).filter(([, entry]) => entry !== undefined).sort(([a], [b]) => a.localeCompare(b)));
-      const providerUnchanged = sortedHash(effectiveProvider) === sortedHash(this.repo.state.provider);
-      const attachmentsUnchanged = JSON.stringify(configured.attachments ?? null) === JSON.stringify(this.repo.state.attachmentLimits ?? null);
-      const credentialMatchesStored = configured.credential ? configured.credential === saved : saved === null && !this.repo.credential;
-      const setupReady = this.repo.state.setupCompleted || !configured.credential;
-      if (!(providerUnchanged && attachmentsUnchanged && credentialMatchesStored && setupReady)) {
-        await this.saveSettings(
-          { provider: effectiveProvider, ...(configured.credential ? { credential: configured.credential } : { forgetCredential: true }) },
-          { attachmentLimits: configured.attachments, knownStoredCredential: saved, skipCredentialWrite: credentialMatchesStored },
-        );
-      }
-    }
+    await this.initializeConnection();
     // Recover abandoned upload intents & holds BEFORE running GC cleanup so stale holds are released cleanly.
     await this.parseManager.recoverPendingJobs();
     await this.cleanupExpiredTemporary();
     await this.cleanupTemporaryArtifacts();
     if (!this.closed) {this.runtime.kick();this.temporaryTimer=setInterval(()=>{void this.cleanupExpiredTemporary().catch(()=>{});},60000);this.temporaryTimer.unref();}
+  }
+  private async initializeConnection() {
+    try {
+      await this.loadConnection();
+    } catch (error) {
+      if (!(error instanceof DomainError) || !['CREDENTIAL_STORAGE_FAILED', 'API_CONFIG_RESTORE_FAILED'].includes(error.code)) throw error;
+      // Keep local canvases available. Do not advance the legacy endpoint baseline while a key is unreadable.
+      this.credentialStorageUnavailable = true;
+      this.repo.credential = '';
+      this.repo.webConnection = undefined;
+    }
+  }
+  private async loadConnection() {
+    const saved = await this.readCredentials();
+    this.credentialFilePresent = saved !== null;
+    const previous = this.repo.state.provider;
+    if (this.options.apiConfiguration) {
+      const selected = this.repo.db.prepare("SELECT body FROM metadata WHERE key='credential_revision'").get();
+      const configured = this.options.apiConfiguration.load(previous, saved ?? this.repo.credential,
+        selected ? JSON.parse(String(selected.body)) : null);
+      // Retire an unbound key before accepting a new endpoint as the legacy baseline.
+      if (saved && isLegacyCredential(saved) && !sameConnectionEndpoint(previous.baseUrl, configured.provider.baseUrl)) {
+        const retired = await this.compactCredentials(this.options.credentialStorage!, { empty: true, committed: EMPTY_CREDENTIALS });
+        requireValue(retired, '无法停用旧端点的凭据，已停止切换。', 'CREDENTIAL_STORAGE_FAILED');
+      }
+      if (configured.credentialCleanup && this.options.credentialStorage) {
+        await this.compactCredentials(this.options.credentialStorage, configured.credentialCleanup);
+      }
+      this.repo.summaryConnection = configured.summaryConnection;
+      const providerUnchanged = providerFingerprint(configured.provider) === providerFingerprint(previous);
+      const attachmentsUnchanged = JSON.stringify(configured.attachments ?? null) === JSON.stringify(this.repo.state.attachmentLimits ?? null);
+      const setupReady = this.repo.state.setupCompleted || !configured.credential;
+      if (providerUnchanged && attachmentsUnchanged && setupReady) {
+        this.repo.credential = configured.credential;
+        this.repo.webConnection = configured.webConnection;
+      } else {
+        this.commitExecutionSettings(configured.provider, configured.credential, configured.webConnection, {
+          credentialChanged: false, continuationChanged: continuationRouteChanged(previous, configured.provider),
+          boot: { attachments: configured.attachments },
+        });
+      }
+    } else if (saved !== null) {
+      this.repo.credential = executionCredential(saved, previous.baseUrl);
+    }
   }
   ready(): Promise<void> { return this.initialized; }
   snapshot(): AppSnapshot { return this.repo.publicSnapshot(); }
@@ -202,7 +262,7 @@ export class Application {
   private async performDispatch(action: string, raw: unknown): Promise<unknown> {
     await this.ready(); requireValue(!this.closed, '本地服务已关闭', 'SERVICE_CLOSED');
     const payload = payloadObject(raw);
-    requireValue(!this.maintenance || ['snapshot', 'context.preview', 'inheritance.preview'].includes(action), '本地资料正在维护，请稍后重试', 'MAINTENANCE');
+    requireValue(!this.maintenance || ['snapshot', 'input.preview', 'context.preview', 'inheritance.preview'].includes(action), '本地资料正在维护，请稍后重试', 'MAINTENANCE');
     switch (action) {
       case 'snapshot': return this.snapshot();
       case 'session.create': { await this.cleanupExpiredTemporary(); const session=this.sessions.create(payload as unknown as Parameters<SessionService['create']>[0]);this.runtime.freezeForkContinuation(session.id);return session; }
@@ -214,7 +274,7 @@ export class Application {
       }
       case 'temporary.touch': {
         const session=this.userSession(payload.sessionId);requireValue(session.mode==='temporary','仅临时会话可更新活动时间');
-        this.repo.transaction(state=>{touchTemporary(session);state.lastSeq++;});return {ok:true};
+        this.repo.transaction((state, tx)=>{touchTemporary(tx.touch('sessions', session));state.lastSeq++;});return {ok:true};
       }
       case 'session.ensure': return this.sessions.ensure(text(payload.canvasId, '画布 ID', 1000));
       case 'temporary.createDesktop': {
@@ -229,25 +289,17 @@ export class Application {
       case 'chat.bookmark': return this.sessions.bookmarkTurn(payload as unknown as Parameters<SessionService['bookmarkTurn']>[0]);
       case 'temporary.close': {
         const sessionId = text(payload.sessionId, '临时会话 ID'), workspaceId = this.runtime.getSession(sessionId).workspaceId;
-        this.runtime.stopTemporary(sessionId);
         const jobs = [...this.jobs.values()].filter(job => job.workspaceId === workspaceId);
-        for (const job of jobs) job.controller.abort();
-        const parseCancelledHashes = await this.parseManager.cancelWorkspaceJobs(workspaceId);
-        const result = this.sessions.closeTemporary(sessionId);
-        await Promise.allSettled(jobs.map(job => job.promise));
-        // Release temporary holds and enqueue object hashes for GC verification.
-        this.repo.transaction(() => {
-          this.repo.cold.removeHolds('workspace', workspaceId);
-          this.repo.cold.deleteHistoryFtsBySession(sessionId);
-          for (const source of this.repo.cold.listCanvasSources(undefined, true).filter(s => s.temporary && s.workspaceId === workspaceId)) {
-            this.repo.cold.removeHolds('canvas_source', source.id);
-            this.repo.cold.upsertCanvasSource({ ...source, lifecycle: 'deleted', updatedAt: now() });
-          }
-          this.repo.markColdMutation();
+        const { result, settled } = this.repo.transaction(() => {
+          const result = this.closeTemporaryState(sessionId, workspaceId);
+          const parses = this.parseManager.cancelWorkspaceJobs(workspaceId);
+          const pending = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
+          const hashes = [...new Set([...(pending ? JSON.parse(String(pending.body)) as string[] : []), ...jobs.map(job => job.sourceHash), ...parses.hashes])];
+          this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(hashes));
+          return { result, settled: parses.settled };
         });
-        const pending = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
-        const hashes = [...new Set([...(pending ? JSON.parse(String(pending.body)) as string[] : []), ...jobs.map(job => job.sourceHash), ...parseCancelledHashes])];
-        this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(hashes));
+        for (const job of jobs) job.controller.abort();
+        await Promise.allSettled([settled, ...jobs.map(job => job.promise)]);
         await this.cleanupTemporaryArtifacts();
         return result;
       }
@@ -272,7 +324,7 @@ export class Application {
         return structuredClone(this.runtime.redoTask(taskId));
       }
       case 'interaction.reply': return structuredClone(this.runtime.reply(payload as unknown as Parameters<Runtime['reply']>[0]));
-      case 'context.preview': return this.preview(payload);
+      case 'input.preview': case 'context.preview': return this.preview(payload);
       case 'artifact.preview': {
         const session=this.userSession(payload.sessionId);
         const task={id:'attachment-preview',sessionId:session.id,workspaceId:session.workspaceId,canvasId:session.canvasId} as Task;
@@ -353,7 +405,8 @@ export class Application {
         requireValue(Object.keys(payload).length > 0 && Object.keys(payload).every(key => ['buttonSounds', 'inputSounds', 'volume'].includes(key)), '音效设置字段无效');
         for (const key of ['buttonSounds', 'inputSounds']) if (key in payload) requireValue(typeof payload[key] === 'boolean', '音效开关必须为布尔值');
         if ('volume' in payload) requireValue(typeof payload.volume === 'number' && Number.isFinite(payload.volume) && payload.volume >= 0 && payload.volume <= 1, '音量必须在 0 到 1 之间');
-        return this.repo.transaction(state => {
+        return this.repo.transaction((state, tx) => {
+          tx.touchMeta('soundSettings');
           state.soundSettings = { ...DEFAULT_SOUND_SETTINGS, ...state.soundSettings, ...payload };
           this.repo.event('system', 'settings.sound.updated', {});
           return structuredClone(state.soundSettings);
@@ -365,27 +418,50 @@ export class Application {
       case 'settings.background.upload': return this.personalize(() => this.uploadBackground(payload));
       case 'settings.background.read': return this.personalize(() => this.readBackground(payload));
       case 'settings.background.remove': return this.personalize(() => this.removeBackground(payload));
+      case 'settings.skipSetup': return this.repo.transaction((state, tx) => {
+        if (!state.setupCompleted) {
+          tx.touchMeta('setupCompleted');
+          state.setupCompleted = true;
+          this.repo.event('system', 'settings.setup_skipped');
+        }
+        return { ok: true };
+      });
+      case 'settings.testConnection': return this.testConnection(payload);
       case 'settings.save': {
         const result = this.settingsChain.then(() => this.saveSettings(payload)); this.settingsChain = result.catch(() => undefined); return result;
       }
       case 'document.export': {
         requireValue(this.repo.state.graph, '尚无图文档可导出', 'NOT_READY');
-        return exportDocumentPackage(this.repo.state.graph, text(payload.documentId, '图文档 ID', 1000));
+        return exportDocumentPackage(this.repo.state.graph, text(payload.documentId, '图文档 ID', 1000), f => loadFigure(this.repo.db,f));
       }
-      case 'document.import': return this.repo.transaction(state => {
+      case 'document.import': return this.repo.transaction((state, tx) => {
         requireValue(state.graph, '图文档库尚未就绪', 'NOT_READY');
-        const { graph, ...result } = importDocumentPackage(state.graph, payload.package);
+        const { graph, ...result } = importDocumentPackage(state.graph, payload.package, f => storeFigure(this.repo.db,f));
         state.graph = graph; state.graphRevision++;
         this.repo.event('system', 'document.imported', { ...result, graphRevision: state.graphRevision });
+        tx.afterCommit(() => this.runtime.sealUserUndo(undefined, 'document.import'));
         return { ok: true, ...result };
       });
       case 'presentation.claimAutoFocus': return claimPresentationAutoFocus(this.repo, payload);
+      case 'figure.read': {
+        const graph = this.repo.state.graph;
+        const item = graph && canvasObjects(graph, text(payload.canvasId,'画布')).get(text(payload.nodeId,'节点'));
+        requireValue(item?.kind === 'node' && item.figure && item.figure.key === payload.key, '节点配图不存在或已经变化', 'VERSION_CONFLICT');
+        return { source: loadFigure(this.repo.db,item.figure) };
+      }
       case 'graph.migrate': return this.migrate(payload);
       case 'graph.mutate': return this.runtime.mutateGraph(payload as unknown as Parameters<Runtime['mutateGraph']>[0]);
       case 'graph.layout.preview': return this.runtime.previewLayout(text(payload.canvasId, '画布'), text(payload.regionId, '目录'));
       case 'graph.layout.apply': return this.runtime.applyLayout(text(payload.proposalId, '布局预览'), text(payload.operationId, '操作 ID'));
       case 'graph.layout.cancel': return this.runtime.cancelLayout(text(payload.proposalId, '布局预览'));
       case 'graph.positioning': return this.runtime.positioning(text(payload.refId, '对象'), payload.active === true);
+      case 'graph.userUndo.seal': return this.runtime.sealUserUndo(
+        typeof payload.canvasId === 'string' ? payload.canvasId : undefined,
+        typeof payload.reason === 'string' ? payload.reason : undefined,
+      );
+      case 'graph.userUndo': case 'graph.userRedo': return this.runtime.applyUserHistory(
+        action === 'graph.userUndo' ? 'undo' : 'redo', payload as unknown as Parameters<Runtime['applyUserHistory']>[1],
+      );
       case 'graph.undo': case 'changes.undo': return this.runtime.undo(text(payload.changeSetId, '修改批次 ID'));
       case 'changes.review.preview': return this.runtime.previewReview(payload as unknown as Parameters<Runtime['previewReview']>[0]);
       case 'changes.review.apply': return this.runtime.applyReview(payload as unknown as Parameters<Runtime['applyReview']>[0]);
@@ -401,7 +477,8 @@ export class Application {
     return result;
   }
   private commitPersonalization(settings: PersonalizationSettings): PersonalizationSettings {
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
+      tx.touchMeta('personalizationSettings');
       state.personalizationSettings = settings;
       this.repo.event('system', 'settings.personalization.updated', { canvasBackgroundId: settings.canvasBackgroundId });
       return structuredClone(settings);
@@ -521,6 +598,8 @@ export class Application {
     requireValue(state.graph || isMinimalSession(session), '画布尚未迁移', 'NOT_READY');
     const body = text(payload.text ?? '', '草稿消息', 5000000).trim();
     const intent = payload.intent ?? 'new'; requireValue(['new', 'amend'].includes(intent as string), '预览发送意图无效');
+    requireValue(payload.webSearch === undefined || typeof payload.webSearch === 'boolean', '联网搜索开关无效');
+    const modelSelection = parseModelSelection(payload.modelSelection, state.provider);
     const members = isMinimalSession(session) ? new Set<string>() : memberIds(state.graph!, session.canvasId);
     const { targetIds: targets, targetGroups } = normalizeInputTargets(isMinimalSession(session) ? { targetIds: [] } : payload, members);
     const artifacts = strings(payload.artifactIds ?? [], '附件');
@@ -563,6 +642,8 @@ export class Application {
         role: 'system', text: '原任务已结束，本条补充已保存为关联的新任务。', version: 1, status: 'complete', phase: 'status', createdAt: now(),
         relatedOperationIds: [], targetRefs: [], sourceRefs: [], instructionRevision: task.instructionRevision });
     }
+    task.webSearchAllowed = resolveWebSearchAllowed(state, payload.webSearch);
+    if (modelSelection) task.modelSelection = modelSelection;
     const draftMessageId = amended ? `user:${session.id}:${payload.clientMessageId ?? '00000000-0000-4000-8000-000000000000'}` : task.rootUserMessageId;
     state.messages.push({ id: draftMessageId, workspaceId: session.workspaceId, taskId: task.id,
       role: 'user', text: body, version: 1, status: 'complete', phase: amended ? 'amendment' : 'request', createdAt: now(), relatedOperationIds: [], targetRefs: targets, targetGroups,
@@ -588,80 +669,176 @@ export class Application {
     return sanitizeManifest(this.runtime.previewState(state, task, protocol.length ? protocol : undefined));
   }
 
-  private async saveSettings(
-    payload: Record<string, unknown>,
-    bootOptions?: { attachmentLimits?: AppSnapshot['attachmentLimits']; knownStoredCredential?: string | null; skipCredentialWrite?: boolean },
-  ) {
+  private async testConnection(payload: Record<string, unknown>): Promise<ConnectionTestResult> {
+    const input = payload.provider;
+    if (!object(input) || !Object.keys(input).every(field => ['protocol', 'baseUrl', 'model', 'apiFamily'].includes(field))
+      || typeof input.baseUrl !== 'string' || typeof input.model !== 'string'
+      || (input.protocol !== 'chat-completions' && input.protocol !== 'responses')
+      || (payload.credential !== undefined && !usableCredential(payload.credential))) {
+      return { ok: false, message: '请检查 API 地址、协议、模型名称与密钥。' };
+    }
+    const previous = this.repo.state.provider;
+    const sameOrigin = !!connectionOrigin(input.baseUrl) && connectionOrigin(previous.baseUrl) === connectionOrigin(input.baseUrl);
+    const credential = payload.credential ?? (sameOrigin ? this.repo.credential : '');
+    if (!usableCredential(credential)) {
+      return { ok: false, message: sameOrigin ? '请输入 API 密钥后再测试连接。' : '测试新端点需要填写该端点的 API 密钥。' };
+    }
+    const started = performance.now();
+    try {
+      const provider = updateExecutionProvider(sameOrigin ? previous : DEFAULT_PROVIDER, {
+        ...input, contextWindow: 2048, maxInputTokens: undefined, contextPresetTokens: undefined, maxOutputTokens: 16,
+        thinkingEffort: 'none', stream: false, includeEncryptedReasoning: false, timeoutMs: 15000, idleTimeoutMs: 15000,
+        maxResponseBytes: 64 * 1024,
+      });
+      if (payload.credential === undefined) assertCredentialOrigin(provider, previous.baseUrl);
+      await callModel(provider, credential, { messages: [{ role: 'user', content: 'Reply OK.' }], tools: [] });
+      return { ok: true, message: '连接成功。', latencyMs: Math.round(performance.now() - started) };
+    } catch (error) {
+      const messages = {
+        invalid_config: '请检查 API 地址、协议与模型名称。',
+        authentication: '服务拒绝了请求，请检查 API 密钥或模型权限。',
+        timeout: '连接测试超时，请检查 API 地址和网络。',
+        rate_limit: '服务暂时限制了请求，请稍后重试。',
+      } as const;
+      const message = error instanceof ProviderError && Object.hasOwn(messages, error.code)
+        ? messages[error.code as keyof typeof messages] : '连接测试失败，请检查 API 地址、协议与模型名称。';
+      return { ok: false, message, latencyMs: Math.round(performance.now() - started) };
+    }
+  }
+
+  private async saveSettings(payload: Record<string, unknown>) {
+    requireValue(!this.credentialStorageUnavailable, '本地凭据暂不可用。请检查系统加密服务和数据目录权限后重启图记。', 'CREDENTIAL_STORAGE_FAILED');
     requireValue(object(payload.provider), '缺少提供方配置');
     const allowed = ['protocol', 'baseUrl', 'model', 'contextWindow', 'contextPresetTokens', 'maxInputTokens', 'workNotesPercent', 'maxOutputTokens', 'supportsTools', 'supportsVision', 'visionModels', 'webSearchEnabled', 'webSearchProvider', 'timeoutMs', 'idleTimeoutMs', 'chatTokenLimit', 'includeUsage', 'includeEncryptedReasoning', 'toolCallProtocol', 'stream', 'maxResponseBytes', 'apiFamily', 'thinkingEffort'];
     requireValue(Object.keys(payload.provider).every(key => allowed.includes(key)), '提供方配置含有未知字段；凭据只能放入独立凭据参数');
-    const provider = (this.options.apiConfiguration ? this.options.apiConfiguration.executionSettings(payload.provider)
-      : { ...this.repo.state.provider, ...structuredClone(payload.provider) }) as TransportProviderConfig;
-    // Preserve application-policy settings that api-config.json intentionally omits so restarting
-    // never drops contextPresetTokens or triggers a boot-time migration ping-pong.
-    if (provider.contextPresetTokens === undefined) provider.contextPresetTokens = (payload.provider as Partial<ProviderConfig>).contextPresetTokens ?? this.repo.state.provider.contextPresetTokens ?? 500000;
-    if (provider.workNotesPercent === undefined && this.repo.state.provider.workNotesPercent !== undefined) provider.workNotesPercent = (payload.provider as Partial<ProviderConfig>).workNotesPercent ?? this.repo.state.provider.workNotesPercent;
-    validateProviderConfig(provider);
-    const providerChanged = hash(Object.entries(provider).filter(([, entry]) => entry !== undefined).sort(([a], [b]) => a.localeCompare(b)))
-      !== hash(Object.entries(this.repo.state.provider).filter(([, entry]) => entry !== undefined).sort(([a], [b]) => a.localeCompare(b)));
-    requireValue(!providerChanged || !this.runtime.hasActiveRuns(), '模型调用或工具执行尚未停止，请先停止当前任务再更换提供方配置', 'PROVIDER_BUSY');
-    requireValue(payload.credential === undefined || (typeof payload.credential === 'string' && payload.credential.length > 0 && payload.credential.length < 20000 && !/[\r\n]/.test(payload.credential)), '调用凭据格式无效');
-    requireValue(payload.forgetCredential === undefined || typeof payload.forgetCredential === 'boolean', '忘记凭据开关无效');
-    requireValue(!(payload.forgetCredential && payload.credential !== undefined), '不能同时保存和删除凭据');
-    const endpointChanged = provider.baseUrl.replace(/\/+$/, '') !== this.repo.state.provider.baseUrl.replace(/\/+$/, '');
-    const identityChanged = endpointChanged || provider.protocol !== this.repo.state.provider.protocol || provider.model !== this.repo.state.provider.model;
-    const continuationChanged = identityChanged || provider.apiFamily !== this.repo.state.provider.apiFamily || provider.thinkingEffort !== this.repo.state.provider.thinkingEffort || provider.supportsTools !== this.repo.state.provider.supportsTools
-      || provider.toolCallProtocol !== (this.repo.state.provider as TransportProviderConfig).toolCallProtocol
-      || Boolean(provider.webSearchEnabled) !== Boolean(this.repo.state.provider.webSearchEnabled);
-    const forgetCredential = payload.forgetCredential === true || (endpointChanged && payload.credential === undefined);
-    const credentialChanged = Boolean(!bootOptions?.skipCredentialWrite && (forgetCredential || payload.credential !== undefined));
-    const previousStored = credentialChanged
-      ? (bootOptions && 'knownStoredCredential' in bootOptions ? bootOptions.knownStoredCredential : await this.options.credentialStorage?.get())
-      : undefined;
+    const previous = this.repo.state.provider, config = this.options.apiConfiguration;
+    const provider = config ? config.executionSettings(payload.provider, previous) : updateExecutionProvider(previous, payload.provider);
+    const web = payload.webSearch === undefined ? {} : payloadObject(payload.webSearch);
+    requireValue(Object.keys(web).every(key => ['baseUrl', 'credential', 'forgetCredential'].includes(key)), '独立联网配置含有未知字段');
+    for (const change of [payload, web]) {
+      requireValue(change.credential === undefined || usableCredential(change.credential), '调用凭据格式无效');
+      requireValue(change.forgetCredential === undefined || typeof change.forgetCredential === 'boolean', '忘记凭据开关无效');
+      requireValue(!(change.forgetCredential && change.credential !== undefined), '不能同时保存和删除凭据');
+    }
+
+    const previousWeb = this.repo.webConnection ?? { baseUrl: DEFAULT_WEB_BASE_URL, timeoutMs: 60000 };
+    const webBaseUrl = web.baseUrl === undefined ? previousWeb.baseUrl : text(web.baseUrl, '独立联网地址', 8192).trim() || DEFAULT_WEB_BASE_URL;
+    requireValue(connectionOrigin(webBaseUrl), '独立联网地址必须是 HTTP(S) 地址，且不含用户名、密码、查询参数或片段。');
+    const executionOriginChanged = connectionOrigin(previous.baseUrl) !== connectionOrigin(provider.baseUrl);
+    const webOriginChanged = connectionOrigin(previousWeb.baseUrl) !== connectionOrigin(webBaseUrl);
+    const credential = typeof payload.credential === 'string' ? payload.credential
+      : payload.forgetCredential || executionOriginChanged ? '' : this.repo.credential;
+    const webConnection: WebConnection = { baseUrl: webBaseUrl, timeoutMs: previousWeb.timeoutMs,
+      credential: typeof web.credential === 'string' ? web.credential
+        : web.forgetCredential || webOriginChanged ? undefined : previousWeb.credential };
+    const credentialChanged = payload.credential !== undefined || payload.forgetCredential === true
+      || web.credential !== undefined || web.forgetCredential === true || webOriginChanged
+      || !sameConnectionEndpoint(previous.baseUrl, provider.baseUrl);
+    const providerChanged = providerFingerprint(provider) !== providerFingerprint(previous) || webBaseUrl !== previousWeb.baseUrl;
+    const requireIdle = () => requireValue(!(providerChanged || credentialChanged) || !this.runtime.hasActiveRuns(),
+      '模型调用或工具执行尚未停止，请先停止当前任务再更改连接或密钥。', 'PROVIDER_BUSY');
+    requireIdle();
+
+    const capability = webCapabilityAvailable(provider, usableCredential(credential), webConnectionHasCredential(webConnection));
+    const continuationChanged = continuationRouteChanged(previous, provider) || credential !== this.repo.credential
+      || capability !== (this.repo.state.webCapabilityAvailable === true);
+    const storage = this.options.credentialStorage;
+    const finalStored = credentialChanged ? packCredentials(provider, credential, webConnection) : null;
+    requireValue(!config || !finalStored || storage, '系统加密凭据存储不可用，无法保存密钥。', 'CREDENTIAL_STORAGE_FAILED');
+    let previousStored: string | null = null;
+    let staged: ReturnType<ApiConfiguration['stageCredentials']> | undefined;
+    let credentialReplaced = false;
     let restoreConfiguration: (() => void) | undefined;
     try {
-      if (credentialChanged) {
-        if (forgetCredential) await this.options.credentialStorage?.clear();
-        else if (typeof payload.credential === 'string') await this.options.credentialStorage?.set(payload.credential);
-      }
-      restoreConfiguration = this.options.apiConfiguration?.saveExecution(provider as ProviderConfig, payload.credential as string | undefined, forgetCredential);
-      this.repo.transaction(state => {
-        requireValue(!providerChanged || !this.runtime.hasActiveRuns(), '等待凭据存储期间任务已开始，请先停止再更换提供方配置', 'PROVIDER_BUSY');
-        state.provider = provider as ProviderConfig;
-        if (bootOptions && 'attachmentLimits' in bootOptions) state.attachmentLimits = bootOptions.attachmentLimits;
-        if (payload.credential !== undefined || (!forgetCredential && this.repo.credential)) state.setupCompleted = true;
-        if (continuationChanged) {
-          const replanning = new Set<string>();
-          for (const call of state.toolCalls) if (['prepared', 'waiting'].includes(call.status)) { call.status = 'rejected'; call.result = undefined; replanning.add(call.taskId); }
-          for (const change of state.changes) if (change.status === 'proposed') { change.status = 'superseded'; replanning.add(change.taskId); }
-          for (const task of state.tasks) {
-            if (task.checkpoint) for (const message of task.checkpoint.protocol) { delete message.responseItems; delete message.reasoningContent; }
-            if (replanning.has(task.id) && task.status!=='completed') {
-              task.checkpoint = undefined; task.interaction = undefined; task.fencingToken++;
-              if (task.status !== 'queued') task.status = 'paused';
-              task.error = '模型提供方或工具能力已改变，旧工具提案与私有续接已清除；续接时将按公开上下文重新规划。';
-            }
-          }
-          state.contextManifests.forEach(sanitizeManifest);
+      if (credentialChanged && storage) {
+        previousStored = await this.readCredentials();
+        requireIdle();
+        if (previousStored || finalStored || this.repo.credential || previousWeb.credential) {
+          staged = config?.stageCredentials(previousStored, previous.baseUrl, finalStored);
+          const replacement = staged?.staged ?? finalStored;
+          if (replacement) await storage.set(replacement);
+          else await storage.clear();
+          this.credentialFilePresent = !!replacement;
+          credentialReplaced = true;
         }
-        this.repo.event('system', 'settings.updated', { provider: { protocol: provider.protocol, model: provider.model }, credentialChanged });
-      });
+      }
+      requireIdle();
+      requireValue(!this.closed, '本地服务已关闭', 'SERVICE_CLOSED');
+      restoreConfiguration = config?.saveExecution(provider, webConnection, credentialChanged, staged?.revision);
+      this.commitExecutionSettings(provider, credential, webConnection, { credentialChanged, continuationChanged, credentialRevision: staged?.revision });
     } catch (cause) {
       let configurationRestoreFailed = false;
       try { restoreConfiguration?.(); } catch { configurationRestoreFailed = true; }
-      if (credentialChanged && this.options.credentialStorage) {
-        try { if (previousStored) await this.options.credentialStorage.set(previousStored); else await this.options.credentialStorage.clear(); }
-        catch {
-          this.repo.credential = '';
-          try { await this.options.credentialStorage.clear(); } catch { /* Recovery remains explicitly unsuccessful. */ }
-          throw new DomainError('系统凭据存储恢复失败，已停止使用内存凭据；请重新配置。', 'CREDENTIAL_STORAGE_FAILED', 500);
+      if (configurationRestoreFailed) {
+        // Leave both encrypted generations intact. Startup can restore the
+        // previous settings using the revision that actually committed.
+        this.credentialStorageUnavailable = true;
+        throw new DomainError('API 配置文件恢复失败。请检查数据目录权限后重启图记以恢复上次设置。', 'API_CONFIG_RESTORE_FAILED', 500);
+      }
+      if (credentialReplaced && storage) {
+        try {
+          // A staged file already contains the exact previous pair, including an empty pair on first setup.
+          await storage.set(staged?.rollback ?? previousStored ?? EMPTY_CREDENTIALS);
+          this.credentialFilePresent = true;
+        } catch {
+          if (!staged) throw new DomainError('系统凭据存储恢复失败，请重启应用核对密钥。', 'CREDENTIAL_STORAGE_FAILED', 500);
         }
       }
-      if (configurationRestoreFailed) throw new DomainError('API 配置文件恢复失败，请检查文件并重启应用。', 'API_CONFIG_RESTORE_FAILED', 500);
       throw cause;
     }
-    if (forgetCredential) this.repo.credential = ''; else if (typeof payload.credential === 'string') this.repo.credential = payload.credential;
-    this.runtime.clearSummaryCache(); this.runtime.kick(); return { provider: structuredClone(this.repo.state.provider), credentialConfigured: Boolean(this.repo.credential) };
+    const credentialCleanupPending = staged && storage ? !await this.compactCredentials(storage, staged) : false;
+    return { provider: structuredClone(provider), credentialConfigured: usableCredential(credential), webCapabilityAvailable: capability, credentialCleanupPending,
+      webCredentialConfigured: webConnectionHasCredential(webConnection) };
+  }
+
+  private commitExecutionSettings(provider: ProviderConfig, credential: string, webConnection: WebConnection,
+    options: { credentialChanged: boolean; continuationChanged: boolean; credentialRevision?: string; boot?: { attachments?: AppSnapshot['attachmentLimits'] } }) {
+    this.repo.transaction((state, tx) => {
+      // Host-only commit marker. No keys or credential material enter SQLite or public snapshots.
+      if (options.credentialRevision) {
+        this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('credential_revision',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body")
+          .run(JSON.stringify(options.credentialRevision));
+      }
+      tx.touchMeta('provider');
+      state.provider = provider;
+      if (options.boot) {
+        tx.touchMeta('attachmentLimits');
+        state.attachmentLimits = options.boot.attachments;
+      }
+      if (usableCredential(credential) && !state.setupCompleted) {
+        tx.touchMeta('setupCompleted');
+        state.setupCompleted = true;
+      }
+      if (options.continuationChanged) {
+        const replanning = new Set<string>();
+        for (const call of state.toolCalls) if (['prepared', 'waiting'].includes(call.status)) {
+          tx.touch('toolCalls', call);
+          call.status = 'rejected'; call.result = undefined; replanning.add(call.taskId);
+        }
+        for (const change of state.changes) if (change.status === 'proposed') { tx.touch('changes', change).status = 'superseded'; replanning.add(change.taskId); }
+        for (const task of state.tasks) {
+          if (task.checkpoint) for (const message of task.checkpoint.protocol) if (message.responseItems !== undefined || message.reasoningContent !== undefined) {
+            tx.touch('tasks', task);
+            delete message.responseItems; delete message.reasoningContent;
+          }
+          if (replanning.has(task.id) && task.status !== 'completed') {
+            tx.touch('tasks', task);
+            task.checkpoint = undefined; task.interaction = undefined; task.fencingToken++;
+            if (task.status !== 'queued') task.status = 'paused';
+            task.error = '模型连接或工具能力已改变，旧工具提案与私有续接已清除；续接时将按公开上下文重新规划。';
+          }
+        }
+        for (const manifest of state.contextManifests) sanitizeManifest(tx.touch('contextManifests', manifest));
+      }
+      for (const workspace of state.workspaces) if (Object.hasOwn(workspace, 'memoryAttempt')) delete tx.touch('workspaces', workspace).memoryAttempt;
+      this.repo.event('system', 'settings.updated', { provider: { protocol: provider.protocol, model: provider.model }, credentialChanged: options.credentialChanged });
+      tx.afterCommit(() => {
+        this.repo.credential = credential;
+        this.repo.webConnection = webConnection;
+        if (options.continuationChanged) this.runtime.clearPrivateContinuations();
+      }, 'beforePublish');
+      if (!options.boot) tx.afterCommit(() => this.runtime.kick());
+    });
   }
 
   /** Streaming two-phase source ingest: stream raw bytes -> SHA-256 -> commit `stored` + parse_jobs -> async ParseManager. */
@@ -836,10 +1013,10 @@ export class Application {
           width: decoded.width, height: decoded.height, firstFrameOnly: dimensions.firstFrameOnly,
           capabilities, brief,
         };
-        const committed = this.repo.transaction(state => {
+        const committed = this.repo.transaction((state, tx) => {
           const owner = state.sessions.find(s => s.id === session.id);
           requireValue(owner?.lifecycle === 'active', '上传期间会话已归档或删除', 'SOURCE_CHANGED');
-          touchTemporary(owner);
+          if (owner.mode === 'temporary') touchTemporary(tx.touch('sessions', owner));
           if (meta.idempotencyKey) {
             const priorIdem = this.repo.cold.getUploadIdempotency(session.id, meta.idempotencyKey);
             if (priorIdem) {
@@ -870,8 +1047,8 @@ export class Application {
             firstFrameOnly: dimensions.firstFrameOnly, createdAt,
           });
           this.repo.cold.saveOutline(versionKey, { versionKey, format: 'image', kind: 'image', totalTokens: 0, summary: brief });
-          state.artifacts.push(artifact);
-          const ws = state.workspaces.find(w => w.id === session.workspaceId)!;
+          tx.add('artifacts', artifact);
+          const ws = tx.touch('workspaces', state.workspaces.find(w => w.id === session.workspaceId)!);
           if (!ws.artifactIds.includes(sourceId)) ws.artifactIds.push(sourceId);
           this.upsertActiveSourceAnchor(ws, sourceId, 1, 1, versionKey, 'uploaded');
           this.repo.markColdMutation();
@@ -907,10 +1084,10 @@ export class Application {
         createdAt, updatedAt: createdAt,
       };
       let replayedArtifact: Artifact | undefined;
-      this.repo.transaction(state => {
+      this.repo.transaction((state, tx) => {
         const owner = state.sessions.find(s => s.id === session.id);
         requireValue(owner?.lifecycle === 'active', '上传期间会话已归档或删除', 'SOURCE_CHANGED');
-        touchTemporary(owner);
+        if (owner.mode === 'temporary') touchTemporary(tx.touch('sessions', owner));
         if (meta.idempotencyKey) {
           const priorIdem = this.repo.cold.getUploadIdempotency(session.id, meta.idempotencyKey);
           if (priorIdem) {
@@ -943,8 +1120,8 @@ export class Application {
           encoding: detected.encoding, createdAt,
         });
         this.repo.cold.createParseJob(parseJob);
-        state.artifacts.push(artifact);
-        const ws = state.workspaces.find(w => w.id === session.workspaceId)!;
+        tx.add('artifacts', artifact);
+        const ws = tx.touch('workspaces', state.workspaces.find(w => w.id === session.workspaceId)!);
         if (!ws.artifactIds.includes(sourceId)) ws.artifactIds.push(sourceId);
         this.upsertActiveSourceAnchor(ws, sourceId, 1, 1, versionKey, 'uploaded');
         this.repo.markColdMutation();
@@ -1009,11 +1186,18 @@ export class Application {
     return { canvasId, sources };
   }
 
+  private assertCanvasSourceWritable(session: Session, isTemporary: boolean, ownerWorkspaceId?: string) {
+    if (session.mode === 'temporary' && !isTemporary) {
+      throw new DomainError('临时会话仅可浏览和引用画布共享资料，不能修改或删除', 'OUT_OF_SCOPE', 403);
+    }
+    if (isTemporary) requireValue(ownerWorkspaceId === session.workspaceId, '临时资料仅归属当前工作区', 'OUT_OF_SCOPE');
+  }
+
   private async deleteCanvasSource(payload: Record<string, unknown>, options: { requireOwnerWorkspace?: boolean } = {}) {
     const session = this.userSession(payload.sessionId);
     const sourceId = text(payload.sourceId ?? payload.artifactId, '资料 ID', 1000);
     let sourceHashToGc: string | undefined;
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       const source = this.repo.cold.listCanvasSources(session.canvasId, true).find(s => s.id === sourceId);
       const artifact = state.artifacts.find(a => a.id === sourceId && (a.canvasId === session.canvasId || a.workspaceId === session.workspaceId));
       if (options.requireOwnerWorkspace) {
@@ -1032,11 +1216,12 @@ export class Application {
       }
       const isTemporary = Boolean(source?.temporary || artifact?.temporary);
       const ownerWorkspaceId = source?.workspaceId ?? artifact?.workspaceId;
-      if (isTemporary) requireValue(ownerWorkspaceId === session.workspaceId, '临时资料仅归属当前临时会话', 'OUT_OF_SCOPE');
+      this.assertCanvasSourceWritable(session, isTemporary, ownerWorkspaceId);
       const bound = state.tasks.filter(task => (task.canvasId === session.canvasId || task.workspaceId === session.workspaceId)
         && (task.inputBindings.artifactIds.includes(sourceId) || effectiveArtifacts(state, task).some(value => value.ref.id === sourceId)));
       requireValue(!bound.some(active), '请先停止引用该资料的活动任务', 'SOURCE_BUSY');
       if (artifact) {
+        tx.touch('artifacts', artifact);
         artifact.status = 'deleted';
         artifact.lifecycle = 'deleted';
         sourceHashToGc = artifact.hash;
@@ -1066,9 +1251,9 @@ export class Application {
         this.repo.cold.deleteSourceVersionData(vk);
       }
       for (const ws of state.workspaces) {
-        if (ws.activeSources?.length) ws.activeSources = ws.activeSources.filter(a => a.sourceId !== sourceId);
+        if (ws.activeSources?.some(a => a.sourceId === sourceId)) tx.touch('workspaces', ws).activeSources = ws.activeSources.filter(a => a.sourceId !== sourceId);
       }
-      for (const task of bound) task.checkpoint = undefined;
+      for (const task of bound) if (task.checkpoint !== undefined) tx.touch('tasks', task).checkpoint = undefined;
       if (sourceHashToGc && shaPattern.test(sourceHashToGc)) {
         const pending = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
         const hashes = [...new Set([...(pending ? JSON.parse(String(pending.body)) as string[] : []), sourceHashToGc])];
@@ -1091,10 +1276,10 @@ export class Application {
       imagesOnly: boolean; status: 'queued'; createdAt: string; updatedAt: string;
     };
     let versionKey!: string;
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       const source = this.repo.cold.listCanvasSources(session.canvasId, false).find(s => s.id === sourceId);
       requireValue(source, '资料不存在或已删除', 'NOT_FOUND');
-      if (source.temporary) requireValue(source.workspaceId === session.workspaceId, '临时资料仅归属当前临时会话', 'OUT_OF_SCOPE');
+      this.assertCanvasSourceWritable(session, Boolean(source.temporary), source.workspaceId);
       if (payload.expectedVersion !== undefined) {
         requireValue(source.currentVersion === payload.expectedVersion, '资料版本已经改变或无权重试', 'VERSION_CONFLICT');
       }
@@ -1123,6 +1308,7 @@ export class Application {
       this.repo.cold.addHold(source.temporary ? 'workspace' : 'canvas_source', source.temporary ? session.workspaceId : source.id, 'version', versionKey);
       const art = state.artifacts.find(a => a.id === source.id && a.version === source.currentVersion);
       if (art && art.status !== 'deleted') {
+        tx.touch('artifacts', art);
         art.parseGeneration = nextGen;
         art.versionKey = versionKey;
         art.status = 'stored';
@@ -1141,13 +1327,13 @@ export class Application {
     const sourceId = text(payload.sourceId ?? payload.artifactId, '资料 ID', 1000);
     const name = path.basename(text(payload.name, '新文件名', 255)).trim();
     requireValue(name, '文件名不能为空');
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const source = this.repo.cold.listCanvasSources(session.canvasId, false).find(s => s.id === sourceId);
       requireValue(source, '资料不存在或已删除', 'NOT_FOUND');
-      if (source.temporary) requireValue(source.workspaceId === session.workspaceId, '临时资料仅归属当前临时会话', 'OUT_OF_SCOPE');
+      this.assertCanvasSourceWritable(session, Boolean(source.temporary), source.workspaceId);
       this.repo.cold.upsertCanvasSource({ ...source, name, updatedAt: now() });
       const art = state.artifacts.find(a => a.id === sourceId);
-      if (art) art.name = name;
+      if (art) tx.touch('artifacts', art).name = name;
       this.repo.markColdMutation();
       this.repo.event(session.workspaceId, 'source.renamed', { sourceId, name });
       return { ok: true, sourceId, name };
@@ -1158,13 +1344,13 @@ export class Application {
     const session = this.userSession(payload.sessionId);
     const sourceId = text(payload.sourceId ?? payload.artifactId, '资料 ID', 1000);
     const folderPath = normalizeFolderPath(payload.folderPath === undefined ? '/' : text(payload.folderPath, '目录路径', 500));
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const source = this.repo.cold.listCanvasSources(session.canvasId, false).find(s => s.id === sourceId);
       requireValue(source, '资料不存在或已删除', 'NOT_FOUND');
-      if (source.temporary) requireValue(source.workspaceId === session.workspaceId, '临时资料仅归属当前临时会话', 'OUT_OF_SCOPE');
+      this.assertCanvasSourceWritable(session, Boolean(source.temporary), source.workspaceId);
       this.repo.cold.upsertCanvasSource({ ...source, folderPath, updatedAt: now() });
       const art = state.artifacts.find(a => a.id === sourceId);
-      if (art) art.folderPath = folderPath;
+      if (art) tx.touch('artifacts', art).folderPath = folderPath;
       this.repo.markColdMutation();
       this.repo.event(session.workspaceId, 'source.moved', { sourceId, folderPath });
       return { ok: true, sourceId, folderPath };
@@ -1176,8 +1362,8 @@ export class Application {
     const sourceId = text(payload.sourceId ?? payload.artifactId, '资料 ID', 1000);
     const folderPath = payload.folderPath !== undefined ? normalizeFolderPath(text(payload.folderPath, '目录路径', 500)) : undefined;
     let committedWorkspaceId: string | undefined;
-    const promoted = this.repo.transaction(state => {
-      requireValue(state.graph?.canvases.some(c => c.canvasId === session.canvasId), '独立临时会话没有所属画布，无法提升至画布资料库', 'OUT_OF_SCOPE');
+    const promoted = this.repo.transaction((state, tx) => {
+      requireValue(state.graph?.canvases.some(c => c.canvasId === session.canvasId && !c.isDraft), '只有正式画布支持存入画布库', 'OUT_OF_SCOPE');
       const source = this.repo.cold.listCanvasSources(session.canvasId, false).find(s => s.id === sourceId && s.workspaceId === session.workspaceId);
       requireValue(source, '临时资料不存在或不属于当前会话', 'NOT_FOUND');
       const nextFolder = folderPath ?? source.folderPath ?? '/';
@@ -1191,6 +1377,7 @@ export class Application {
       this.repo.cold.addHold('canvas_source', source.id, 'version', source.currentVersionKey);
       const art = state.artifacts.find(a => a.id === sourceId);
       if (art) {
+        tx.touch('artifacts', art);
         delete art.temporary;
         art.canvasId = session.canvasId;
         art.workspaceId = durableWorkspaceId;
@@ -1233,7 +1420,7 @@ export class Application {
       });
       return { ok: true, sourceId, canvasId: session.canvasId, folderPath: nextFolder };
     });
-    if (committedWorkspaceId) this.parseManager.migrateInMemoryJobWorkspace(sourceId, committedWorkspaceId);
+    if (committedWorkspaceId) this.repo.afterCommit(() => this.parseManager.migrateInMemoryJobWorkspace(sourceId, committedWorkspaceId!));
     return promoted;
   }
 
@@ -1459,7 +1646,10 @@ export class Application {
     requireValue(!problem,problem??'附件超过限制','ATTACHMENT_LIMIT');
     const jobId = id('upload:'), controller = new AbortController();
     const sourceHash = rawSha(bytes);
-    this.repo.transaction(() => {touchTemporary(session);this.repo.event(session.workspaceId, 'artifact.started', { jobId, name });});
+    this.repo.transaction((_, tx) => {
+      if (session.mode === 'temporary') touchTemporary(tx.touch('sessions', session));
+      this.repo.event(session.workspaceId, 'artifact.started', { jobId, name });
+    });
     const promise = parseArtifactRich(session.workspaceId, name, mime, bytes, { directory: this.artifactDirectory, signal: controller.signal, limits: attachmentLimits(this.repo.state), maxBytes: attachmentLimits(this.repo.state).fileBytes,
       imagesOnly:isMinimalSession(session), canvasId: session.canvasId, folderPath, temporary,
       ocr: this.options.ocr ?? { dataPath: process.env.QIXUE_OCR_DATA_DIR ?? path.join(this.artifactDirectory, '..', 'ocr'), language: process.env.QIXUE_OCR_LANGUAGE ?? 'chi_sim+eng' },
@@ -1467,7 +1657,7 @@ export class Application {
       .then(parsed => {
         const artifact = parsed.artifact;
         requireValue(!controller.signal.aborted, '已取消附件解析，未加入消息；可重新上传继续解析', 'UPLOAD_CANCELLED');
-        this.repo.transaction(state => {
+        this.repo.transaction((state, tx) => {
           const owner = state.sessions.find(value => value.id === session.id);
           requireValue(owner?.lifecycle === 'active' && owner.workspaceId === session.workspaceId, '解析期间会话已归档或删除，未附加资料', 'SOURCE_CHANGED');
           const problem=attachmentBatchError([artifact],attachmentLimits(state),owner);
@@ -1509,8 +1699,8 @@ export class Application {
           this.repo.cold.addHold(temporary ? 'workspace' : 'canvas_source', temporary ? session.workspaceId : artifact.id, 'object', artifact.hash);
           this.repo.cold.addHold(temporary ? 'workspace' : 'canvas_source', temporary ? session.workspaceId : artifact.id, 'version', versionKey);
           const hotArtifact: Artifact = { ...artifact, chunks: [], chunkCount };
-          state.artifacts.push(hotArtifact);
-          const ws = state.workspaces.find(value => value.id === session.workspaceId)!;
+          tx.add('artifacts', hotArtifact);
+          const ws = tx.touch('workspaces', state.workspaces.find(value => value.id === session.workspaceId)!);
           ws.artifactIds.push(artifact.id);
           this.upsertActiveSourceAnchor(ws, artifact.id, artifact.version, artifact.parseGeneration ?? 1, versionKey, 'uploaded');
           this.repo.markColdMutation();
@@ -1522,7 +1712,11 @@ export class Application {
         if (this.repo.state.sessions.some(s => s.id === session.id)) this.repo.transaction(() => this.repo.event(session.workspaceId, controller.signal.aborted ? 'artifact.cancelled' : 'artifact.failed',
           { jobId, error: cause instanceof Error ? cause.message.slice(0, 2000) : '资料解析未能完成。' }));
         throw cause;
-      }).finally(() => {this.jobs.delete(jobId);const owner=this.repo.state.sessions.find(s=>s.id===session.id);if(owner&&!this.closed)this.repo.transaction(()=>touchTemporary(owner));});
+      }).finally(() => {
+        this.jobs.delete(jobId);
+        const owner = this.repo.state.sessions.find(s => s.id === session.id);
+        if (owner?.mode === 'temporary' && !this.closed) this.repo.transaction((_, tx) => touchTemporary(tx.touch('sessions', owner)));
+      });
     this.jobs.set(jobId, { id: jobId, workspaceId: session.workspaceId, sourceHash, controller, promise });
     return promise;
   }
@@ -1543,10 +1737,12 @@ export class Application {
     const migrated = flattenNestedDocuments(raw);
     const graph = normalizedGraph(migrated.canvases.some(c => c.canvasId === DRAFT_ID) ? migrated
       : { ...migrated, canvases: [...migrated.canvases, emptyCanvas(DRAFT_ID, '临时画布', true)] });
-    this.repo.transaction(state => { requireValue(!state.graph, '图数据已经迁移', 'ALREADY_MIGRATED'); state.graph = graph; state.graphRevision++;
+    this.repo.transaction((state, tx) => { requireValue(!state.graph, '图数据已经迁移', 'ALREADY_MIGRATED'); state.graph = graph; state.graphRevision++;
       reconcileSessionRoots(this.repo);
       if (migrated !== raw) this.repo.event('system', 'graph.documents_flattened', { graphRevision: state.graphRevision });
-      this.repo.event('system', 'graph.migrated', { checksum: backup.checksum, graphRevision: state.graphRevision }); });
+      this.repo.event('system', 'graph.migrated', { checksum: backup.checksum, graphRevision: state.graphRevision });
+      tx.afterCommit(() => this.runtime.sealUserUndo(undefined, 'graph.migrate'));
+    });
     return { ok: true, graphRevision: this.repo.state.graphRevision, backup };
   }
 
@@ -1555,19 +1751,20 @@ export class Application {
     try {
       for(const session of [...this.repo.state.sessions])if(session.mode==='temporary'&&session.temporaryContext?.expiresAt&&Date.parse(session.temporaryContext.expiresAt)<=at){
         if(this.runtime.isSessionBusy(session.id)||[...this.jobs.values()].some(job=>job.workspaceId===session.workspaceId)||this.parseManager.hasActiveJobForWorkspace(session.workspaceId))continue;
-        this.runtime.stopTemporary(session.id);this.sessions.closeTemporary(session.id);
-        this.repo.transaction(() => {
-          this.repo.cold.removeHolds('workspace', session.workspaceId);
-          this.repo.cold.deleteHistoryFtsBySession(session.id);
-          for (const source of this.repo.cold.listCanvasSources(undefined, true).filter(s => s.temporary && s.workspaceId === session.workspaceId)) {
-            this.repo.cold.removeHolds('canvas_source', source.id);
-            this.repo.cold.upsertCanvasSource({ ...source, lifecycle: 'deleted', updatedAt: now() });
-          }
-          this.repo.markColdMutation();
-        });
+        this.repo.transaction(() => this.closeTemporaryState(session.id, session.workspaceId));
       }
       await this.cleanupTemporaryArtifacts();
     } finally {this.expiryRunning=false;}
+  }
+  private closeTemporaryState(sessionId: string, workspaceId: string) {
+    this.runtime.stopTemporary(sessionId);
+    const result = this.sessions.closeTemporary(sessionId);
+    for (const source of this.repo.cold.listCanvasSources(undefined, true).filter(s => s.temporary && s.workspaceId === workspaceId)) {
+      this.repo.cold.removeHolds('canvas_source', source.id);
+      this.repo.cold.upsertCanvasSource({ ...source, lifecycle: 'deleted', updatedAt: now() });
+    }
+    this.repo.markColdMutation();
+    return result;
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;

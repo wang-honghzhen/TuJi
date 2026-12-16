@@ -58,7 +58,7 @@ export function buildCanvasSearchIndex(state: GraphState, canvas: CanvasRecord, 
   for (const row of paths) {
     if (row.kind === 'root') continue;
     const node = state.nodes[row.id], record = state.documents[row.id];
-    const content = node ? [node.content, node.design?.pros, node.design?.cons].filter(Boolean).join('\n')
+    const content = node ? [node.content, node.figure?.description, node.design?.pros, node.design?.cons].filter(Boolean).join('\n')
       : canvasDirectory(canvas, row.id)?.description ?? record?.metadata.description ?? '';
     add({
       id: row.id, kind: row.kind, source: row, sourceSuffix: suffixes.get(row.id),

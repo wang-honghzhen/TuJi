@@ -13,6 +13,7 @@ export interface InputDraft {
   pendingMessageId?: string;
   interactionAnswer?: { id: string; version: number; text: string };
   modelSelection?: ModelSelection;
+  webSearch?: boolean;
 }
 
 export interface CommandOptions { reportError?: boolean }
@@ -87,8 +88,10 @@ async function getConnectionToken(force = false): Promise<string> {
 /** Long-running host actions: parsing/OCR, backups and restores are bounded by the server, not here. */
 const LONG_ACTIONS = new Set(['artifact.upload', 'document.export', 'document.import']);
 const NO_SNAPSHOT_REFRESH = new Set([
-  'context.preview', 'inheritance.preview', 'document.export', 'presentation.claimAutoFocus', 'settings.background.read',
+  'figure.read',
+  'input.preview', 'context.preview', 'inheritance.preview', 'document.export', 'presentation.claimAutoFocus', 'settings.background.read', 'settings.testConnection',
   'source.list', 'source.preview', 'artifact.preview', 'changes.review.preview',
+  'graph.userUndo.seal',
 ]);
 const COMMAND_TIMEOUT_MS = 120_000, LONG_COMMAND_TIMEOUT_MS = 3_600_000;
 
@@ -381,7 +384,9 @@ export const useAiStore = create<AiStore>((set, get) => ({
       const result = await request<T>('/api/qixue/command', { method: 'POST', body: JSON.stringify({ action, payload: payload ?? {} }) },
         LONG_ACTIONS.has(action) ? LONG_COMMAND_TIMEOUT_MS : COMMAND_TIMEOUT_MS);
       // Do not report an acknowledged mutation as failed merely because its state refresh disconnects.
-      if (!NO_SNAPSHOT_REFRESH.has(action)) await get().refresh().catch(() => undefined);
+      const historyUnchanged = (action === 'graph.userUndo' || action === 'graph.userRedo')
+        && (result as { applied?: boolean } | null)?.applied === false;
+      if (!NO_SNAPSHOT_REFRESH.has(action) && !historyUnchanged) await get().refresh().catch(() => undefined);
       return result;
     } catch (error) {
       if (options?.reportError !== false) set({ error: error instanceof Error ? error.message : '操作失败。' });

@@ -11,7 +11,7 @@ $destination = Join-Path $releaseDirectory "Tuji-$version-source.zip"
 $temporary = Join-Path $releaseDirectory ('.source-' + [guid]::NewGuid().ToString('N') + '.zip')
 # Explicit inputs keep notes, attachments, credentials and installed dependencies out.
 $inputs = @(
-  'desktop', 'public', 'scripts', 'src', '.gitattributes', '.gitignore', 'README.md',
+  'desktop', 'examples/binary-search.tuji-document.json', 'public', 'scripts', 'src', '.gitattributes', '.gitignore', 'README.md',
   'api-config.example.json', 'package.json', 'package-lock.json',
   'index.html', 'postcss.config.js', 'tailwind.config.js', 'tsconfig.json',
   'tsconfig.node.json', 'vite.config.ts', 'electron-builder.config.cjs'
@@ -28,6 +28,8 @@ try {
       if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Source links are not allowed: $($item.Name)" }
       if ($item.PSIsContainer) { continue }
       $relative = $item.FullName.Substring($projectRoot.Length + 1).Replace('\', '/')
+      if ($relative -match '^scripts/(?:.*\.test\.[^/]+|test-[^/]+\.mjs|workspace-desktop\.[^/]+)$' -or
+          $relative -eq 'desktop/workspace-entry.mjs') { continue }
       if ($relative -match '(^|/)(node_modules|\.git|\.local|\.cache|\.backups|release|dist|dist-ai)(/|$)' -or
           $item.Name -match '^(\.env(?:\..*)?|api-config\.json|credential\.bin.*)$' -or
           $item.Name -match '\.(sqlite|sqlite3|db)(?:-.*)?$') { throw "Private/generated input rejected: $relative" }

@@ -6,10 +6,11 @@
 .desktop-window-controls:is([data-visible='true'], :focus-visible, :has(:focus-visible)) { height: 32px; }
 .desktop-window-buttons {
   display: flex; gap: 0; padding: 0;
-  border: 0; border-radius: 0 0 0 6px; background: rgb(16 37 65 / 56%);
-  backdrop-filter: blur(4px);
+  border: 1px solid rgba(166, 190, 225, .14); border-top: 0; border-right: 0;
+  border-radius: 0 0 0 8px; background: rgba(10, 17, 30, .74);
+  backdrop-filter: blur(10px);
   opacity: 0; visibility: hidden; pointer-events: none;
-  transition: opacity 100ms ease;
+  transition: opacity 120ms ease;
 }
 .desktop-window-controls:is([data-visible='true'], :focus-visible, :has(:focus-visible)) .desktop-window-buttons {
   opacity: 1; visibility: visible; pointer-events: auto;

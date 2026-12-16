@@ -13,6 +13,7 @@ import { summaryProjection, usableSummaryReferences } from './summaryBindings';
 import { isDataRead } from './toolContextKinds';
 import { isReceipted, isWriteReceipted, visibleCallResult, visibleCallArguments, RETENTION_POLICY_VERSION } from './readVisibility';
 import { reviewEvidence } from './reviewContext';
+import { selectionOverview } from './inputTargetGroups';
 
 export interface Evidence { id:string; taskId:string; version:string; text:string; projectionText?:string; sources:SourceRef[]; user:boolean; order:number; createdAt:string; part?:number; summaryText?:string; stepId?:string; readData?:boolean; reviewDecision?:true; representation?:'body'|'receipt' }
 export const coverageKey=(c:Coverage)=>`${c.recordId}:${c.version}:${c.start}:${c.end}`;
@@ -244,6 +245,7 @@ export function currentEntries(state:AppSnapshot,task:Task,_clean=false,_readSte
   const users=state.messages.filter(m=>m.taskId===task.id&&m.role==='user'&&m.status!=='streaming');
   for(const m of users){const r=records.find(r=>r.id===m.id);if(!r||m.id!==task.rootUserMessageId&&replaced(m.id))continue;entries.push({id:`current:${m.id}:${m.version}`,category:'current_request',coverage:[fullCoverage(r)],order:m.sequence??Date.parse(m.createdAt),
     taskId:task.id,messages:[{role:'user',content:JSON.stringify({current_message:{id:m.id,content:m.text,selectedRefs:m.targetRefs,targetGroups:m.targetGroups,sources:m.sourceRefs,selected_progress:m.selectedProgress,
+      selectionOverview:selectionOverview(state.graph,task.canvasId,m.targetRefs,m.targetGroups),
       ...(m.viewedPart?{viewedContent:viewedContent(state,m.viewedPart,allowed,r)}:m.viewedPartUnavailable?{viewedContent:{records:[],unavailable:true}}:{})}})}]});}
   // Evidence and the archive are fixed during this synchronous build. Validate
   // once here, rather than recursively rechecking every tree for every step.

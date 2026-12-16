@@ -7,6 +7,7 @@ declare module 'node:sqlite' {
   }
   export class DatabaseSync {
     constructor(path: string, options?: { readOnly?: boolean; allowExtension?: boolean; defensive?: boolean });
+    readonly isTransaction: boolean;
     exec(sql: string): void;
     prepare(sql: string): StatementSync;
     setAuthorizer?(callback: ((actionCode: number, arg1: string | null, arg2: string | null, arg3: string | null, arg4: string | null) => number) | null): void;

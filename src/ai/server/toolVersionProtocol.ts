@@ -18,7 +18,7 @@ export function withoutToolVersions(name:string,input:Record<string,unknown>):Re
   }
   if(Array.isArray(args.sourceRefs))args.sourceRefs=args.sourceRefs.map(value=>{
     if(!value||typeof value!=='object'||Array.isArray(value))return value;
-    const row={...value};delete row.version;return row;
+    const row={...value};delete row.version;delete row.parseGeneration;return row;
   });
   return args;
 }

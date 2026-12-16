@@ -2,10 +2,11 @@ import { attachmentLimits, attachmentBatchError } from '@/ai/attachments';
 import { isMinimalSession } from '@/ai/temporaryModes';
 import { AiAttachmentChip } from '@/ai/ui/AiAttachmentChip';
 import { AiSourceLibraryPanel } from '@/ai/ui/AiSourceLibraryPanel';
+import { mentionableCanvasSources, workspaceTemporarySources } from '@/ai/sources';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Paperclip, BookOpen, FolderOpen, Square, Play, X } from 'lucide-react';
+import { ArrowUp, Paperclip, BookOpen, FolderOpen, Globe, Square, Play, X } from 'lucide-react';
 import { presentationOwner, taskParts, usePlaybackStore } from '@/ai/presentationClient';
-import { activeTask, getDraft, getSession, sessionTasks, uploadSourceStream, useAiStore } from '@/ai/client';
+import { activeTask, ApiRequestError, getDraft, getSession, sessionTasks, uploadSourceStream, useAiStore } from '@/ai/client';
 import { DEEPSEEK_MODELS, type Artifact, type SendInput, type Session, type Task } from '@/ai/domain';
 import { AiWorkspacePanel } from '@/ai/ui/AiWorkspacePanel';
 import { AiCreateChildButton, AiSessionBar } from '@/ai/ui/AiSessionBar';
@@ -42,6 +43,9 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
   const connection = useAiStore((state) => state.connection);
   const serviceError = useAiStore((state) => state.error);
   const draft = draftState ?? getDraft(draftId);
+  const canSearchWeb = snapshot?.webCapabilityAvailable === true;
+  const webSearch = canSearchWeb && (draft.webSearch ?? snapshot.provider.webSearchEnabled !== false);
+  const openSettings = () => useAiStore.getState().setSettingsOpen(true);
   const modelSelection = draft.modelSelection && [snapshot?.provider.model, ...(snapshot?.provider.apiFamily === 'deepseek' ? DEEPSEEK_MODELS.map(model => model.id) : [])].includes(draft.modelSelection.model)
     ? draft.modelSelection : { model: snapshot?.provider.model ?? '', thinkingEffort: snapshot?.provider.thinkingEffort ?? 'high' as const };
   const task = activeTask(snapshot, session?.id);
@@ -61,14 +65,9 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
   const action = useAction();
   const uploadAction = useAction();
   const artifacts = (snapshot?.artifacts ?? []).filter((artifact) => draft.artifactIds.includes(artifact.id));
-  const canvasSources = useMemo(() => {
-    if (!session || minimal) return [];
-    return (snapshot?.canvasSources ?? []).filter(source =>
-      source.lifecycle !== 'deleted' && source.status !== 'deleted'
-      && source.canvasId === session.canvasId
-      && (!source.temporary || source.workspaceId === session.workspaceId),
-    );
-  }, [snapshot?.canvasSources, session, minimal]);
+  const canvasSources = useMemo(() => minimal ? [] : mentionableCanvasSources(snapshot?.canvasSources, session),
+    [snapshot?.canvasSources, session, minimal]);
+  const libraryCount = canvasSources.length + workspaceTemporarySources(snapshot?.canvasSources, session).length;
   const mentionMatches = useMemo(() => {
     if (mentionQuery === null) return [];
     const q = mentionQuery.trim().toLowerCase();
@@ -92,6 +91,7 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
 
   const send = (intent?: SendInput['intent'], target?: Task) => void action.run(() => trackDraftAction(async () => {
     if (!hasContent) return;
+    if (!useAiStore.getState().snapshot?.credentialConfigured) { openSettings(); return; }
     if (session?.lifecycle === 'archived') throw new Error('此会话已归档，仅可查看历史。');
     const currentSession = await ensureSession();
     await flushCanvasEdits(canvasId);
@@ -100,16 +100,22 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
     setDraft(currentSession.id, { pendingMessageId: clientMessageId });
     const targetTask = target ?? task;
     const sendIntent = intent ?? (targetTask?'amend':'new');
-    const result = await command<Task>('input.send', { sessionId: currentSession.id, text: draft.text.trim(), clientMessageId,
-      intent: sendIntent, ...(targetTask && sendIntent === 'amend' ? { targetTaskId: targetTask.id } : {}),
-      targetIds: [...selected], targetGroups, artifactIds: draft.artifactIds,
-      ...(draft.artifactBindings?.length ? { artifactBindings: draft.artifactBindings } : {}),
-      modelSelection, progressSelection:draft.progressSelection,
-      ...(!temporary && surface==='canvas'?{presentationOwner,
-        ...(playback?.taskId&&playback.cursor>=0?{viewedPart:{taskId:playback.taskId,part:playback.cursor,
-          version:snapshot?.presentationParts?.find(p=>p.taskId===playback.taskId&&p.seq===playback.cursor)?.version}}:{})}:{}) } satisfies SendInput);
+    let result: Task;
+    try {
+      result = await command<Task>('input.send', { sessionId: currentSession.id, text: draft.text.trim(), clientMessageId,
+        intent: sendIntent, ...(targetTask && sendIntent === 'amend' ? { targetTaskId: targetTask.id } : {}),
+        targetIds: [...selected], targetGroups, artifactIds: draft.artifactIds,
+        ...(draft.artifactBindings?.length ? { artifactBindings: draft.artifactBindings } : {}),
+        modelSelection, webSearch, progressSelection:draft.progressSelection,
+        ...(!temporary && surface==='canvas'?{presentationOwner,
+          ...(playback?.taskId&&playback.cursor>=0?{viewedPart:{taskId:playback.taskId,part:playback.cursor,
+            version:snapshot?.presentationParts?.find(p=>p.taskId===playback.taskId&&p.seq===playback.cursor)?.version}}:{})}:{}) } satisfies SendInput, { reportError: false });
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.code === 'CREDENTIAL_REQUIRED') { openSettings(); return; }
+      throw error;
+    }
     const sentGroups = new Set(targetGroups.map(group => group.groupId));
-    setDraft(currentSession.id, { text: '', pendingMessageId: undefined, artifactIds: [], artifactBindings: [], progressSelection:[],
+    setDraft(currentSession.id, { text: '', pendingMessageId: undefined, artifactIds: [], artifactBindings: [], progressSelection:[], webSearch: undefined,
       targetGroups: (getDraft(currentSession.id).targetGroups ?? []).filter(group => !sentGroups.has(group.groupId)) });
     if (!temporary) usePlaybackStore.getState().set(canvasId, { taskId: result.id,
       cursor: result.presentation?.cursor ?? (result.id === playback?.taskId ? taskParts(useAiStore.getState().snapshot, result.id).at(-1)?.seq ?? 1 : 1),
@@ -176,7 +182,10 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
     onDrop={event=>{if(!event.dataTransfer.files.length)return;event.preventDefault();if(!unavailable)upload(Array.from(event.dataTransfer.files));}}>
     <fieldset disabled={!session} aria-disabled={!session} className="ai-composer-box canvas-composer-surface">
     {!temporary && surface === 'canvas' && task?.interaction && <div className="canvas-composer-interaction"><AiInteractionView task={task} /></div>}
-    {snapshot && !snapshot.credentialConfigured && <p className="px-4 pt-2 ai-muted">API Key 尚未配置，请在左侧边栏的设置中填写。</p>}
+    {snapshot && !snapshot.credentialConfigured && <div className="ai-composer-credential">
+      <span className="ai-muted">API 密钥尚未配置。</span>
+      <button type="button" className="ai-button" onClick={openSettings}>前往配置</button>
+    </div>}
     {session?.lifecycle === 'archived' && <p className="px-4 pt-2 ai-muted">此会话已归档，当前仅可查看历史。</p>}
     {uploadAction.busy && <p className="px-4 pt-2 ai-muted">正在解析附件，解析完成后即可发送（可以先继续输入）。</p>}
     {session&&displayedGroups.length>0&&<div className="ai-composer-targets"><AiTargetRefs refs={selected} groups={displayedGroups} availableRefs={availableRefs} canvasId={canvasId} pending
@@ -241,7 +250,7 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
           <button type="button" className="ai-composer-tool ai-composer-icon" title={minimal?'图片':'文件'} aria-label={minimal?'图片':'文件'} aria-expanded={menu === 'files'} data-ai-files-button onClick={() => setMenu(menu === 'files' ? undefined : 'files')}><Paperclip size={15} aria-hidden="true" /></button>
           {menu === 'files' && <div className="ai-composer-menu" data-ai-files-menu>
             <button type="button" className="ai-button" aria-label={minimal?'添加图片':'添加附件'} disabled={uploadAction.busy} onClick={() => { setMenu(undefined); file.current?.click(); }}>{minimal?'上传图片':'上传附件'}</button>
-            {!minimal && <button type="button" className="ai-button" onClick={() => { setMenu(undefined); setLibraryOpen(true); }}>打开画布资料架 ({canvasSources.length})</button>}
+            {!minimal && <button type="button" className="ai-button" onClick={() => { setMenu(undefined); setLibraryOpen(true); }}>打开画布资料架 ({libraryCount})</button>}
             {minimal&&<p className="ai-muted">仅支持 PNG、JPEG、WebP、GIF 图片，也可拖放或粘贴图片。</p>}
           </div>}
         </div>
@@ -249,6 +258,9 @@ export function NewChatInput({ canvasId = 'qixue-draft-canvas', sessionId, surfa
         {!minimal&&<button type="button" className="ai-composer-tool ai-composer-icon" title="会话笔记" aria-label="会话笔记" disabled={sessionUnavailable} data-ai-notes-button onClick={() => void action.run(async () => { await ensureSession(); setWorkspaceOpen(true); })}><BookOpen size={15} aria-hidden="true" /></button>}
         {!temporary && <AiCreateChildButton canvasId={canvasId} />}
         {snapshot && <AiModelPicker provider={snapshot.provider} value={modelSelection} onChange={selection => setDraft(draftId, { modelSelection: selection })} />}
+        {canSearchWeb && <button type="button" className="ai-composer-tool ai-composer-icon" title={webSearch ? '联网搜索：已开启' : '联网搜索：已关闭'}
+          aria-label="联网搜索" aria-pressed={webSearch} data-active={webSearch} data-ai-web-toggle disabled={unavailable}
+          onClick={() => setDraft(draftId, { webSearch: !webSearch })}><Globe size={15} aria-hidden="true" /></button>}
         <button type="button" className="ai-composer-send" aria-label={mainLabel} title={action.busy?'正在提交…':mainLabel} disabled={unavailable||composing||(!hasContent&&!controlTask)} data-ai-send data-ai-control={hasContent?'send':controlTask?(isPaused?'resume':'pause'):'send'} onClick={mainAction}>{hasContent||!controlTask?<ArrowUp size={19}/>:isPaused?<Play size={17}/>:<Square size={15}/>}</button>
       </div>
     </div>

@@ -1,3 +1,5 @@
+import { prepareFigure, type PreparedFigure } from './figureStore';
+import { figureSpans } from '@/shared/figures';
 import type { GraphState } from '@/v3/types';
 import { isSubtreeSharedOutsideCanvas, subtreeIds } from '@/v3/documentTrees';
 import type { ReviewUnit } from '../reviewTypes';
@@ -9,6 +11,7 @@ import { captureReviewUnits } from './changeReview';
 import { DomainError, requireValue } from './errors';
 import { isAliasToken } from './graphReferences';
 import { editOperationSchemas, validateToolArguments } from './tools';
+import { editFailure, requireEditRead } from './canvasEditDiagnostics';
 
 type Op = Record<string, unknown>;
 type StaleRef = { refId: string; kind: string; reason: 'updated' | 'deleted' | 'edges_changed' };
@@ -32,6 +35,7 @@ export function staleInline(
     const row = {
       refId: item.id,
       kind: item.kind,
+      ...item.sharing,
       name: item.name,
       content: item.content,
       design: item.design,
@@ -57,11 +61,13 @@ export interface CanvasEditPlan {
   before: GraphState;
   planned: GraphState;
   commands: Op[];
+  figures: PreparedFigure[];
   temporary: Record<string, string>;
   reviewUnits: ReviewUnit[];
   initial: CanvasSeen;
   seen: CanvasSeen;
   touches: Set<string>;
+  replacements: { operationIndex: number; matches: number; changedObjects: number }[];
   conversions: { refId: string; mode: string; newSubgraphRef?: string; detachedCopy?: boolean; note?: string }[];
 }
 export async function prepareEdit(
@@ -70,19 +76,26 @@ export async function prepareEdit(
   base: CanvasSeen,
   operations: Op[],
   seq: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  taskId?: string,
+  sourceOf?: (figure: NonNullable<CanvasObject['figure']>)=>string,
+  delivered?: CanvasSeen
 ): Promise<CanvasEditPlan> {
   const seen = structuredClone(base),
     temporary: Record<string, string> = Object.create(null),
     commands: Op[] = [],
+    figures: PreparedFigure[] = [],
     reviewUnits: ReviewUnit[] = [];
   const touches = new Set<string>(),
+    contentChanges = new Map<string,number>(),
+    replacements: CanvasEditPlan['replacements'] = [],
     conversions: CanvasEditPlan['conversions'] = [];
   const canvas = canvasOf(before, canvasId),
     design = canvas.mode === 'design',
     schemas = editOperationSchemas(design);
   let planned = before,
     objects = canvasObjects(planned, canvasId),
+    currentIndex = 0,
     count = 0;
   function validate(op: Op, depth: number) {
     requireValue(
@@ -101,7 +114,10 @@ export async function prepareEdit(
     if (op.children) for (const child of op.children as Op[]) validate(child, depth + 1);
   }
   requireValue(Array.isArray(operations) && operations.length, 'operations 不能为空');
-  for (const op of operations) validate(op, 1);
+  for (const [index, op] of operations.entries()) {
+    try { validate(op, 1); }
+    catch (error) { editFailure(error, index, typeof op?.id === 'string' && objects.has(op.id) ? op.id : undefined); }
+  }
   const resolve = (raw: unknown) => temporary[String(raw)] ?? String(raw);
   function target(id: string, required: 'if_seen' | 'seen' | 'body' | 'members' = 'if_seen', edges = false) {
     requireValue(id !== canvasId, '画布根仅供导航', 'ROOT_READ_ONLY');
@@ -112,13 +128,7 @@ export async function prepareEdit(
     requireValue(item, '对象不在当前画布', 'OUT_OF_SCOPE');
     if (edges && entry?.edgeHash !== undefined && entry.edgeHash !== item.edgeHash)
       throw new StaleCanvasTarget([{ refId: id, kind: item.kind, reason: 'edges_changed' }]);
-    requireValue(
-      required === 'if_seen' ||
-        (entry && (required === 'seen' || (required === 'body' ? entry.fullBody : entry.hasMembers))),
-      required === 'members' ? '请先读取完整直属成员清单' : '请先读取目标所需的最新字段',
-      'READ_REQUIRED',
-      { refId: id }
-    );
+    if (required !== 'if_seen') requireEditRead(item, entry, required, delivered, taskId);
     return item;
   }
   const register = (key: unknown, id: string) => {
@@ -162,16 +172,26 @@ export async function prepareEdit(
     planned = result.state;
     objects = canvasObjects(planned, canvasId);
     reviewUnits.push(...captureReviewUnits(previous, planned, canvasId, command, result.id));
-    commands.push(command);
+    if (command.type === 'setNodeFigure') {
+      const prepared = command.figure ? prepareFigure(command.figure) : undefined;
+      if (prepared) figures.push(prepared);
+      commands.push({...command,figure:prepared?.figure ?? null});
+    } else commands.push(command);
     for (const [id, old] of oldObjects) {
       const next = objects.get(id);
       if (old.hash === next?.hash && old.edgeHash === next?.edgeHash) continue;
       touches.add(id);
+      if (next?.kind === 'node' && old.content !== next.content) contentChanges.set(id,currentIndex);
       const entry = Object.hasOwn(seen, id) ? seen[id] : undefined;
       if (!entry || entry.hash !== old.hash) continue;
       if (!next) {
         delete seen[id];
         continue;
+      }
+      if (old.figure?.key !== next.figure?.key) {
+        delete entry.figurePrefix;
+        if (next.figure) { entry.figureRead = next.figure.key; entry.figureTaskId = taskId; }
+        else { delete entry.figureRead; delete entry.figureTaskId; }
       }
       entry.hash = next.hash;
       entry.kind = next.kind;
@@ -182,8 +202,22 @@ export async function prepareEdit(
       if (old.content !== next.content && !entry.fullBody) delete entry.bodyRanges;
       if (entry.edgeHash !== undefined && entry.edgeHash === old.edgeHash) entry.edgeHash = next.edgeHash;
     }
-    for (const id of objects.keys()) if (!oldObjects.has(id)) touches.add(id);
+    for (const [id,item] of objects) if (!oldObjects.has(id)) {
+      touches.add(id);
+      if (item.kind === 'node') contentChanges.set(id,currentIndex);
+    }
     return result;
+  }
+  function editableFigure(id:string) {
+    const item = target(id,'seen');
+    requireValue(item.kind === 'node', '只有节点可以配图');
+    if (item.figure) requireEditRead(item, seen[id], 'figureSource', delivered, taskId);
+    return item.figure;
+  }
+  function setFigure(id: string, value: unknown) {
+    const figure = editableFigure(id);
+    requireValue(value !== null || figure, '此节点没有可移除的图');
+    mutate({type:'setNodeFigure',id,figure:value,expectedKey:figure?.key ?? null});
   }
   const setField = (item: CanvasObject, field: 'name' | 'content', value: string) =>
     mutate(
@@ -266,10 +300,11 @@ export async function prepareEdit(
     register(op.tempId, id);
     if (document) mutate({ type: 'registerDocument', id });
     full(id);
+    if (node && op.figure) setFigure(id,op.figure);
     if (op.design) delayed.push({ id, op });
     for (const child of (op.children ?? []) as Op[]) create(child, id, delayed);
   }
-  async function batch(op: Op) {
+  async function batch(op: Op, operationIndex: number) {
     const wanted = new Set(((op.refs ?? []) as string[]).map(resolve));
     const missingStale: StaleRef[] = [];
     for (const id of wanted) {
@@ -343,12 +378,16 @@ export async function prepareEdit(
         : String(op.replace);
       changes.set(hit.index, current.slice(0, hit.start) + replacement + current.slice(hit.end));
     }
+    const changed = new Set<string>();
     for (const [i, value] of changes) {
       const f = fields[i];
+      if (f.value === value) continue;
+      changed.add(f.item.id);
       setField(f.item, f.field, value);
     }
+    replacements.push({ operationIndex, matches: hits.length, changedObjects: changed.size });
   }
-  for (const op of operations) {
+  async function applyOperation(op: Op, operationIndex: number) {
     if (signal?.aborted) throw new DomainError('写入已中止', 'RUN_INVALID');
     const kind = String(op.op),
       id = resolve(op.id);
@@ -356,7 +395,7 @@ export async function prepareEdit(
       const delayed: { id: string; op: Op }[] = [];
       create(op, verifyParent(op.parentId), delayed);
       for (const entry of delayed) mutate({ type: 'updateDesignNode', id: entry.id, ...asDesign(entry.op) });
-    } else if (kind === 'batchReplace') await batch(op);
+    } else if (kind === 'batchReplace') await batch(op, operationIndex);
     else if (kind === 'move') {
       const parent = verifyParent(op.parentId),
         ids = (op.ids as string[]).map(resolve);
@@ -397,21 +436,30 @@ export async function prepareEdit(
           (kind === 'updateSubgraph' && item.kind === 'subgraph'),
         '对象类型不匹配'
       );
-      requireValue(deep || op.name !== undefined, '缺少要修改的字段');
+      requireValue(deep || op.name !== undefined || op.figure !== undefined, '缺少要修改的字段');
       for (const field of ['name', 'content'] as const)
         if (op[field] !== undefined) setField(item, field, String(op[field]));
+      if (op.figure !== undefined) setFigure(id, op.figure);
       if (op.design || op.designPatch || op.designListPatch)
         mutate({ type: 'updateDesignNode', id, ...asDesign(op) });
     } else if (kind === 'patchText') {
-      const item = target(id, 'seen'),
-        old = String(op.oldText),
-        start = item.content.indexOf(old);
-      requireValue(
-        !item.edge && old.length && start >= 0 && item.content.indexOf(old, start + 1) < 0,
-        'oldText 须在目标正文中唯一命中',
-        'TEXT_MATCH_CONFLICT'
-      );
-      setField(item, 'content', item.content.slice(0, start) + op.newText + item.content.slice(start + old.length));
+      const item = target(id, 'seen'), old = String(op.oldText);
+      const patch = (source:string,label:string) => {
+        const start=source.indexOf(old);
+        requireValue(!item.edge, '边说明请用 updateEdge 修改');
+        const conflict = !old.length || start < 0 ? 'none' : source.indexOf(old,start+1) >= 0 ? 'multiple' : undefined;
+        requireValue(!conflict, 'oldText 须在目标'+label+'中唯一命中，'+
+          (conflict === 'none' ? '当前没有匹配，请核对原文。' : '当前匹配多处，请补充相邻文字。'),
+          'TEXT_MATCH_CONFLICT', { match:conflict, field:op.field ?? 'content' });
+        return source.slice(0,start) + op.newText + source.slice(start + old.length);
+      };
+      if (op.field === 'figureSource') {
+        const figure=editableFigure(id);
+        requireValue(figure,'节点没有配图');
+        const source=figures.find(a=>a.figure.key===figure.key)?.source ?? sourceOf?.(figure);
+        requireValue(source!==undefined,'图源缺失','FIGURE_UNAVAILABLE');
+        setFigure(id,{kind:figure.kind,description:figure.description,source:patch(source,'图源')});
+      } else setField(item, 'content',patch(item.content,'正文'));
     } else if (kind === 'deleteSubgraph') {
       requireValue(target(id, 'members').kind === 'subgraph', '请选择普通子图');
       for (const child of subtreeIds(planned, canvasOf(planned, canvasId), id)) target(child, 'if_seen', true);
@@ -451,21 +499,29 @@ export async function prepareEdit(
       } else if (kind === 'toSubgraph') {
         requireValue(item.kind === 'document', '请选择图文档');
         const result = mutate({ type: 'convertDocumentToLocalSubgraph', id });
-        if (result.detachedCopy) {
-          observe(seen, objects.get(result.id!)!, seq, { full: entry.fullBody });
-          conversions.push({
-            refId: id,
-            mode: 'detach_copy',
-            detachedCopy: true,
-            newSubgraphRef: result.id,
-            note: '原图文档或其内容正被其他画布使用，已保留原文档并在当前画布生成独立普通子图副本；跨副本边界的旧连线仍留在原文档上',
-          });
-        } else conversions.push({ refId: id, mode: 'in_place', newSubgraphRef: id });
+        observe(seen, objects.get(result.id!)!, seq, { full: entry.fullBody });
+        conversions.push({
+          refId: id,
+          mode: 'detach_copy',
+          detachedCopy: true,
+          newSubgraphRef: result.id,
+          note: '已保留源图文档并在当前画布生成独立普通子图副本，当前画布内及连向其他图文档的关联连线已按规则保留；如需继续编辑副本内部对象，请先读取新子图引用。',
+        });
       } else {
         requireValue(kind === 'unmountDocument' && item.kind === 'document', '请选择图文档');
         mutate({ type: 'removeDocument', id });
       }
     }
   }
-  return { before, planned, commands, temporary, reviewUnits, initial: base, seen, touches, conversions };
+  for (const [index, op] of operations.entries()) {
+    currentIndex = index;
+    try { await applyOperation(op, index); }
+    catch (error) { editFailure(error, index, typeof op.id === 'string' && objects.has(op.id) ? op.id : undefined); }
+  }
+  for (const [id,index] of contentChanges) {
+    const node = planned.nodes[id];
+    if (node && node.content !== before.nodes[id]?.content && figureSpans(node.content).length)
+      editFailure(new DomainError('节点配图请使用 figure 字段，正文和图画分开保存'),index,before.nodes[id] ? id : undefined);
+  }
+  return { before, planned, commands, figures, temporary, reviewUnits, initial: base, seen, touches, conversions, replacements };
 }

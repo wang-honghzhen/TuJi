@@ -1,6 +1,6 @@
 import { GraphNameLabel } from './GraphPathLabel';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PointerEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { MutableRefObject, PointerEvent, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { useAiStore } from '@/ai/client';
@@ -16,7 +16,9 @@ const EMPTY: string[] = [];
 const intersects = (a: Rect, b: Rect) => a.x <= b.x + b.width && a.x + a.width >= b.x && a.y <= b.y + b.height && a.y + a.height >= b.y;
 const contains = (a: Rect, b: Rect) => a.x <= b.x && a.y <= b.y && a.x + a.width >= b.x + b.width && a.y + a.height >= b.y + b.height;
 interface ReviewTarget { id: string; label: string; namedBlock?: boolean; ids: string[]; refs: string[]; anchor: Point }
-function LocalReview({ canvasId, target, onClose }: { canvasId: string; target: ReviewTarget; onClose: () => void }) {
+type ViewSync = MutableRefObject<((view: CanvasViewport) => void) | undefined>;
+function LocalReview({ canvasId, target, svg, viewRef, syncView, onClose }: { canvasId: string; target: ReviewTarget;
+  svg: RefObject<SVGSVGElement>; viewRef: RefObject<CanvasViewport>; syncView: ViewSync; onClose: () => void }) {
   const element = useRef<HTMLElement>(null), insets = useSidebarInsets();
   const [height, setHeight] = useState(88), [, resize] = useState(0);
   useLayoutEffect(() => {
@@ -26,17 +28,30 @@ function LocalReview({ canvasId, target, onClose }: { canvasId: string; target: 
     return () => { observer.disconnect(); window.removeEventListener('resize', onResize); };
   }, []);
   const width = Math.min(285, Math.max(200, window.innerWidth - insets.left - insets.right - 24));
-  const left = Math.max(8, insets.left + 8, Math.min(target.anchor.x, window.innerWidth - insets.right - width - 8));
-  const top = Math.max(64, Math.min(target.anchor.y, window.innerHeight - height - 16));
+  useLayoutEffect(() => {
+    const origin = svg.current?.getBoundingClientRect();
+    const apply = (view: CanvasViewport) => {
+      const x = (origin?.left ?? 0) + view.x + target.anchor.x * view.zoom;
+      const y = (origin?.top ?? 0) + view.y + target.anchor.y * view.zoom + 8;
+      const left = Math.max(8, insets.left + 8, Math.min(x, window.innerWidth - insets.right - width - 8));
+      const top = Math.max(64, Math.min(y, window.innerHeight - height - 16));
+      if (element.current) element.current.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    };
+    syncView.current = apply;
+    if (viewRef.current) apply(viewRef.current);
+    return () => { syncView.current = undefined; };
+  });
   return createPortal(<aside ref={element} className="canvas-review-local" data-canvas-popup data-review-local={target.id}
-    style={{ position: 'fixed', left, top, width, zIndex: 170 }} aria-label={`${target.label}的待决策修改`}
+    style={{ position: 'fixed', left: 0, top: 0, width, zIndex: 170 }} aria-label={`${target.label}的待决策修改`}
     onPointerDown={event => event.stopPropagation()} onPointerUp={event => event.stopPropagation()} onClick={event => event.stopPropagation()}
     onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
     <div className="canvas-review-local-title" title={target.label}>{target.namedBlock ? <GraphNameLabel id={target.id} name={target.label} /> : target.label}</div>
     <ChangeReviewActions canvasId={canvasId} unitIds={target.ids} scopeRefs={target.refs} onClose={onClose} />
   </aside>, document.body);
 }
-export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canvasId: string; model: RenderModel; liveEdges: readonly GraphEdge[]; view: CanvasViewport }) {
+export const CanvasReviewOverlay = memo(function CanvasReviewOverlay({ canvasId, model, liveEdges, viewRef, syncView }: {
+  canvasId: string; model: RenderModel; liveEdges: readonly GraphEdge[]; viewRef: MutableRefObject<CanvasViewport>; syncView: ViewSync;
+}) {
   const snapshot = useAiStore(useShallow(({ snapshot }) => snapshot && {
     graph: snapshot.graph, changes: snapshot.changes, reviewChanges: snapshot.reviewChanges,
   }));
@@ -48,6 +63,18 @@ export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canv
   const canvasSelection = useAiStore(s => s.selectedRefsByCanvas[canvasId] ?? EMPTY);
   const [localTarget, setLocalTarget] = useState<string>(), [dismissed, dismiss] = useState(false);
   const svg = useRef<SVGSVGElement>(null);
+  const world = useRef<SVGGElement>(null), localSync = useRef<(view: CanvasViewport) => void>();
+  const selectionRect = useRef<SVGRectElement>(null);
+  useLayoutEffect(() => {
+    const apply = (view: CanvasViewport) => {
+      world.current?.setAttribute('transform', `translate(${view.x} ${view.y}) scale(${view.zoom})`);
+      selectionRect.current?.setAttribute('stroke-width', String(1 / view.zoom));
+      localSync.current?.(view);
+    };
+    syncView.current = apply;
+    apply(viewRef.current);
+    return () => { syncView.current = undefined; };
+  }, [syncView, viewRef]);
   useEffect(() => { setLocalTarget(undefined); dismiss(false); }, [canvasId, canvasSelection.join('|')]);
   const entries = useMemo(() => snapshot ? reviewEntries(snapshot).filter(e => e.unit.state === 'pending'
     && (e.change.review!.canvasId === canvasId || e.change.affectedCanvasIds.includes(canvasId))) : [], [snapshot?.changes, snapshot?.reviewChanges, canvasId]);
@@ -63,26 +90,25 @@ export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canv
   const choose = (ref: string, ids: string[], extend = false) => { setLocalTarget(ref); dismiss(false); pick(ids, extend, [ref]); };
   const own = new Set(entries.filter(e => e.change.review!.canvasId === canvasId).map(e => e.unit.id));
   const matching = (ref: string) => entries.filter(e=>own.has(e.unit.id)&&reviewUnitRefs(e.unit).includes(ref)).map(e=>e.unit.id);
-  const origin = svg.current?.getBoundingClientRect();
-  const screen = (p: Point) => ({ x: (origin?.left ?? 0) + view.x + p.x * view.zoom, y: (origin?.top ?? 0) + view.y + p.y * view.zoom + 8 });
   const targets: ReviewTarget[] = model.blocks.flatMap(block => {
     const ids = block.kind === 'node' ? matching(block.id)
       : reviewUnitsAtRefs(snapshot, canvasId, [block.id]);
-    return ids.length ? [{ id: block.id, label: block.name, namedBlock: true, ids, refs: [block.id], anchor: screen({ x: block.rect.x, y: block.rect.y + (block.kind === 'node' ? block.rect.height : 36) }) }] : [];
+    return ids.length ? [{ id: block.id, label: block.name, namedBlock: true, ids, refs: [block.id], anchor: { x: block.rect.x, y: block.rect.y + (block.kind === 'node' ? block.rect.height : 36) } }] : [];
   });
   for (const edge of model.edges) {
     const ids = entries.filter(e => own.has(e.unit.id) && reviewUnitRefs(e.unit).some(ref => [edge.edge.edgeId, ...(edge.aggregateEdgeIds ?? [])].includes(ref))).map(e => e.unit.id);
     if (ids.length) targets.push({ id: edge.edge.edgeId, label: edge.edge.edgeContent || '关系', ids, refs: [edge.edge.edgeId, ...(edge.aggregateEdgeIds ?? [])],
-      anchor: screen({ x: (edge.source.x + edge.target.x) / 2, y: (edge.source.y + edge.target.y) / 2 }) });
+      anchor: { x: (edge.source.x + edge.target.x) / 2, y: (edge.source.y + edge.target.y) / 2 } });
   }
   for (const { ghost, unit, change } of ghosts) if (change.review!.canvasId === canvasId) targets.push({ id: ghost.id,
     label: unit.refs.includes(ghost.id) ? `已删除 · ${ghost.name || '关系'}` : `${unit.label}（包含${ghost.name || '关系'}）`, ids: [...new Set([unit.id,...matching(ghost.id)])], refs: [ghost.id],
-    anchor: screen({ x: ghost.x, y: ghost.y + (ghost.kind === 'region' ? 36 : ghost.height) }) });
+    anchor: { x: ghost.x, y: ghost.y + (ghost.kind === 'region' ? 36 : ghost.height) } });
   const activeId = localTarget ?? (canvasSelection.length === 1 ? canvasSelection[0] : undefined);
   const active = !dismissed ? targets.find(t => t.id === activeId) : undefined;
   const close = () => { dismiss(true); setLocalTarget(undefined); useReviewUi.getState().link(canvasId, []); };
   const point = (event: PointerEvent<SVGSVGElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
+    const view = viewRef.current;
     return { x: (event.clientX - bounds.left - view.x) / view.zoom, y: (event.clientY - bounds.top - view.y) / view.zoom };
   };
   const selection = drag ? { x: Math.min(drag.start.x, drag.end.x), y: Math.min(drag.start.y, drag.end.y), width: Math.abs(drag.start.x - drag.end.x), height: Math.abs(drag.start.y - drag.end.y) } : undefined;
@@ -98,7 +124,7 @@ export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canv
       for (const { ghost, unit, change } of ghosts) if (change.review!.canvasId === canvasId && (ghost.kind === 'region' ? contains(rect, ghost) : intersects(rect, ghost))) { ids.push(unit.id,...matching(ghost.id)); refs.push(ghost.id); }
       pick(ids, drag.extend, refs); setDrag(undefined); box(undefined);
     }} onPointerCancel={() => setDrag(undefined)}>
-    <g transform={`translate(${view.x} ${view.y}) scale(${view.zoom})`}>
+    <g ref={world} transform={`translate(${viewRef.current.x} ${viewRef.current.y}) scale(${viewRef.current.zoom})`}>
       {model.blocks.map(block => {
         const direct = entries.filter(e => reviewUnitRefs(e.unit).includes(block.id));
         const nested = block.kind === 'node' ? [] : reviewUnitsAtRefs(snapshot, canvasId, [block.id], true);
@@ -140,7 +166,8 @@ export function CanvasReviewOverlay({ canvasId, model, liveEdges, view }: { canv
           : <><rect x={ghost.x} y={ghost.y} width={ghost.width} height={ghost.height} rx={10} stroke="#fb7185" strokeWidth={emphasized.includes(unit.id) ? 3 : 1.5} fill="#7f1d1d25" strokeDasharray="7 5" />
             <text x={ghost.x + 10} y={ghost.y + 21} fill="#fda4af" fontSize={12}>－已删除 · {ghost.name}{change.review!.canvasId !== canvasId ? ` · 来自${snapshot.graph?.canvases.find(c => c.canvasId === change.review!.canvasId)?.canvasName ?? '其他画布'}` : ''}</text></>}
       </g>)}
-      {selection && <rect {...selection} fill="#60a5fa25" stroke="#93c5fd" strokeWidth={1 / view.zoom} />}
+      {selection && <rect ref={selectionRect} {...selection} fill="#60a5fa25" stroke="#93c5fd" strokeWidth={1 / viewRef.current.zoom} />}
     </g>
-  </svg>{active && !boxMode && <LocalReview key={`${canvasId}:${active.id}`} canvasId={canvasId} target={active} onClose={close} />}</>;
-}
+  </svg>{active && !boxMode && <LocalReview key={`${canvasId}:${active.id}`} canvasId={canvasId} target={active}
+    svg={svg} viewRef={viewRef} syncView={localSync} onClose={close} />}</>;
+});

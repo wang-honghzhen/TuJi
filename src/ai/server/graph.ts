@@ -1,14 +1,16 @@
+import { prepareFigure } from './figureStore';
 import { canvasDirectories, canvasDirectoryEntries } from '@/v3/canvas';
-import type { CanvasRecord, GraphEdge, GraphState } from '@/v3/types';
+import type { CanvasRecord, GraphEdge, GraphState, Point } from '@/v3/types';
 import { canvasMemberIds } from '../canvasScope';
-import { getCanvasMembership } from '@/v3/hierarchyIndex';
+import { getCanvasMembership, isEdgeVisibleOnCanvas } from '@/v3/hierarchyIndex';
+import { isDraftPreviewOnly, planDocumentImport } from '@/v3/canvasProjection';
 import { graphIdAllocator } from '@/v3/ids';
 import { documentParents, getDocumentTree } from '@/v3/documentTrees';
 import { normalizeRegionLayout, validateRegionLayout } from '@/v3/regionLayout';
 import { recordPlacementIntent } from '@/v3/placementIntent';
 import { applyStructureCommand, type StructureCommand, type StructureResult } from '@/v3/structure';
 import { planGraphUpdate, commitStructure, createCanvas, cloneCanvas, createDocument, createEdge, emptyCanvas,
-  moveBlock, pruneInvalidEdges, reconnectEdge, removeDocument, toggleCollapse, updateEdge, updateNodeText, validateStructure,
+  moveBlock, prepareDocumentAddition, pruneInvalidEdges, reconnectEdge, removeDocument, toggleCollapse, updateEdge, updateNodeText, validateStructure,
   type CreateEdgeInput, type EdgePatch } from '@/v3/storage';
 import type { GraphPatch, Task } from '../domain';
 import { DomainError, requireValue, strings, text } from './errors';
@@ -88,11 +90,17 @@ export function resourcesFor(state: GraphState, canvasId: string, refs: Iterable
   for (const ref of refs) visit(ref); return [...resources].sort();
 }
 
-const structureTypes = new Set(['createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'deleteNode', 'deleteEdge', 'deleteSubgraph', 'deleteDocument', 'replaceDocument', 'registerDocument', 'importDocument', 'convertDocumentToLocalSubgraph', 'duplicate', 'cleanupEdges']);
+const structureTypes = new Set(['createNode', 'createSubgraph', 'move', 'moveCanvasItems', 'reparentContent', 'deleteNode', 'deleteEdge', 'deleteSubgraph', 'deleteDocument', 'destroyDocument', 'replaceDocument', 'registerDocument', 'importDocument', 'convertDocumentToLocalSubgraph', 'duplicate', 'cleanupEdges']);
 export function planMutation(state: GraphState, canvasId: string, raw: Record<string, unknown>,
   actor: 'user' | 'ai' = 'user', protectedIds?: ReadonlySet<string>): StructureResult {
-  const command = structuredClone(raw); const kind = text(command.type, '操作类型', 80);
+  const command = structuredClone(raw), type = text(command.type, '操作类型', 80);
+  const kind = type === 'updateNodeDesign' && actor === 'user' ? 'updateDesignNode' : type;
   if (actor === 'ai') assertAiEdgeCommand(state, canvasId, command);
+  if (actor === 'user' && ['deleteEdge', 'updateEdge', 'reconnectEdge'].includes(kind)) {
+    const edge = state.edges.find(item => item.edgeId === command.id && !item.removed);
+    if (edge) requireValue(isEdgeVisibleOnCanvas(state, getCanvasMembership(state, canvasOf(state, canvasId)), edge),
+      '关系边不在当前画布可见范围', 'OUT_OF_SCOPE');
+  }
   if (kind === 'renameCanvas' || kind === 'renameDocument') {
     requireValue(actor === 'user', '画布和图文档重命名仅由用户执行', 'USER_ONLY_MANAGEMENT');
     const name = text(command.name, '名称', 1000).trim();
@@ -110,6 +118,12 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
     return { state: { ...state, documents: { ...state.documents, [id]: renamed } }, cleanedEdges: 0 };
   }
   if (kind === 'replaceDocument') requireValue(actor === 'user', '图文档替换仅由用户执行', 'USER_ONLY_MANAGEMENT');
+  if (kind === 'destroyDocument') {
+    requireValue(actor === 'user', '删除图文档仅由用户手动执行', 'USER_ONLY_MANAGEMENT');
+    requireValue(command.mode === 'keepSubgraphs' || command.mode === 'purge', '图文档删除模式无效', 'INVALID_ARGUMENT');
+    requireValue(state.documents[text(command.id, '图文档')]?.kind === 'document', '图文档不存在', 'NOT_FOUND');
+  }
+  if (kind === 'deleteDocument') requireValue(command.mode === 'detach', '图文档移出模式无效', 'INVALID_ARGUMENT');
   requireValue(command.designListPatch === undefined || kind === 'updateDesignNode', 'designListPatch仅用于updateDesignNode', 'INVALID_ARGUMENT');
   requireValue(command.designPatch === undefined || kind === 'updateDesignNode', 'designPatch仅用于updateDesignNode', 'INVALID_ARGUMENT');
   if (actor === 'ai') requireValue(command.resolution === undefined, AI_STRUCTURE_BOUNDARY_MESSAGE, 'AI_STRUCTURE_BOUNDARY');
@@ -118,6 +132,34 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
     requireValue(point && typeof point.x === 'number' && Number.isFinite(point.x) && typeof point.y === 'number' && Number.isFinite(point.y), '位置坐标必须是有效数字');
   }
   try { return planGraphUpdate(() => {
+    if (kind === 'mountDraftDocument' || kind === 'clearDraftPreviews') {
+      requireValue(actor === 'user', '临时画布预览仅由用户操作', 'USER_ONLY_MANAGEMENT');
+      const canvas = canvasOf(state, canvasId);
+      requireValue(canvas.isDraft, '仅临时画布支持直接预览图文档', 'OUT_OF_SCOPE');
+      const updateCanvas = (updated: CanvasRecord) => ({
+        ...state, canvases: state.canvases.map(c => c === canvas ? updated : c),
+      });
+      if (kind === 'clearDraftPreviews') {
+        const cleared = isDraftPreviewOnly(state, canvas);
+        if (!cleared || (!canvas.childIds.length && !Object.keys(canvas.placements).length && !Object.keys(canvas.collapsed).length
+          && !Object.keys(canvas.presentationPlacements ?? {}).length && modeOf(canvas) === 'explore')) return { state, cleared, cleanedEdges: 0 };
+        return { state: updateCanvas({ ...canvas, childIds: [], placements: {}, collapsed: {},
+          presentationPlacements: undefined, mode: 'explore', updatedAt: now() }), cleared, cleanedEdges: 0 };
+      }
+      const id = text(command.id, '图文档'), doc = state.documents[id];
+      requireValue(doc?.kind === 'document', '图文档不存在', 'NOT_FOUND');
+      if (getCanvasMembership(state, canvas).members.has(id)) return { state, id, cleanedEdges: 0 };
+      const targetMode = modeOf(doc);
+      const sameMode = modeOf(canvas) === targetMode;
+      const empty = canvasDirectories(canvas).every(dir => !dir.childIds.length) && !canvas.nodeReferenceIds?.length;
+      requireValue(sameMode || empty, '临时画布已有其他模式的内容，请先清空或另存再预览此图文档。', 'MODE_MISMATCH');
+      const updatedCanvas = sameMode ? canvas : { ...canvas, mode: targetMode };
+      const updatedState = sameMode ? state : updateCanvas(updatedCanvas);
+      const plan = planDocumentImport(updatedState, updatedCanvas, id);
+      requireValue(!plan.mergedNodeIds.length,
+        '临时画布已包含该图文档的独立节点引用，为避免移出预览时丢失原入口，请先清空或另存临时画布后再预览。', 'DRAFT_MERGE_CONFLICT');
+      return { state: prepareDocumentAddition(updatedState, canvasId, id, command.point as Point | undefined, plan), id, cleanedEdges: 0 };
+    }
     let next = state, createdId: string | undefined;
     if (structureTypes.has(kind)) {
       if (['createNode', 'createSubgraph'].includes(kind)) { text(command.parentId, '父对象'); text(command.name, '名称', 1000); text(command.content ?? '', '正文'); command.content ??= ''; }
@@ -191,6 +233,15 @@ export function planMutation(state: GraphState, canvasId: string, raw: Record<st
         ? { ...c, directories: { ...c.directories, [id]: { ...local, [field === 'name' ? 'name' : 'description']: value } }, updatedAt: now() } : c) };
       else next = { ...state, documents: { ...state.documents, [id]: { ...document, ...(field === 'name' ? { name: value } : {}), rev: document.rev + 1,
         metadata: { ...document.metadata, ...(field === 'content' ? { description: value } : {}), updatedAt: now() } } } };
+    }
+    else if (kind === 'setNodeFigure') {
+      const id = text(command.id, '节点'), node = state.nodes[id];
+      requireValue(node && memberIds(state, canvasId).has(id), '节点不属于此画布', 'OUT_OF_SCOPE');
+      requireValue((node.figure?.key ?? null) === command.expectedKey, '配图已更新，请重新读取', 'VERSION_CONFLICT');
+      const updated = { ...node };
+      if (command.figure === null) delete updated.figure;
+      else updated.figure = prepareFigure(command.figure).figure;
+      next = { ...state, nodes: { ...state.nodes, [id]: updated } };
     }
     else if (kind === 'updateNodeText') {
       requireValue(command.field === 'name' || command.field === 'content', '节点字段无效'); next = updateNodeText(state, text(command.id, '节点'), command.field, text(command.value, '正文'));
@@ -268,8 +319,9 @@ function collectionsOf(state: GraphState) {
 export function graphDiff(before: GraphState, after: GraphState): GraphPatch[] {
   const a = collectionsOf(before), b = collectionsOf(after), patches: GraphPatch[] = [];
   for (const collection of ['nodes', 'documents', 'canvases', 'edges'] as const) for (const ref of new Set([...Object.keys(a[collection]), ...Object.keys(b[collection])])) {
-    const old = a[collection][ref] ?? null, next = b[collection][ref] ?? null;
-    if (hash(old) !== hash(next)) patches.push({ collection, id: ref, before: old, after: next });
+    const old = Object.hasOwn(a[collection], ref) ? a[collection][ref] : null;
+    const next = Object.hasOwn(b[collection], ref) ? b[collection][ref] : null;
+    if (old !== next && hash(old) !== hash(next)) patches.push({ collection, id: ref, before: old, after: next });
   }
   return patches;
 }

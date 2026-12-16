@@ -1,5 +1,6 @@
 import type { GraphState } from '@/v3/types';
 import { getCanvasPaths, type GraphPath } from '@/v3/paths';
+import { getCanvasMembership, isEdgeVisibleOnCanvas } from '@/v3/hierarchyIndex';
 import { canvasOf, graphEntityLookup } from './graph';
 import { hash } from './repository';
 type Row = GraphPath & { children: string[]; readable: boolean; version?: string; content: string; spatial?: { layer: number; offset: number } };
@@ -19,8 +20,9 @@ export function canvasIndex(graph: GraphState, canvasId: string, allowed: Set<st
   const pathsById = new Map<string, GraphPath>();
   for (const row of paths) if (!pathsById.has(row.id)) pathsById.set(row.id, row);
   for (const row of paths) if (allowed.has(row.id)) row.segments.forEach(segment => included.add(segment.id));
-  const members = new Set(paths.map(row => row.id));
-  const edges = graph.edges.filter(edge => !edge.removed && (members.has(edge.sourceNodeId) || members.has(edge.targetNodeId))
+  const membership = getCanvasMembership(graph, canvas);
+  const { members } = membership;
+  const edges = graph.edges.filter(edge => isEdgeVisibleOnCanvas(graph, membership, edge)
     && (allowed.has(edge.edgeId) || allowed.has(edge.sourceNodeId) || allowed.has(edge.targetNodeId)));
   for (const edge of edges) if (allowed.has(edge.edgeId)) for (const id of [edge.sourceNodeId, edge.targetNodeId]) {
     pathsById.get(id)?.segments.forEach(segment => included.add(segment.id));

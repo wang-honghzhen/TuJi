@@ -1,3 +1,5 @@
+import type { AppSnapshot, Artifact, Session } from './domain';
+
 export type SourceFormat =
   | 'text'
   | 'markdown'
@@ -72,6 +74,33 @@ export interface CanvasSource {
   encoding?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export function isActiveCanvasSource(source: CanvasSource, canvasId: string): boolean {
+  return source.lifecycle !== 'deleted' && source.status !== 'deleted' && source.canvasId === canvasId;
+}
+
+export function sharedLibrarySources(sources: readonly CanvasSource[] | undefined, canvasId: string): CanvasSource[] {
+  return (sources ?? []).filter(source => isActiveCanvasSource(source, canvasId) && !source.temporary);
+}
+
+type LibrarySession = Pick<Session, 'mode' | 'canvasId' | 'workspaceId'>;
+
+export function workspaceTemporarySources(sources: readonly CanvasSource[] | undefined, session: LibrarySession | undefined): CanvasSource[] {
+  if (!session || session.mode === 'temporary') return [];
+  return (sources ?? []).filter(source => isActiveCanvasSource(source, session.canvasId)
+    && Boolean(source.temporary) && source.workspaceId === session.workspaceId);
+}
+
+export function mentionableCanvasSources(sources: readonly CanvasSource[] | undefined, session: LibrarySession | undefined): CanvasSource[] {
+  return session ? sharedLibrarySources(sources, session.canvasId) : [];
+}
+
+export function canPromoteTemporaryArtifact(snapshot: Pick<AppSnapshot, 'graph'> | null | undefined, session: LibrarySession | undefined,
+  artifact: (Pick<Artifact, 'temporary' | 'status' | 'lifecycle'> & { workspaceId?: string }) | null | undefined): boolean {
+  return Boolean(artifact?.temporary && artifact.status !== 'deleted' && artifact.lifecycle !== 'deleted'
+    && session && artifact.workspaceId === session.workspaceId
+    && snapshot?.graph?.canvases.some(canvas => canvas.canvasId === session.canvasId && !canvas.isDraft));
 }
 
 export interface SourceVersionRecord {

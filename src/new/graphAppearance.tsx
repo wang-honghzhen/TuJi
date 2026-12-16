@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo, type CSSProperties, type ReactNode } from 'react';
-import type { GraphState } from '@/v3/types';
+import type { CanvasRecord, GraphState } from '@/v3/types';
+import { visibleCanvasEdges } from '@/v3/hierarchyIndex';
 import type { PathKind } from '@/v3/paths';
 import { connectionLevel, nodeConnectionCounts, subgraphConnectionCounts } from '@/v3/nodeConnections';
 
@@ -32,19 +33,23 @@ function nameStyle(kind: PathKind, count: number | undefined, light: boolean): G
 }
 const fallback: GraphAppearanceResolver = (_id, kind = 'subgraph', light = false) =>
   nameStyle(kind, kind === 'node' || kind === 'subgraph' ? 0 : undefined, light);
-const resolvers = new WeakMap<GraphState, GraphAppearanceResolver>();
+const resolvers = new WeakMap<GraphState, Map<CanvasRecord | null | undefined, GraphAppearanceResolver>>();
 
-function resolverFor(state: GraphState): GraphAppearanceResolver {
-  const cached = resolvers.get(state);
+function resolverFor(state: GraphState, canvas?: CanvasRecord | null): GraphAppearanceResolver {
+  const byCanvas = resolvers.get(state) ?? new Map();
+  const cached = byCanvas.get(canvas);
   if (cached) return cached;
   const roots = new Set(state.canvases.map(canvas => canvas.canvasId));
   const directories = new Set(state.canvases.flatMap(canvas => Object.keys(canvas.directories)));
   const styles = new Map<string, GraphNameAppearance>();
+  let nodeCounts: ReadonlyMap<string, number> | undefined;
+  let subgraphCounts: ReadonlyMap<string, number> | undefined;
   const resolve: GraphAppearanceResolver = (id, fallbackKind, light = false) => {
     const kind = Object.hasOwn(state.nodes,id) ? 'node' : Object.hasOwn(state.documents,id) ? state.documents[id].kind
       : roots.has(id) ? 'root' : directories.has(id) ? 'subgraph' : fallbackKind ?? 'subgraph';
-    const count = kind === 'node' ? nodeConnectionCounts(state.edges).get(id) ?? 0
-      : kind === 'subgraph' ? subgraphConnectionCounts(state).get(id) ?? 0 : undefined;
+    let count: number | undefined;
+    if (kind === 'node') count = canvas === null ? 0 : (nodeCounts ??= nodeConnectionCounts(canvas ? visibleCanvasEdges(state, canvas) : state.edges)).get(id) ?? 0;
+    if (kind === 'subgraph') count = canvas === null ? 0 : (subgraphCounts ??= subgraphConnectionCounts(state, canvas)).get(id) ?? 0;
     const key = `${kind}/${count ?? ''}/${light}`;
     const existing = styles.get(key);
     if (existing) return existing;
@@ -52,20 +57,21 @@ function resolverFor(state: GraphState): GraphAppearanceResolver {
     styles.set(key, value);
     return value;
   };
-  resolvers.set(state, resolve);
+  byCanvas.set(canvas, resolve);
+  resolvers.set(state, byCanvas);
   return resolve;
 }
 
-export function graphNameAppearance(state: GraphState, id: string, kind?: PathKind, light = false) {
-  return resolverFor(state)(id, kind, light);
+export function graphNameAppearance(state: GraphState, id: string, kind?: PathKind, light = false, canvas?: CanvasRecord) {
+  return resolverFor(state, canvas)(id, kind, light);
 }
 const Appearance = createContext<GraphAppearanceResolver>(fallback);
 
-export function GraphAppearanceProvider({ state, light = false, children }: { state: GraphState | null; light?: boolean; children: ReactNode }) {
+export function GraphAppearanceProvider({ state, canvas, light = false, children }: { state: GraphState | null; canvas?: CanvasRecord | null; light?: boolean; children: ReactNode }) {
   const resolve = useMemo<GraphAppearanceResolver>(() => {
-    const lookup = state ? resolverFor(state) : fallback;
+    const lookup = state ? resolverFor(state, canvas) : fallback;
     return light ? (id, kind, lightSurface = true) => lookup(id, kind, lightSurface) : lookup;
-  }, [state, light]);
+  }, [state, canvas, light]);
   return <Appearance.Provider value={resolve}>{children}</Appearance.Provider>;
 }
 

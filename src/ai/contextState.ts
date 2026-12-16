@@ -4,6 +4,7 @@ export const AUTO_CONTEXT = Object.freeze({ recentGroups: 5, recentShare: .12,
   directoryShare: .05, directoryCacheShare: .02, trigger: .80, target: .65, summaryTarget: .55,
   attachmentTreeShare: .05, attachmentCacheShare: .02, outlineCacheShare: .02, taskHighShare: 24 / 104, taskLowShare: .125,
   noticeShare: .02, noticeMaxTokens: 2048, noticePrefixShare: .10, noticeMaxShare: .08, noticeTargetShare: .5,
+  inheritedReferenceShare: .30, inheritedReferenceMaxTokens: 24000, promptForkCacheTtlMs: 60 * 60 * 1000,
   directoryCacheEntries: 128, directoryCacheMetadataBytes: 1024 * 1024,
   attachmentCacheEntries: 128, attachmentCacheMetadataBytes: 1024 * 1024,
   outlineCacheEntries: 64, outlineCacheMetadataBytes: 512 * 1024,
@@ -12,10 +13,11 @@ export interface ReadPageRef { pointerId: string; page: number }
 export interface ReadDelivery { manifestId: string; stepId: string; sequence: number }
 export interface RetentionState { version: number; revision: number;
   writeReceipts?: Record<string, { receipt: string; taskId: string; stepId: string; revision: number; decisionIds: string[] }>;
-  receipts: Record<string, { receipt: string; taskId: string; stepId: string; pointerId?: string; page?: number; pages?: ReadPageRef[] }>;
+  receipts: Record<string, { receipt: string; taskId: string; stepId: string; pointerId?: string; page?: number; pages?: ReadPageRef[]; scope?: 'call_only' }>;
   }
 export interface RetentionDraft { fence: string; receiptIds: string[]; removedTemporaryIds: string[];
   writeReceiptIds?: string[];
+  referenceReceiptIds?: string[];
   noticeRefill?:boolean;canvasRecentReceiptIds?:string[];
   maintenanceIntent?: 'notice' | 'capacity' | 'ordinary';
   canvasReceiptIds?:string[]; canvasRefreshedIds?:string[];

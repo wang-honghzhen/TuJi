@@ -52,7 +52,8 @@ export async function readCanvas(
   capacity: number,
   design: boolean,
   signal?: AbortSignal,
-  displayDesign: (value: unknown) => unknown = (value) => value
+  displayDesign: (value: unknown) => unknown = (value) => value,
+  sourceOf?: (figure: NonNullable<CanvasObject['figure']>) => string
 ): Promise<CanvasReadResult> {
   const all = canvasObjects(graph, canvasId),
     objects = new Map([...all].filter(([id]) => allowed.has(id)));
@@ -91,6 +92,7 @@ export async function readCanvas(
     const e = x.edge!;
     return {
       edgeId: x.id,
+      ...x.sharing,
       sourceId: e.sourceNodeId,
       targetId: e.targetNodeId,
       direction: e.directed ? 'forward' : 'none',
@@ -138,14 +140,10 @@ export async function readCanvas(
     for (const item of slice.items) {
       const children = visible(item.children),
         nodeCount = children.filter((id) => objects.get(id)?.kind === 'node').length;
-      const shared =
-        item.kind === 'document'
-          ? graph.canvases.filter((c) => canvasObjects(graph, c.canvasId).has(item.id)).length
-          : 0;
       const row: Record<string, unknown> = {
         ...card(item),
         contentLength: item.content.length,
-        ...(shared > 1 ? { sharedCanvasCount: shared } : {}),
+        ...(item.figure ? {figureKind:item.figure.kind} : {}),
         ...(item.kind === 'node'
           ? {
               edgeCount: visible(item.edges).length,
@@ -176,28 +174,63 @@ export async function readCanvas(
     const items: Record<string, unknown>[] = [],
       unavailable: string[] = [],
       truncated: unknown[] = [];
-    const fields = (args.fields ?? ['name', 'content', 'path', 'design', 'children', 'edges']) as string[];
+    const fields = [...new Set((args.fields ?? ['name', 'content', 'path', 'design', 'children', 'edges']) as string[])];
+    if (fields.includes('figureSource')) requireValue(fields.length === 1 && (args.refs as string[]).length === 1, '读取图源须单独指定一个节点和 figureSource 字段');
     const start = Number(args.start ?? 0);
     requireValue(args.end === undefined || Number(args.end) >= start, 'end 须大于等于 start');
-    for (const id of new Set(args.refs as string[])) {
+    const order = new Map([...new Set(args.refs as string[])].map((id,i) => [id,i]));
+    const requested: CanvasObject[] = [];
+    for (const id of order.keys()) {
       const item = objects.get(id);
-      if (!item) {
-        unavailable.push(id);
-        continue;
-      }
-      const row: Record<string, unknown> = { refId: id, kind: item.kind },
+      if (item) requested.push(item);
+      else unavailable.push(id);
+    }
+    // Give each remaining object a fair share. Serve the short bodies first
+    // so any unused quota goes to long ones, then restore the caller's order.
+    if (fields.includes('content')) requested.sort((a,b) => a.content.length - b.content.length);
+    const nameIndex = fields.indexOf('name');
+    if (nameIndex > 0) {
+      fields.splice(nameIndex, 1);
+      fields.unshift('name');
+    }
+    const neighbors = new Map<string, {refId:string; name:string; nameTruncated?:boolean}>();
+    let neighborsTruncated = false;
+    for (const [index,item] of requested.entries()) {
+      const id = item.id;
+      const reserved = remaining - Math.floor(remaining / (requested.length - index));
+      remaining -= reserved;
+      const row: Record<string, unknown> = { refId: id, kind: item.kind, ...item.sharing },
         del: Delivery = {};
+      const nameFirst = fields.length > 1 && fields.includes('name') && charge(item.name);
+      if (nameFirst) { row.name = item.name; del.name = true; }
+      if (item.figure && (fields.includes('content') || fields.includes('figureSource'))) {
+        const figure = {kind:item.figure.kind,description:item.figure.description,version:item.figure.key};
+        if ((!fields.includes('figureSource') || remaining > estimateTokens(JSON.stringify(figure)) + 40) && charge(figure)) row.figure = figure;
+        else row.hasFigure = true;
+      }
       for (const field of fields) {
-        if (field === 'content') {
+        if (nameFirst && field === 'name') continue;
+        if (field === 'figureSource') {
+          requireValue(item.figure && sourceOf, '该节点没有配图', 'FIGURE_UNAVAILABLE');
+          const source = sourceOf(item.figure), begin = Math.min(start,source.length);
+          const end = Math.min(Number(args.end ?? source.length),source.length);
+          const fragment = takeText(source,begin,end), lo = begin + fragment.length;
+          Object.assign(row,{figureSource:fragment,start:begin,end:lo,sourceLength:source.length});
+          del.figureRange = {start:begin,end:lo,length:source.length};
+          if (lo < end) truncated.push({refId:id,field,deliveredEnd:lo,totalLength:source.length,nextStart:lo});
+        } else if (field === 'content') {
           const begin = Math.min(start, item.content.length),
             end = Math.min(Number(args.end ?? item.content.length), item.content.length);
           const fragment = takeText(item.content, begin, end),
             lo = begin + fragment.length;
-          row.content = fragment;
+          if (!fragment && begin < end) row.contentOmitted = true;
+          else {
+            row.content = fragment;
+            del.range = [begin, lo];
+          }
           row.start = begin;
           row.end = lo;
           row.contentLength = item.content.length;
-          del.range = [begin, lo];
           if (lo < end)
             truncated.push({ refId: id, field, deliveredEnd: lo, totalLength: item.content.length, nextStart: lo });
         } else if (field === 'edges' || field === 'children') {
@@ -222,6 +255,16 @@ export async function readCanvas(
               if (!charge(value)) break;
             }
             out.push(value);
+            if (field === 'edges' && args.includeNeighbors && other.edge) {
+              for (const endpoint of [other.edge.sourceNodeId, other.edge.targetNodeId]) {
+                const neighbor = objects.get(endpoint);
+                if (!neighbor || order.has(endpoint) || neighbors.has(endpoint)) continue;
+                const name = neighbor.name.slice(0,80);
+                const preview = {refId:endpoint, name, ...(name !== neighbor.name ? {nameTruncated:true} : {})};
+                if (neighbors.size >= 10 || !charge(preview)) neighborsTruncated = true;
+                else neighbors.set(endpoint, preview);
+              }
+            }
             record(
               other,
               field === 'edges'
@@ -280,8 +323,11 @@ export async function readCanvas(
       }
       items.push(row);
       record(item, del);
+      remaining += reserved;
     }
-    data = { items, ...(unavailable.length ? { unavailable } : {}), ...(truncated.length ? { truncated } : {}) };
+    items.sort((a,b) => order.get(String(a.refId))! - order.get(String(b.refId))!);
+    data = { items, ...(unavailable.length ? { unavailable } : {}), ...(truncated.length ? { truncated } : {}),
+      ...(args.includeNeighbors && fields.includes('edges') ? { neighbors:[...neighbors.values()], neighborsTruncated } : {}) };
   } else if (name === 'graph_search') {
     const segments = args.pathSegments as string[] | undefined,
       query = String(args.query ?? ''),
@@ -308,6 +354,7 @@ export async function readCanvas(
             ? ['content']
             : ['name', 'content']
       ).map((field) => ({ item, field, text: field === 'name' ? item.name : item.content }))
+        .concat(item.figure && mode !== 'names' ? [{item,field:'figureDescription',text:item.figure.description}] : [])
     );
     const hits = !query
       ? []
@@ -362,7 +409,8 @@ export async function readCanvas(
       items.push(row);
       recordCard(item);
     }
-    data = { ...selected, items, hasMore: offset + items.length < selected.total };
+    data = { ...selected, items, hasMore: offset + items.length < selected.total,
+      ...(offset + items.length < selected.total ? { nextOffset:offset + items.length } : {}) };
   } else if (name === 'graph_relations') {
     const refs = new Set((args.refs ?? []) as string[]),
       from = args.fromSubgraph,
@@ -381,7 +429,8 @@ export async function readCanvas(
       kind = args.kind ?? 'all';
     const accepts = (a: string, b: string, directed: boolean) =>
       from
-        ? (left.has(a) && right.has(b)) || (left.has(b) && right.has(a))
+        ? ((!directed || args.direction !== 'in') && left.has(a) && right.has(b)) ||
+          ((!directed || args.direction !== 'out') && left.has(b) && right.has(a))
         : ((args.direction !== 'in' || !directed) && refs.has(a)) ||
           ((args.direction !== 'out' || !directed) && refs.has(b));
     const rows: { item?: CanvasObject; value: Record<string, unknown>; a: string; b: string }[] = [];
@@ -434,6 +483,9 @@ export async function readCanvas(
       total: rows.length,
       offset,
       hasMore: offset + count < rows.length,
+      ...(offset + count < rows.length ? { nextOffset: offset + count } : {}),
+      range: { kind, direction: args.direction ?? 'both', ...(from
+        ? { fromSubgraph: from, toSubgraph: to, recursive: !!args.recursive } : { refs: [...refs] }) },
       edges,
       ...(design ? { designRefs } : {}),
       ...(args.includeNeighbors ? { neighbors: [...neighbors.values()] } : {}),

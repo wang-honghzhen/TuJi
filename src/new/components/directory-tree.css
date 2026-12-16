@@ -14,10 +14,16 @@
 .directory-tree [role='treeitem'][aria-level='1'] {
   min-height: 36px;
   margin-bottom: 6px;
-  border: 1px solid var(--space-border);
-  border-radius: 9px;
-  background-color: var(--space-panel);
-  background-image: linear-gradient(105deg, #7497cc12, transparent);
+  border: 1px solid var(--space-divider);
+  border-radius: 10px;
+  background-color: rgba(13, 21, 35, .52);
+  background-image: linear-gradient(108deg, rgba(155, 191, 245, .06), transparent 60%);
+  transition: background-color .14s ease, border-color .14s ease;
+}
+
+.directory-tree [role='treeitem'][aria-level='1']:hover {
+  border-color: var(--space-border);
+  background-color: rgba(18, 28, 46, .7);
 }
 
 .directory-tree [aria-expanded] > .graph-name-label {

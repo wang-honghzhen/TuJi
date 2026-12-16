@@ -4,6 +4,16 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const header = 'QIXUE-CREDENTIAL-1\n';
+const bundlePrefix = 'TUJI-CRED-V2:';
+const maximumCiphertextBytes = 2 * 1024 * 1024;
+function unreadableCredential() {
+  return Object.assign(new Error('无法读取或解密本地凭据，已保留原文件。请检查系统加密服务和数据目录权限后重试。'),
+    { code: 'CREDENTIAL_STORAGE_FAILED' });
+}
+function validPayload(value) {
+  return typeof value === 'string' && value.length > 0 && !/[\r\n]/.test(value)
+    && value.length < (value.startsWith(bundlePrefix) ? 256 * 1024 : 20000);
+}
 // The key travels over stdin/stdout only, never in command arguments or logs.
 const windowsScript = `
 $ErrorActionPreference = 'Stop'
@@ -26,7 +36,7 @@ function windowsCrypt(operation, input) {
   return new Promise((resolve, reject) => {
     const executable = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const child = execFile(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsScript, 'utf16le').toString('base64')],
-      { windowsHide: true, timeout: 15000, maxBuffer: 128 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      { windowsHide: true, timeout: 15000, maxBuffer: maximumCiphertextBytes, encoding: 'utf8' }, (error, stdout) => {
         const output = stdout.trim();
         if (error || !output || !/^[A-Za-z0-9+/]+={0,2}$/.test(output)) {
           reject(new Error('系统加密凭据存储失败，请重试保存密钥。')); return;
@@ -55,28 +65,28 @@ export function createCredentialStorage(directory, { safeStorage } = {}) {
       let saved;
       try {
         const stat = await fs.stat(filename);
-        if (stat.size > 128 * 1024) return null;
+        if (stat.size > maximumCiphertextBytes) throw unreadableCredential();
         saved = await fs.readFile(filename);
-      } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('无法读取本地加密凭据，请检查数据目录权限。'); }
+      } catch (error) { if (error.code === 'ENOENT') return null; throw unreadableCredential(); }
       let value;
       try {
         const encoded = saved.toString('utf8');
         if (encoded.startsWith(header)) {
           const record = JSON.parse(encoded.slice(header.length));
-          if (typeof record.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(record.data)) return null;
+          if (typeof record.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(record.data)) throw unreadableCredential();
           const payload = Buffer.from(record.data, 'base64');
           if (record.kind === 'windows-dpapi' && process.platform === 'win32') value = (await windowsCrypt('unprotect', payload)).toString('utf8');
           else if (record.kind === 'electron-safe-storage' && electronEncryption()) value = safeStorage.decryptString(payload);
-          else return null;
+          else throw unreadableCredential();
         } else if (electronEncryption()) value = safeStorage.decryptString(saved);
-        else return null;
-      } catch { return null; } // Preserve unreadable ciphertext so the user can replace it explicitly.
-      if (!value || value.length >= 20000 || /[\r\n]/.test(value)) return null;
+        else throw unreadableCredential();
+      } catch { throw unreadableCredential(); }
+      if (!validPayload(value)) throw unreadableCredential();
       if (!saved.toString('utf8').startsWith(header)) await storage.set(value);
       return value;
     },
     async set(value) {
-      if (typeof value !== 'string' || !value || value.length >= 20000 || /[\r\n]/.test(value)) throw new Error('调用凭据格式无效。');
+      if (!validPayload(value)) throw new Error('调用凭据格式无效。');
       const encrypted = await encrypt(value);
       await fs.mkdir(directory, { recursive: true });
       const temporary = `${filename}.${randomUUID()}.tmp`;

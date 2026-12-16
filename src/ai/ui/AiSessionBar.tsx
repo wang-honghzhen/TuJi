@@ -4,11 +4,11 @@ import { getSession, useAiStore } from '../client';
 import type { OrderedTaskSelection, Session } from '../domain';
 import { SESSION_TITLE_LIMIT } from '../domain';
 import { AiError, AiModal, useAction } from './common';
-import { AiHistoryPicker } from './AiHistoryPicker';
+import { AiHistoryPicker, referenceHistoryStatus } from './AiHistoryPicker';
 import { historyTurns } from '../history';
+import type { InheritanceOutcome } from '../server/sessions';
 
-interface Preview { contentHash: string; artifacts: unknown[]; residentTaskIds: string[]; excludedTaskIds: string[];
-  historicalSummaryCounts: Record<string,number>; promptReuse:{eligible:boolean;reused:boolean;fingerprint?:string} }
+interface Preview extends InheritanceOutcome { contentHash: string; artifacts: unknown[] }
 export function AiCreateSessionDialog({ canvasId, onClose, initialParentId, onCreated }: {
   canvasId: string; onClose: () => void; initialParentId?: string; onCreated?: (sessionId: string) => void;
 }) {
@@ -77,11 +77,11 @@ export function AiCreateSessionDialog({ canvasId, onClose, initialParentId, onCr
         {!!selections.length && <ol>{selections.map(selection => {
           const text = taskTitles.get(selection.taskId) ?? '任务';
           return <li key={selection.taskId}><div><strong>{text}</strong><small>{parents.find(s => s.id === selection.sessionId)?.title}
-            {preview && ` · ${preview.residentTaskIds.includes(selection.taskId) ? '进入上下文' : '仅保留档案'} · ${(preview.historicalSummaryCounts[selection.taskId] ?? 0) > 0 ? '已生成摘要' : '未摘要'}`}</small></div>
+            {preview && ` · ${preview.residentTaskIds.includes(selection.taskId) ? '进入上下文' : '仅保留档案'} · ${preview.reusedSummaryTaskIds.includes(selection.taskId) ? '复用摘要' : (preview.historicalSummaryCounts[selection.taskId] ?? 0) > 0 ? '已生成摘要' : '未摘要'}`}</small></div>
             <button type="button" className="ai-button" disabled={action.busy} onClick={() => changeSelection(selections.filter(s => s.taskId !== selection.taskId))}>移除</button></li>;
         })}</ol>}
         {!!selections.length && <p className="ai-muted" role="status">{preview
-          ? `${preview.residentTaskIds.length} 个任务进入初始上下文，${preview.excludedTaskIds.length} 个仅保留档案，关联 ${preview.artifacts.length} 个附件。${sourceIds.length === 1 ? '同时复制来源会话的 AI 笔记和固定要求。' : '笔记和固定要求将从空白开始。'}${preview.promptReuse.eligible ? '将复用来源提示词快照。' : ''}`
+          ? `${preview.residentTaskIds.length} 个任务进入初始上下文，${preview.excludedTaskIds.length} 个仅保留档案，关联 ${preview.artifacts.length} 个附件。${sourceIds.length === 1 ? '同时复制来源会话的 AI 笔记和固定要求。' : '笔记和固定要求将从空白开始。'}${preview.promptReuse.eligible ? '将复用来源提示词快照。' : ''}${referenceHistoryStatus(preview)}`
           : error ? '' : '正在校验所选内容…'}</p>}
       </section>}
       <AiError text={unavailableParent ? '父会话已不可用，请重新选择。' : tooLong ? `会话名称最多 ${SESSION_TITLE_LIMIT} 个字符` : error || action.error} />

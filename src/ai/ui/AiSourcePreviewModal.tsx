@@ -1,9 +1,10 @@
 import { createPortal } from 'react-dom';
 import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, FileText, Image as ImageIcon, Layers, Table2, X } from 'lucide-react';
+import { ArrowUpRight, ChevronLeft, ChevronRight, FileText, Image as ImageIcon, Layers, Table2, X } from 'lucide-react';
 import { useAiStore } from '../client';
 import type { ArtifactChunk } from '../domain';
-import type { CanvasSource, SourceOutline, SourceOutlineNode, SourceTableSchema, SourceVersionRecord } from '../sources';
+import { canPromoteTemporaryArtifact, type CanvasSource, type SourceOutline, type SourceOutlineNode, type SourceTableSchema, type SourceVersionRecord } from '../sources';
+import { AiError, useAction } from './common';
 
 export interface SourcePreviewTarget {
   sourceId: string;
@@ -93,6 +94,11 @@ export function AiSourcePreviewModal({
   const [page, setPage] = useState<number | undefined>(target.page);
   const [sectionId, setSectionId] = useState<string | undefined>(target.sectionId);
   const [viewMode, setViewMode] = useState<'text' | 'image'>(target.page ? 'image' : 'text');
+  const [reload, setReload] = useState(0);
+  const promotion = useAction();
+  const canPromote = useAiStore(s => canPromoteTemporaryArtifact(s.snapshot,
+    s.snapshot?.sessions.find(session => session.id === sessionId),
+    s.snapshot?.canvasSources?.find(source => source.id === target.sourceId) ?? data?.source));
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -124,7 +130,7 @@ export function AiSourcePreviewModal({
       setLoading(false);
     });
     return () => { alive = false; };
-  }, [command, sessionId, target.sourceId, target.version, target.versionKey, target.start, target.end, target.page, page, sectionId]);
+  }, [command, sessionId, target.sourceId, target.version, target.versionKey, target.start, target.end, target.page, page, sectionId, reload]);
 
   const title = data?.source?.name ?? data?.version?.name ?? target.name ?? '资料预览';
   const format = data?.version?.format ?? data?.source?.format ?? 'text';
@@ -138,14 +144,14 @@ export function AiSourcePreviewModal({
       role="dialog"
       aria-modal="true"
       aria-label={`资料预览 ${title}`}
-      className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 p-6"
+      className="ai-source-preview-backdrop fixed inset-0 z-[235] flex items-center justify-center bg-black/75 p-3 sm:p-6"
       onClick={onClose}
     >
       <div
         className="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-slate-900 text-slate-100 shadow-2xl"
         onClick={e => e.stopPropagation()}
       >
-        <header className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+        <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-800 px-3 py-3">
           <div className="flex min-w-0 items-center gap-2">
             {isImage ? <ImageIcon size={16} className="shrink-0 text-sky-400" /> : <FileText size={16} className="shrink-0 text-sky-400" />}
             <span className="truncate font-medium">{title}</span>
@@ -155,7 +161,7 @@ export function AiSourcePreviewModal({
             )}
             {totalPages ? <span className="text-xs text-slate-400">{totalPages} 页</span> : null}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-2">
             {isPdf && (
               <div className="flex items-center gap-1 rounded bg-slate-800 p-0.5 text-xs">
                 <button
@@ -170,15 +176,24 @@ export function AiSourcePreviewModal({
                 >原页图像</button>
               </div>
             )}
+            {canPromote && <button type="button" disabled={promotion.busy}
+              className="flex items-center gap-1 whitespace-nowrap rounded bg-sky-500/15 px-2 py-1 text-xs text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              onClick={() => void promotion.run(async () => {
+                await command('source.promoteTemporary', { sessionId, sourceId: target.sourceId }, { reportError: false });
+                setData(previous => previous?.source ? { ...previous, source: { ...previous.source, temporary: false } } : previous);
+                setReload(value => value + 1);
+              })}>
+              <ArrowUpRight size={13} /> 存入画布库
+            </button>}
             <button type="button" aria-label="关闭资料预览" onClick={onClose} className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">
               <X size={16} />
             </button>
           </div>
         </header>
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden sm:flex-row">
           {hasOutline && (
-            <aside className="w-60 shrink-0 overflow-y-auto border-r border-slate-800 p-3 new-scroll">
+            <aside className="max-h-28 shrink-0 overflow-y-auto border-b border-slate-800 p-3 new-scroll sm:max-h-none sm:w-60 sm:border-b-0 sm:border-r">
               {data?.outline?.sections?.length ? (
                 <div className="mb-4">
                   <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium uppercase tracking-wide text-slate-400">
@@ -214,6 +229,7 @@ export function AiSourcePreviewModal({
           )}
 
           <main className="flex-1 overflow-y-auto p-4 new-scroll">
+            <AiError text={promotion.error} />
             {loading && <p className="text-sm text-slate-400">正在加载资料预览…</p>}
             {error && <p className="text-sm text-rose-400">{error}</p>}
             {!loading && !error && (

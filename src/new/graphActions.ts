@@ -14,5 +14,5 @@ export interface GraphActionRequest {
   pointForParent?: (parentId: string) => Point | undefined;
 }
 export type GraphMutation = StructureCommand | { type: 'createEdge'; input: CreateEdgeInput } | { type: 'updateDesignNode'; id: string; design: DesignNodeData; expectedDesign?: DesignNodeData };
-export interface GraphMutationResult { ok: boolean; id?: string; error?: string; pending?: boolean }
+export interface GraphMutationResult { ok: boolean; id?: string; error?: string; pending?: boolean; cleared?: boolean }
 export interface CanvasFocusRequest { id: string; sequence: number; forceSelect?: boolean }

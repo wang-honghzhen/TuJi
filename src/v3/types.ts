@@ -47,6 +47,7 @@ export interface GraphRecord {
 }
 
 export interface GraphNodeRecord {
+  figure?: import('@/shared/figures').NodeFigure;
   design?: DesignNodeData;
   nodeId: string;
   name: string;

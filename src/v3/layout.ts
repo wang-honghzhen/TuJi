@@ -14,7 +14,7 @@ import { cachedPortChooser, facingSide, makeEdgeRoute, makeStubRoute, makeUnobst
   type EdgeLabel, type EdgeRoute } from './edgeGeometry';
 import { getCanvasPaths, type PathSegment } from './paths';
 import { getNaturalGeometry, measureNaturalRegions, nearestRegionSpace, type RegionGeometry } from './regionLayout';
-import { getCanvasMembership, canvasEdgeScope, type CanvasEdgeScope } from './hierarchyIndex';
+import { getCanvasMembership, canvasEdgeScope, isEdgeVisibleOnCanvas, type CanvasEdgeScope } from './hierarchyIndex';
 import { RectangleIndex } from './rectangleIndex';
 import { presentationGeometry, presentationPlacement } from './presentationLayout';
 import {
@@ -327,8 +327,7 @@ export function buildRenderModel(
     return ports;
   };
   for (const edge of options.projection?.edges ?? state.edges) {
-    if (edge.removed) continue;
-    if (!members.has(edge.sourceNodeId) && !members.has(edge.targetNodeId)) continue;
+    if (!isEdgeVisibleOnCanvas(state, membership, edge)) continue;
     if (!endpointExists(edge.sourceNodeId) || !endpointExists(edge.targetNodeId)) continue;
     const scope = canvasEdgeScope(state, membership, edge);
     if (!isEdgeScopeVisible(scope, edge.edgeId, options)) continue;
@@ -442,7 +441,8 @@ export function getFocusVisibleIds(
   selectedIds: ReadonlySet<string>,
   mode: 'selected' | 'neighbors'
 ): Set<string> {
-  const { members, parents } = getCanvasMembership(state, canvas);
+  const membership = getCanvasMembership(state, canvas);
+  const { members, parents } = membership;
   const result = new Set<string>();
   const addSubtree = (id: string) => {
     if (!members.has(id) || result.has(id)) return;
@@ -455,7 +455,7 @@ export function getFocusVisibleIds(
   selectedIds.forEach(addSubtree);
   // An edge needs its endpoints in the projection, even when neither endpoint is selected.
   for (const edge of state.edges) {
-    if (!edge.removed && selectedIds.has(edge.edgeId)) {
+    if (selectedIds.has(edge.edgeId) && isEdgeVisibleOnCanvas(state, membership, edge)) {
       if (members.has(edge.sourceNodeId)) result.add(edge.sourceNodeId);
       if (members.has(edge.targetNodeId)) result.add(edge.targetNodeId);
     }

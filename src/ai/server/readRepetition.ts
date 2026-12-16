@@ -1,5 +1,18 @@
 import type { AppSnapshot, Task, ToolCallRecord } from '../domain';
 
+/** Repeated canvas reads are useful after an edit. Only flag identical requests
+ * whose results were actually delivered and still have the same content. */
+export function repeatedCanvasRead(state: AppSnapshot, call: ToolCallRecord) {
+  const recent = state.toolCalls.filter(c => c.taskId === call.taskId && c.presentedAt !== undefined).slice(-8);
+  let count = 1;
+  for (const prior of recent.reverse()) {
+    if (prior.name !== call.name || prior.arguments !== call.arguments) continue;
+    if (prior.status !== 'completed' || prior.canvasReadSignature !== call.canvasReadSignature) break;
+    count++;
+  }
+  if (count >= 3) return {count, instruction:'近期同一查询结果未变。需要更多内容时按截断位置续读，已有依据足够时继续处理。'};
+}
+
 /** Measure a short repeat window against nearby receipts; never persist a read/progress ledger. */
 export function repeatReadNotice(state:AppSnapshot,task:Task,call:ToolCallRecord,pointerId:string,page:number) {
   const nearby=state.toolCalls.filter(c=>c.taskId===task.id&&c.id!==call.id&&c.presentedAt!==undefined).slice(-32);

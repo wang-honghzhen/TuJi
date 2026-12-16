@@ -1,4 +1,4 @@
-import type { AppSnapshot, Workspace, ProgressSelection } from './domain';
+import type { AppSnapshot, Workspace, ProgressSelection, Task } from './domain';
 import type { ContextStage, Coverage } from './contextState';
 export type { OrderedTaskSelection } from './domain';
 
@@ -54,6 +54,12 @@ export function registerSessionTask(state: AppSnapshot, sessionId: string, taskI
   if (!context.taskOrder.includes(taskId)) context.taskOrder.push(taskId);
   if (!context.residentTaskIds.includes(taskId)) context.residentTaskIds.push(taskId);
   context.excludedTaskIds = context.excludedTaskIds.filter(id => id !== taskId);
+}
+
+export function isFirstSessionStep(state: AppSnapshot, task: Task): boolean {
+  if (task.stepCount !== 0) return false;
+  const taskIds = new Set(state.tasks.filter(t => t.sessionId === task.sessionId).map(t => t.id));
+  return !state.steps.some(step => taskIds.has(step.taskId));
 }
 
 /** Publish exact prompt ranges at creation, request submission and terminal assembly.

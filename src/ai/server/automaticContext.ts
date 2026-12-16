@@ -1,3 +1,5 @@
+import { FIGURE_INSTRUCTIONS } from '@/shared/figures';
+import { effectiveModelProvider } from './apiConfiguration';
 import { captureSourceClosure } from './sourceFreshness';
 import { captureNotebookCheck } from './notebookChecks';
 import { entity } from './graph';
@@ -8,7 +10,7 @@ import { AUTOMATIC_DESIGN_MODE_INSTRUCTIONS as DESIGN_MODE_INSTRUCTIONS } from '
 import { appendReviewNotices } from './reviewContext';
 import { previewWriteReceipts } from './writeReceipts';
 import { randomUUID } from 'node:crypto';
-import { inheritedReadScope } from './inheritedReadScope';
+import { inheritedReadScope, isReferenceHistoryEntry, isReferenceNotice, referenceNoticeOmissions } from './inheritedReadScope';
 import { SHARED_NOTE_REMINDER, temporaryMode } from '../temporaryModes';
 import type { AppSnapshot, ContextManifest, Task } from '../domain';
 import type { ContextStage, PromptEntry, PrefixResetReason, ContextBuildOptions } from '../contextState';
@@ -37,6 +39,8 @@ import { previewReceipts, isReceipted, receiptFamily } from './readVisibility';
 import { retentionFence } from './retentionCommit';
 import { localCompletedGroupCount } from './contextProtection';
 import { appendNoteUpdates,visibleNoteEvidence } from './noteFreshness';
+import { webSearchRestriction } from '../webAccess';
+import { taskBudgetHint } from '../taskBudget';
 
 
 export const RULES_ID = "rules:canvas-agent-v3";
@@ -77,8 +81,11 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   const sourceState=workspace.promptFork&&!workspace.contextStage
     ? {...state,workspaces:state.workspaces.map(w=>w.id===workspace.id?structuredClone(w):w)}:state;
   const noteNotices=contextNoteNoticeIds(state,workspace.id);
+  const taskNotices = clean ? [...(workspace.taskNotices ?? []), ...state.snapshots
+    .filter(snapshot => workspace.snapshotIds.includes(snapshot.id) && !snapshot.revoked)
+    .flatMap(snapshot => snapshot.taskNotices ?? [])] : [];
   const noticeIds=[...new Set([...(workspace.sessionContext?.receiptedNoticeIds??[]),
-    ...(clean?workspace.taskNotices?.filter(n=>n.taskId&&canReceiptTaskNotice(n)).map(n=>n.id)??[]:[])])].filter(id=>!noteNotices.has(id));
+    ...taskNotices.filter(n=>n.taskId&&canReceiptTaskNotice(n)).map(n=>n.id)])].filter(id=>!noteNotices.has(id));
   if(clean&&workspace.sessionContext)state={...state,workspaces:state.workspaces.map(w=>w.id===workspace.id?{...w,sessionContext:{...w.sessionContext!,receiptedNoticeIds:noticeIds}}:w)};
   const plan=contextRetention(state,task,build);
   const summaryMaintenance=build.summaryMaintenance??createSummaryMaintenance();
@@ -87,26 +94,29 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   let summaries:ReturnType<typeof prepareSummaryRegions>|undefined;
   const noticeReceipts:string[]=[];
   const summarySourceState=state;
-  if(clean||summaries)plan.receiptIds=[...receiptFamily(state,[...plan.receiptIds,...summaries?.receiptIds??[],...noticeReceipts])];
-  if(plan.receiptIds.length)state=previewReceipts(state,plan.receiptIds);
+  if(plan.receiptIds.length)state=previewReceipts(state,plan.receiptIds,plan.callOnlyIds);
   state=previewWriteReceipts(state,plan.writeReceiptIds);
   const notebook=notebookWorkspace(state,session),capacity=inputCapacity(state);
   const taskNoticeBatch=completed?undefined:prepareTaskNoticeBatch(state,task);
   const pendingNoteIds=new Set(taskNoticeBatch?.notices.filter(n=>n.kind==='note_edit').map(n=>JSON.parse(n.content).user_edit.data.noteId)??[]);
   const pendingRequirements=taskNoticeBatch?.notices.some(n=>n.kind==='requirements_edit');
   const sourceRevision=digest([workspace.snapshotIds.map(id=>{const s=state.snapshots.find(s=>s.id===id);return[id,s?.contentHash,s?.revoked];}),session.temporaryContext?.revision,notebook?.id]);
+  const referenceNoticeId = `inherited-reference-notice:${sourceRevision}`;
   let existing=workspace.contextStage;
-  const routeSignature=promptRouteSignature({...state.provider,...task.modelSelection}),toolsSignature=digest(tools);
+  const routeSignature=promptRouteSignature(effectiveModelProvider(state.provider,task.modelSelection)),toolsSignature=digest(tools);
   const effectiveMode=session.mode;
   const modeSignature=digest([effectiveMode,state.graph?.canvases.find(c=>c.canvasId===task.canvasId)?.mode]);
+  let forkResetReason:PrefixResetReason|undefined;
   if(!existing&&workspace.promptFork){
     const fork=workspace.promptFork;
-    if(fork.stage.routeSignature===routeSignature&&fork.stage.toolsSignature===toolsSignature){
+    if(fork.stage.routeSignature!==routeSignature)forkResetReason='route_changed';
+    else if(fork.stage.toolsSignature!==toolsSignature)forkResetReason='tools_changed';
+    else{
       existing=structuredClone(fork.stage);
       existing.sourceRevision=sourceRevision;existing.policyRevision='session-owned-v3';existing.modeSignature=modeSignature;
       workspace.contextStage=existing;
       fork.reused=true;
-    }else fork.fallbackReason='API、模型或工具定义已变化';
+    }
   }
   const preparedAttachments=attachmentEntries(state,task,plan.taskIds,encode,build.cold);
   const oldAttachments=existing?.entries.filter(e=>e.id.startsWith('attachment-catalog:')||e.id.startsWith('attachment-body:'))??[];
@@ -162,15 +172,23 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   const attachmentCatalogOverflowed=Boolean(appendedPreview?.overflowed);
   let attachments=preparedAttachments;
   if(clean||regionOverBudget)summaries=prepareSummaryRegions(summarySourceState,task,summaryMaintenance,attachments.entries,encode,!regionOverBudget&&build.maintenanceIntent!=='notice');
-  if(summaries){plan.receiptIds=[...receiptFamily(state,[...plan.receiptIds,...summaries.receiptIds])];if(plan.receiptIds.length)state=previewReceipts(state,plan.receiptIds);}
+  if(summaries){plan.receiptIds=[...receiptFamily(state,[...plan.receiptIds,...summaries.receiptIds],plan.callOnlyIds)];if(plan.receiptIds.length)state=previewReceipts(state,plan.receiptIds,plan.callOnlyIds);}
   const evidence=plan.history.records;
   const invalid=existing?.entries.some(e=>e.coverage.some(c=>!evidence.some(r=>r.id===c.recordId&&r.version===c.version&&c.end<=r.text.length)));
   const isNewTask=existing?.taskId!==task.id;
   const residentChanged=existing?.residentTaskIds?.some(id=>!plan.taskIds.has(id))
     ||existing?.residentTaskIds&&[...plan.taskIds].some(id=>id!==task.id&&!existing.residentTaskIds!.includes(id));
-  const reason:PrefixResetReason|undefined=!existing?'initial'
+  const omitted = [...plan.referenceTaskIds].filter(id => !plan.taskIds.has(id));
+  const previousNotice = existing?.entries.find(isReferenceNotice);
+  const previousOmissions = previousNotice && referenceNoticeOmissions(previousNotice);
+  const noticeChanged = plan.referenceTaskIds.size
+    ? previousOmissions?.count !== omitted.length || omitted.slice(0, 30).some(id => !previousOmissions?.taskIds.includes(id))
+    : Boolean(previousNotice);
+  const reason:PrefixResetReason|undefined=!existing?(forkResetReason??'initial')
     :existing.invalidatedReason??(!existing.eventIds.includes(RULES_ID)||existing.projectionVersion!==PROMPT_PROJECTION_VERSION||existing.modeSignature!==modeSignature?'format_upgrade'
-    :existing.sourceRevision!==sourceRevision||invalid||attachmentSourcesChanged||attachmentOverBudget||attachmentCatalogOverflowed||existing.entries.some(e=>e.readCallIds?.some(id=>isReceipted(sourceState,id)))?'source_changed'
+    :existing.sourceRevision!==sourceRevision||invalid||attachmentSourcesChanged||attachmentOverBudget||attachmentCatalogOverflowed
+      ||plan.hasForcedReferenceReceipts||noticeChanged
+      ||existing.entries.some(e=>e.readCallIds?.some(id=>isReceipted(sourceState,id)))?'source_changed'
     :residentChanged?'history_changed':existing.routeSignature!==routeSignature?'route_changed'
     :existing.toolsSignature!==toolsSignature?'tools_changed':existing.recoveryRequired?'runtime_recovery'
     :regionOverBudget?'summary_region_budget':clean?(build.mode==='refactor'?'refactor':'compaction'):undefined);
@@ -178,8 +196,8 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   if(!rebuild)attachments=appendedPreview??appendAttachmentEntries(state,task,oldAttachments,preparedAttachments,encode);
   if(rebuild&&!summaries&&existing?.summaryRegions){
     summaries=prepareSummaryRegions(sourceState,task,summaryMaintenance,attachments.entries,encode,false);
-    plan.receiptIds=[...receiptFamily(sourceState,[...plan.receiptIds,...summaries.receiptIds])];
-    if(plan.receiptIds.length)state=previewReceipts(sourceState,plan.receiptIds);
+    plan.receiptIds=[...receiptFamily(sourceState,[...plan.receiptIds,...summaries.receiptIds],plan.callOnlyIds)];
+    if(plan.receiptIds.length)state=previewReceipts(sourceState,plan.receiptIds,plan.callOnlyIds);
   }
   state=previewWriteReceipts(state,plan.writeReceiptIds);
   const historyState=state;
@@ -192,8 +210,9 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   stage.removedTemporaryIds=[...(existing?.removedTemporaryIds??[])];
   stage.freshnessRevision=existing?.freshnessRevision??0;
   // Delivery revisions order states within a task, independently of prompt rebuilds.
-  if(clean||summaries)stage.retentionDraft={fence:retentionFence(sourceState,task),receiptIds:plan.receiptIds,
+  if(clean||summaries||plan.hasForcedReferenceReceipts)stage.retentionDraft={fence:retentionFence(sourceState,task),receiptIds:plan.receiptIds,
     writeReceiptIds:plan.writeReceiptIds,
+    ...(plan.referenceReceiptIds.length ? { referenceReceiptIds: plan.referenceReceiptIds } : {}),
     noticeRefill:build.noticeRefill,
     maintenanceIntent:build.maintenanceIntent??'ordinary',
     removedTemporaryIds:[],completedGroups:localCompletedGroupCount(sourceState,task),
@@ -230,8 +249,8 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
   }
   if(rebuild)append({id:RULES_ID,category:'rules',coverage:[],messages:[{role:'system',content:RULES
     +(state.graph?.canvases.some(c=>c.canvasId===task.canvasId)?'\n'+CANVAS_MODEL_INSTRUCTIONS:'')
-    +(effectiveMode==='explore'?'\n'+EXPLORE_MODE_INSTRUCTIONS:effectiveMode==='design'?'\n'+DESIGN_MODE_INSTRUCTIONS:'')+(effectiveMode==='temporary'
-    ?'\n本会话为只读画布的临时会话，历史摘要本地独立演化，长期笔记与绑定来源共享。ui_present在侧边栏说明进展，不手动分段或指定画布对象；用路径和引用说明位置，不声称已高亮。'
+    +(effectiveMode==='explore'?'\n'+EXPLORE_MODE_INSTRUCTIONS:effectiveMode==='design'?'\n'+DESIGN_MODE_INSTRUCTIONS:'\n'+FIGURE_INSTRUCTIONS)+(effectiveMode==='temporary'
+    ?'\n本会话为只读画布的临时会话，历史摘要本地独立演化，会话笔记与来源会话共享。ui_present在侧边栏说明进展，不手动分段或指定画布对象；用路径和引用说明位置，不声称已高亮。'
     :'\n独立的读取可并发调用；纯工具调用由界面显示状态，无需逐次补说明；用 ui_focus 高亮画布对象。')}]});
   const pinnedNotes=notebook?.pinnedNotes??workspace.pinnedNotes;
   const pinnedHash=digest(pinnedNotes);
@@ -262,10 +281,32 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
       recordIds:memory.messages.map(m=>m.id).filter(id=>shown.has(id)),referenceBindings:bindings,
       instruction:'原始正文中的代指属于该来源；结构化引用已转换为当前会话编号。按此来源的绑定理解原文，不把其他来源的同名代指混用。'}}));
   }
-  for(const e of history.entries){
-    if(!covered(e))append(e);
+  const historyStart = stage.entries.length;
+  for (const e of history.entries) if (!covered(e)) append(e);
+  if (rebuild) summaries?.entries.filter(e => e.category === 'history').forEach(append);
+  if (rebuild && plan.referenceTaskIds.size) {
+    let noticeAt = historyStart;
+    for (let i = historyStart; i < stage.entries.length; i++) {
+      if (isReferenceHistoryEntry(stage.entries[i], plan.referenceTaskIds)) noticeAt = i + 1;
+    }
+    const firstUserMessage = new Map<string, string>();
+    for (const memory of inherited) for (const message of memory.messages) {
+      if (message.role === 'user' && !firstUserMessage.has(message.taskId)) firstUserMessage.set(message.taskId, message.text);
+    }
+    const omittedInheritedTasks = omitted.slice(0, 30).map(taskId => ({
+      taskId, preview: Array.from(firstUserMessage.get(taskId) ?? '').slice(0, 40).join(''),
+      readWith: { tool: 'context_read_task', arguments: { taskId } },
+    }));
+    const notice = entry(referenceNoticeId, 'history', {
+      instruction: noticeAt === historyStart
+        ? '此前继承自来源会话的历史参考任务均已移出当前上下文，未纳入当前会话的版本追踪；如需查阅原始讨论或历史调用，请使用 context_read_task 读取，涉及现状判断或画布修改前请先读取最新内容。'
+        : '以上继承自来源会话的任务片段仅作历史讨论参考，未纳入当前会话的版本追踪；其中工具调用正文已回执化，不代表画布、资料或笔记的当前最新状态。涉及现状判断、精确引用或任何画布修改前，请先使用读取工具核实最新内容。',
+      ...(omitted.length ? { omittedInheritedTasks, omittedInheritedTaskCount: omitted.length } : {}),
+    });
+    notice.lifecycle = 'durable';
+    stage.entries.splice(noticeAt, 0, notice);
+    stage.eventIds.splice(noticeAt, 0, notice.id);
   }
-  if(rebuild)summaries?.entries.filter(e=>e.category==='history').forEach(append);
   stage.residentRoots=[...new Set([...stage.residentRoots,...history.roots.map(s=>s.id)])];
   if(temporaryMode(session)!=='minimal'&&session.mode==='temporary'&&session.temporaryContext?.mode)
     append(entry(`shared-notebook:${session.id}`,'rules',{shared_notebook:SHARED_NOTE_REMINDER}));
@@ -319,7 +360,19 @@ function buildAutomaticContextOnce(state:AppSnapshot,task:Task,tools:ToolDefinit
     if(stage.summaryRegions)stage.summaryRegions.diagnostics.resourceFailure=String((cause.details as {resource?:string})?.resource??cause.code);
   }
   const stableMessageCount=messages.length;
-  const tokens=requestTokens({...state.provider,...task.modelSelection},{messages,tools});
+  const restriction=completed?undefined:webSearchRestriction(state,task);
+  if(restriction)messages.push(restriction);
+  const provider=effectiveModelProvider(state.provider,task.modelSelection);
+  let tokens=requestTokens(provider,{messages,tools});
+  const budget=completed?undefined:taskBudgetHint(task,tokens+provider.maxOutputTokens);
+  if(budget){
+    // Like the web restriction, this belongs after the cacheable prefix. An
+    // advisory must not be the reason a previously fitting request is paused.
+    messages.push({role:'user',content:JSON.stringify({task_budget:budget})});
+    const withHint=requestTokens(provider,{messages,tools});
+    if(withHint<=capacity && withHint+provider.maxOutputTokens<=task.maxTokens-task.usedTokens)tokens=withHint;
+    else messages.pop();
+  }
   delete stage.canvasEvidenceFence;
   const serialized=JSON.stringify({messages,tools});let commonPrefixCharacters=0;const priorText=existing?.lastRequest?.serialized??'';
   while(commonPrefixCharacters<Math.min(priorText.length,serialized.length)&&priorText[commonPrefixCharacters]===serialized[commonPrefixCharacters])commonPrefixCharacters++;

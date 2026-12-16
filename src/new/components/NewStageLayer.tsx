@@ -2,9 +2,9 @@ import { DESIGN_LABELS } from '@/v3/design';
 import { DesignDetails } from './DesignDetails';
 import { canvasDirectories, canvasDirectory, canvasDirectoryEntries } from '@/v3/canvas';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
+import type { DragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { Pencil, Save, X } from 'lucide-react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { buildRenderModel, getCanvasNodeOptions, regionContentOrigin, type RenderBlock, type RenderEdge, type RenderModel } from '@/v3/layout';
 import { GranularSpatialCanvas, type SpatialCameraReport, type SpatialFocusRequest } from './GranularSpatialCanvas';
 import { CanvasOffscreenArrows } from './CanvasOffscreenArrows';
@@ -13,15 +13,18 @@ import { SelectedExternalCapsules, type PositionedExternalCapsule } from './Sele
 import { computeSelectedExternalLinks } from '../selectedExternalLinks';
 import { computeEdgeJumpCards, samplePlanarRouteWorld, type JumpableEdge, type JumpTargetDetails } from '../edgeJumpArrows';
 import { GranularityPanel } from './GranularityPanel';
-import { buildGranularityIndex, computeSelectedClosure, createGranularity, crossAggregationState, isNeighborsEligibleFocus, openPlanarAncestors, relationSettings, revealPlanarObjects,
+import { buildGranularityIndex, computeSelectedClosure, createGranularity, crossAggregationState, isNeighborsEligibleFocus, openPlanarAncestors, projectedEdgeEndpoints, relationSettings, revealPlanarObjects,
   setAllGroups, setAllRelations, updateGroup, updateRelation, type CanvasGranularity, type GranularityIndex, type ObservationScope, type RelationSettings } from '../canvasGranularity';
 import { canvasDisplayCommand } from '../canvasDisplayCommands';
 import { useCameraTransition } from '../useCameraTransition';
+import { useCanvasViewTransition } from '../useCanvasViewTransition';
+import { useLayeredPreview } from '../useLayeredPreview';
+import { READING_RATIO } from '../viewTransfer';
 import { clamp, computeOffscreenArrows, framePlanarRects, interpolatePlanarView, isPlanarRectsComfortable, pointInRect, safeViewportRect, selectReadablePlanarCluster, transferToPlanarView, type CanvasViewKind, type TransferFrame, type ViewportSnapshot } from '../canvasFraming';
 import type { SpatialCamera } from '../spatialProjection';
 import { CONNECTION_SIDES, distanceToRoute, facingSide, makeEdgeRoute, nearestPort, placeEdgeLabel, pointOnRoute, portPoint, routeBounds, sideVector, type EdgeLabel } from '@/v3/edgeGeometry';
 import { RectangleIndex } from '@/v3/rectangleIndex';
-import type { CanvasRecord, ConnectionSide, GraphState, Point, Rect } from '@/v3/types';
+import type { CanvasRecord, ConnectionSide, GraphState, Point } from '@/v3/types';
 import type { CreateEdgeInput, EdgePatch } from '@/v3/storage';
 import { nodeGeometry } from '@/v3/nodeGeometry';
 import { previewBlockMove } from '@/v3/regionLayout';
@@ -37,19 +40,20 @@ import { useCanvasBackground } from '../backgrounds/CanvasBackground';
 import { loadCanvasViewport, saveCanvasViewport, flushCanvasViewport, type CanvasViewport } from '../canvasViewportStore';
 import { CanvasDetailPanel, type CanvasDetail } from './CanvasDetailPanel';
 import { NodeDependencyLinks } from './NodeDependencyLinks';
-import { CanvasEditingProvider, CanvasTextField, useCanvasEditing, type EditOccupancyCallback, type TextTarget } from './CanvasTextField';
-import { CanvasTextPreview } from './CanvasTextPreview';
-import { canvasTextMetrics } from '../canvasTextPresentation';
+import { CanvasEditingProvider, useCanvasEditing, type EditOccupancyCallback, type TextTarget } from './CanvasTextField';
+import { PlanarEdge, PlanarEdgeHit, PlanarNodeCard, type PlanarObjectActions } from './PlanarCanvasObjects';
 import { GraphContextMenu, type GraphMenuItem } from './GraphContextMenu';
 import type { CanvasFocusRequest, GraphActionRequest } from '../graphActions';
 import { useEdgeRouting } from '../useEdgeRouting';
 import { routeNeighborsPlanarEdges } from '../neighborsEdgeRouting';
 import { layoutPlanarNeighbors } from '../planarNeighborsLayout';
 import { canvasViewportBounds, indexCanvasObjects } from '../canvasVisibility';
+import { planarBufferStatus, planarCullMargin, zoomPlanarAt } from '../planarViewportBuffer';
 import { useCanvasOcclusions } from '../useCanvasOcclusions';
 import { usePlaybackStore } from '@/ai/presentationClient';
 import { useAiStore } from '@/ai/client';
 import { connectionLevel, nodeConnectionCounts } from '@/v3/nodeConnections';
+import { visibleCanvasEdges } from '@/v3/hierarchyIndex';
 import { CanvasReviewOverlay } from './CanvasReviewOverlay';
 import { canvasInteractionBlocked, useCanvasForeground } from '../canvasInteractionScope';
 import { resolvePresentationTargets } from '../presentationTargets';
@@ -61,6 +65,7 @@ import { GraphNameLabel } from './GraphPathLabel';
 interface Props {
   state: GraphState;
   canvas: CanvasRecord;
+  draftPreviewActive?: boolean;
   graphRevision: number;
   onAddDocument: (id: string, world?: Point) => void;
   onMoveBlock: (id: string, parentId: string, point: Point) => Promise<{ ok: boolean; graphRevision: number } | null>;
@@ -132,7 +137,7 @@ function planarCameraAnchor(model: RenderModel, index: GranularityIndex, id: str
   if (ends.length === 2) return { x: (ends[0].x + ends[1].x) / 2, y: (ends[0].y + ends[1].y) / 2 };
 }
 
-export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onMoveBlock, onCreateEdge, onReconnectEdge, onUpdateEdge, onEditText, onEditOccupancy, onSelectionChange, onCreateTemporary, aiTargetRefs = [], playingPresentation, aiTaskId, composerBottomInset = 210, aiDrawerWidth = 0, onSaveCanvas, onAction, onOrganize, onPlacementOccupancy, focusRequest }: Props) {
+export function NewStageLayer({ state, canvas, draftPreviewActive, graphRevision, onAddDocument, onMoveBlock, onCreateEdge, onReconnectEdge, onUpdateEdge, onEditText, onEditOccupancy, onSelectionChange, onCreateTemporary, aiTargetRefs = [], playingPresentation, aiTaskId, composerBottomInset = 210, aiDrawerWidth = 0, onSaveCanvas, onAction, onOrganize, onPlacementOccupancy, focusRequest }: Props) {
   const activeSessionId = useAiStore(s => s.activeSessionByCanvas[canvas.canvasId]);
   const storedPlayback = usePlaybackStore(s => s.byCanvas[canvas.canvasId]);
   const playbackAvailable = useAiStore(s => playingPresentation && !canvas.isDraft && !!storedPlayback?.taskId && !!activeSessionId &&
@@ -151,8 +156,10 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const paintId = useId().replace(/:/g, '');
   const lightGrid = useCanvasBackground().settings.canvasBackgroundId === 'white-grid';
   const edgeAccents = lightGrid ? lightEdgeAccents : darkEdgeAccents;
-  const groupAccent = (id: string) => graphNameAppearance(state, id, undefined, lightGrid).accent;
-  const connections = useMemo(() => nodeConnectionCounts(state.edges), [state.edges]);
+  const groupAccent = (id: string) => graphNameAppearance(state, id, undefined, lightGrid, canvas).accent;
+  const visibleEdges = useMemo(() => visibleCanvasEdges(state, canvas), [state, canvas]);
+  const visibleEdgesById = useMemo(() => new Map(visibleEdges.map(edge => [edge.edgeId, edge])), [visibleEdges]);
+  const connections = useMemo(() => nodeConnectionCounts(visibleEdges), [visibleEdges]);
   const accentLevel = (id?: string) => id && state.nodes[id] ? connectionLevel(connections.get(id) ?? 0) : 'neutral';
   const natural = useMemo(() => buildRenderModel(state, canvas, { zoom: 1, ignoreCollapse: true, skipEdges: true }), [state, canvas]);
   const visitKey = JSON.stringify([canvas.canvasId, activeSessionId, playingPresentation, aiTaskId, partId,
@@ -163,12 +170,8 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const initialView = () => ({ x: insets.left + 48 - natural.bounds.x, y: 80 - natural.bounds.y, zoom: 1 });
   const viewport = useRef<HTMLDivElement>(null);
   const [activeView, setActiveView] = useState<CanvasViewKind>('2d');
+  const viewTransition = useCanvasViewTransition(viewport, canvas.canvasId, activeView);
   const focusAfterSwitch=useRef(false);
-  useLayoutEffect(()=>{
-    if(!focusAfterSwitch.current)return;
-    focusAfterSwitch.current=false;
-    (viewport.current?.querySelector<SVGSVGElement>('[data-granular-view]')??viewport.current)?.focus({preventScroll:true});
-  },[activeView]);
   const spatial = activeView !== '2d';
   const spatialRef = useRef(spatial); spatialRef.current = spatial;
   const [spatialFocus, setSpatialFocus] = useState<SpatialFocusRequest | null>(null);
@@ -219,12 +222,18 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const [granularityPanel, setGranularityPanel] = useState<string | null>(null);
   const [view, setView] = useState<View>(() => loadCanvasViewport(canvas.canvasId, initialView()));
   const viewRef = useRef(view);
-  const panCommitViewRef = useRef(view);
-  panCommitViewRef.current = view;
+  const committedViewRef = useRef({ view, size: { width: 1400, height: 900 } });
+  const pendingCullRef = useRef<View>();
   const worldElRef = useRef<HTMLDivElement>(null);
-  const panDomFrame = useRef<number | null>(null);
+  const popupElRef = useRef<HTMLElement>(null);
+  const popupAnchorRef = useRef<Point>();
+  const reviewViewSync = useRef<(view: View) => void>();
+  const directFrame = useRef<number>();
+  const pendingViewRef = useRef<View>();
+  const wheelSettle = useRef<number>();
+  const wheelMotionRef = useRef(false);
+  const [wheelMotion, setWheelMotion] = useState(false);
   const { animate: animatePan, cancel: cancelPan } = useCameraTransition();
-  const viewFrame = useRef<number | null>(null);
   const viewportCanvasId = useRef(canvas.canvasId);
   const [gesture, setGesture] = useState<Gesture | null>(null);
   const gestureRef = useRef<Gesture | null>(null);
@@ -327,8 +336,8 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const revisiting = !!partId && (playback?.cursor === 0 || autoFocusHandled || pendingAutoFocus.current.has(partId));
   const aiSelection = useAiCanvasSelection(visitKey, revisiting, aiTargetRefs);
   const aiTargets = aiSelection.targets;
-  const revealedEdgeIds = useMemo(() => new Set(state.edges.filter(edge =>
-    selectedIds.has(edge.edgeId) || aiTargets.has(edge.edgeId)).map(edge => edge.edgeId)), [state.edges, selectedIds, aiTargets]);
+  const revealedEdgeIds = useMemo(() => new Set(visibleEdges.filter(edge =>
+    selectedIds.has(edge.edgeId) || aiTargets.has(edge.edgeId)).map(edge => edge.edgeId)), [visibleEdges, selectedIds, aiTargets]);
   useEffect(() => {
     if (!aiSelection.active) setAiOriginSnapshot(null);
   }, [aiSelection.active]);
@@ -348,80 +357,101 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const selectionKey = JSON.stringify(multiMode ? [...multiIds].sort() : selected ? [selected.id] : []);
   useEffect(() => { selectionCallback.current?.(JSON.parse(selectionKey) as string[]); }, [canvas.canvasId, selectionKey]);
 
-  const updateView = useCallback((update: (old: View) => View, coalesce = false) => {
-    cancelPan();
-    if (panDomFrame.current !== null) { cancelAnimationFrame(panDomFrame.current); panDomFrame.current = null; }
-    const next = update(viewRef.current);
+  const applyPlanarTransform = useCallback((next: View) => {
     viewRef.current = next;
-    if (coalesce) {
-      if (viewFrame.current === null) viewFrame.current = requestAnimationFrame(() => { viewFrame.current = null; setView(viewRef.current); saveCanvasViewport(viewportCanvasId.current, viewRef.current); });
-    } else {
-      if (viewFrame.current !== null) cancelAnimationFrame(viewFrame.current); viewFrame.current = null;
-      setView(next); saveCanvasViewport(viewportCanvasId.current, next);
+    const world = worldElRef.current;
+    if (!world) return;
+    world.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${next.zoom})`;
+    world.style.setProperty('--neighbor-ring', 1.4 / next.zoom + 'px');
+    world.style.setProperty('--planar-hit-width', String(14 / next.zoom));
+    world.style.setProperty('--planar-port-size', 12 / next.zoom + 'px');
+    world.toggleAttribute('data-single-line-titles', next.zoom < .55);
+    if (viewport.current) {
+      viewport.current.dataset.panX = String(next.x);
+      viewport.current.dataset.panY = String(next.y);
+      viewport.current.dataset.canvasZoom = String(next.zoom);
     }
-  }, [cancelPan]);
-  const flushPanView = useCallback(() => {
-    if (panDomFrame.current !== null) { cancelAnimationFrame(panDomFrame.current); panDomFrame.current = null; }
-    const latest = viewRef.current;
-    const committed = panCommitViewRef.current;
-    if (latest.x !== committed.x || latest.y !== committed.y || latest.zoom !== committed.zoom) {
-      setView(latest);
-      saveCanvasViewport(viewportCanvasId.current, latest);
-    }
+    const anchor = popupAnchorRef.current, panel = popupElRef.current;
+    if (anchor && panel) panel.style.transform = `translate3d(${next.x + anchor.x * next.zoom}px, ${next.y + anchor.y * next.zoom}px, 0)`;
+    reviewViewSync.current?.(next);
   }, []);
-  const panViewDirect = useCallback((next: View, hasFloatingPopup: boolean) => {
+  const takePendingView = useCallback(() => {
+    if (directFrame.current !== undefined) cancelAnimationFrame(directFrame.current);
+    directFrame.current = undefined;
+    const next = pendingViewRef.current ?? viewRef.current;
+    pendingViewRef.current = undefined;
+    return next;
+  }, []);
+  const stopDirectMotion = useCallback(() => {
+    window.clearTimeout(wheelSettle.current);
+    wheelSettle.current = undefined;
+    wheelMotionRef.current = false;
+    pendingCullRef.current = undefined;
+    setWheelMotion(false);
+    const next = takePendingView();
+    applyPlanarTransform(next);
+    saveCanvasViewport(viewportCanvasId.current, next);
+    return next;
+  }, [applyPlanarTransform, takePendingView]);
+  const flushPanView = useCallback(() => { setView(stopDirectMotion()); }, [stopDirectMotion]);
+  const updateView = useCallback((update: (old: View) => View) => {
     cancelPan();
-    viewRef.current = next;
-    if (hasFloatingPopup) {
-      if (viewFrame.current === null) viewFrame.current = requestAnimationFrame(() => { viewFrame.current = null; setView(viewRef.current); saveCanvasViewport(viewportCanvasId.current, viewRef.current); });
-      return;
-    }
-    if (panDomFrame.current === null) {
-      panDomFrame.current = requestAnimationFrame(() => {
-        panDomFrame.current = null;
-        const v = viewRef.current;
-        if (worldElRef.current) worldElRef.current.style.transform = `translate3d(${v.x}px, ${v.y}px, 0) scale(${v.zoom})`;
-        if (viewport.current) {
-          viewport.current.dataset.panX = String(v.x);
-          viewport.current.dataset.panY = String(v.y);
-        }
-        // Only commit a React re-cull when panning approaches the 340px viewport buffer;
-        // ordinary pans stay completely on the compositor with zero React/DOM work.
-        const committed = panCommitViewRef.current;
-        if (Math.hypot(v.x - committed.x, v.y - committed.y) >= 220) {
-          setView(v);
-        }
-      });
-    }
-  }, [cancelPan]);
-  useEffect(() => () => {
-    if (viewFrame.current !== null) cancelAnimationFrame(viewFrame.current);
-    if (panDomFrame.current !== null) cancelAnimationFrame(panDomFrame.current);
-  }, []);
+    const next = update(stopDirectMotion());
+    applyPlanarTransform(next);
+    setView(next);
+    saveCanvasViewport(viewportCanvasId.current, next);
+  }, [applyPlanarTransform, cancelPan, stopDirectMotion]);
+  const pushViewDirect = useCallback((next: View) => {
+    cancelPan();
+    pendingViewRef.current = next;
+    if (directFrame.current !== undefined) return;
+    directFrame.current = requestAnimationFrame(() => {
+      directFrame.current = undefined;
+      const live = takePendingView();
+      const committed = committedViewRef.current;
+      const buffer = planarBufferStatus(canvasViewportBounds(committed.view, committed.size), planarCullMargin(committed.view.zoom),
+        canvasViewportBounds(live, committed.size), live.zoom, committed.view.zoom);
+      applyPlanarTransform(live);
+      if (buffer === 'outside') flushSync(() => setView(live));
+      else if (buffer === 'near' && !pendingCullRef.current) {
+        pendingCullRef.current = live;
+        setView(live);
+      }
+    });
+  }, [applyPlanarTransform, cancelPan, takePendingView]);
   useLayoutEffect(() => {
-    if (viewFrame.current !== null) cancelAnimationFrame(viewFrame.current); viewFrame.current = null;
-    if (panDomFrame.current !== null) cancelAnimationFrame(panDomFrame.current); panDomFrame.current = null;
-    cancelPan();
     viewportCanvasId.current = canvas.canvasId;
     const next = loadCanvasViewport(canvas.canvasId, initialView());
-    viewRef.current = next; setView(next);
-  }, [canvas.canvasId]);
-  useEffect(() => {
-    const canvasId = canvas.canvasId;
-    const flush = () => flushCanvasViewport(canvasId);
-    window.addEventListener('pagehide', flush);
-    return () => { window.removeEventListener('pagehide', flush); flush(); };
-  }, [canvas.canvasId]);
-  const zoomAt = useCallback((screen: Point, factor: number, coalesce = false) => {
-    clearEnd();
-    if (viewRef.current.zoom * factor < .65) setRevealed(old => old.size ? new Set() : old);
-    updateView((old) => {
-      const zoom = Math.max(0.12, Math.min(3, old.zoom * factor));
-      if (zoom === old.zoom) return old;
-      return { x: screen.x - (screen.x - old.x) * zoom / old.zoom,
-        y: screen.y - (screen.y - old.y) * zoom / old.zoom, zoom };
-    }, coalesce);
-  }, [updateView]);
+    viewRef.current = next;
+    setView(next);
+    const flush = () => {
+      window.clearTimeout(wheelSettle.current);
+      wheelSettle.current = undefined;
+      wheelMotionRef.current = false;
+      pendingCullRef.current = undefined;
+      saveCanvasViewport(canvas.canvasId, takePendingView());
+      flushCanvasViewport(canvas.canvasId);
+    };
+    const onPageHide = () => { const latest = stopDirectMotion(); setView(latest); flushCanvasViewport(canvas.canvasId); };
+    window.addEventListener('pagehide', onPageHide);
+    return () => { window.removeEventListener('pagehide', onPageHide); cancelPan(); flush(); };
+  }, [canvas.canvasId, cancelPan, stopDirectMotion, takePendingView]);
+  useLayoutEffect(() => { setWheelMotion(false); }, [canvas.canvasId]);
+  const zoomAt = useCallback((screen: Point, factor: number, direct = false) => {
+    const old = pendingViewRef.current ?? viewRef.current;
+    const next = zoomPlanarAt(old, screen, factor);
+    if (next === old) return;
+    if (!direct || !wheelMotionRef.current) clearEnd();
+    if (next.zoom < .65 && (!wheelMotionRef.current || old.zoom >= .65)) setRevealed(old => old.size ? new Set() : old);
+    if (!direct) { updateView(() => next); return; }
+    if (!wheelMotionRef.current) {
+      wheelMotionRef.current = true;
+      flushSync(() => setWheelMotion(true));
+    }
+    pushViewDirect(next);
+    window.clearTimeout(wheelSettle.current);
+    wheelSettle.current = window.setTimeout(flushPanView, 120);
+  }, [flushPanView, pushViewDirect, updateView]);
   const stopHold = () => { if (holdTimer.current) clearTimeout(holdTimer.current); holdTimer.current = null; };
   const updateGesture = (next: Gesture | null, coalesce = false) => {
     const endingPan = next === null && gestureRef.current?.type === 'pan';
@@ -450,7 +480,8 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     duration?: number,
     easing?: 'smoothstep' | 'easeOut',
   ) => {
-    const start = viewRef.current;
+    const start = stopDirectMotion();
+    setView(start);
     const zoomRatio = target.zoom / Math.max(0.001, start.zoom);
     if (!animated || (Math.hypot(target.x - start.x, target.y - start.y) < 1 && Math.abs(zoomRatio - 1) < 0.005)) {
       updateView(() => target);
@@ -460,12 +491,12 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     const pivot = { x: safeArea.x + safeArea.width / 2, y: safeArea.y + safeArea.height / 2 };
     animatePan(t => {
       const next = interpolatePlanarView(start, target, t, pivot);
-      viewRef.current = next;
+      applyPlanarTransform(next);
       setView(next);
       saveCanvasViewport(viewportCanvasId.current, next);
       if (t >= 1) onSettled?.(next);
     }, duration, easing);
-  }, [animatePan, safeArea.x, safeArea.y, safeArea.width, safeArea.height, updateView]);
+  }, [animatePan, safeArea.x, safeArea.y, safeArea.width, safeArea.height, applyPlanarTransform, stopDirectMotion, updateView]);
 
   const regionSummaries = useMemo(() => {
     const summaries = new Map<string, { nodeCount: number; regionCount: number }>();
@@ -577,17 +608,33 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const neighborAnchor = useMemo(() => neighborhoodFocusId ? new Set([neighborhoodFocusId]) : emptySelection, [neighborhoodFocusId]);
   const scope: ObservationScope = neighborsOpen ? 'neighbors' : selectedScope ? 'selected' : 'all';
   const scopeSelection = neighborsOpen ? neighborAnchor : selectedScope ? filterAnchors : emptySelection;
+  // A presentation and the user have independent selections. A view change
+  // keeps following the current explanation until the user takes the camera.
+  const followingAI = !!playback && playback.cameraFollow !== false && aiSelection.active;
+  const transferIds = useMemo(() => {
+    if (activeNeighbor) return [activeNeighbor];
+    if (followingAI) return [...aiTargets];
+    if (multiMode && multiIds.size) return [...multiIds];
+    if (selectedRelationId) return [selectedRelationId];
+    if (selected) return [selected.id];
+    return [...(aiTargets.size ? aiTargets : scopeSelection)];
+  }, [activeNeighbor, followingAI, aiTargets, multiMode, multiIds, selectedRelationId, selected, scopeSelection]);
   const subsetSelection = selectedScope && neighborsOpen ? filterAnchors : undefined;
+  const readingBeforeGlobe = useRef<TransferFrame>();
+  useLayoutEffect(() => { readingBeforeGlobe.current = undefined; }, [scope, selectionKey, visitKey, granularity]);
   const [neighborsExpandedAll, setNeighborsExpandedAll] = useState(false);
   const [planarJumpOrigin, setPlanarJumpOrigin] = useState<View>();
   const viewTransitionToken = useRef(0);
   useEffect(() => { setPlanarJumpOrigin(undefined); }, [activeView, scope, selectedScope, canvas.canvasId]);
   useEffect(() => { setNeighborsExpandedAll(false); }, [activeNeighbor, canvas.canvasId]);
   const neighborLimit = neighborsOpen && !neighborsExpandedAll ? 60 : undefined;
+  const preparedDeck = useLayeredPreview(activeView !== 'layered' && !hasAnyScope && !gesture && previewState === state,
+    natural, semanticIndex, canvas.canvasName, granularity, edgeVisibility);
+  const deck = activeView === 'layered' && !hasAnyScope && previewState === state ? preparedDeck : undefined;
   const projectedScene = useMemo(() => activeView === '2d'
     ? projectPlanarGranularity(semanticIndex, granularity, scopeSelection, scope, edgeVisibility, { neighborLimit, subsetSelection })
-    : projectSpatialGranularity(semanticIndex, granularity, scopeSelection, scope, edgeVisibility, activeView, { neighborLimit, subsetSelection }),
-    [activeView, semanticIndex, granularity, scopeSelection, scope, edgeVisibility, neighborLimit, subsetSelection]);
+    : deck?.scene ?? projectSpatialGranularity(semanticIndex, granularity, scopeSelection, scope, edgeVisibility, activeView, { neighborLimit, subsetSelection }),
+    [activeView, deck, semanticIndex, granularity, scopeSelection, scope, edgeVisibility, neighborLimit, subsetSelection]);
   const semanticScene = projectedScene;
   const spatialRelations = useMemo(() => spatial ? visibleRelationIndex(semanticIndex, semanticScene) : semanticIndex,
     [spatial, semanticIndex, semanticScene]);
@@ -938,40 +985,30 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     return ids;
   }, [spatial, semanticIndex, selectedIds, selectedRelationId]);
   const panning2d = !spatial && gesture?.type === 'pan';
+  // Defer text measurements and full edge routing until the cards are open.
+  const motion2d = !spatial && (panning2d || wheelMotion || viewTransition.revealingPlanar);
+  const openingOverview = viewTransition.revealingPlanar && view.zoom < .25;
   const viewportRect = useMemo(() => canvasViewportBounds(view, viewportSize), [view, viewportSize]);
   const screenOcclusions = useCanvasOcclusions(semanticScene.relations.length > 0 || scope !== 'all', insets.left, insets.right);
-  const lastRelationViewportRef = useRef<Rect | null>(null);
-  const relationViewport = useMemo(() => {
-    if (panning2d && lastRelationViewportRef.current) return lastRelationViewportRef.current;
-    const next = {
-      x: viewportRect.x + insets.left / view.zoom, y: viewportRect.y,
-      width: Math.max(0, viewportSize.width - insets.left - insets.right) / view.zoom, height: viewportRect.height,
-    };
-    lastRelationViewportRef.current = next;
-    return next;
-  }, [panning2d, viewportRect, insets.left, insets.right, viewportSize.width, view.zoom]);
-  const lastRelationOcclusionsRef = useRef<Rect[] | null>(null);
-  const relationOcclusions = useMemo(() => {
-    if (panning2d && lastRelationOcclusionsRef.current) return lastRelationOcclusionsRef.current;
-    const next = screenOcclusions.map(r => ({
-      x: (r.x - view.x) / view.zoom, y: (r.y - view.y) / view.zoom, width: r.width / view.zoom, height: r.height / view.zoom,
-    }));
-    lastRelationOcclusionsRef.current = next;
-    return next;
-  }, [panning2d, screenOcclusions, view]);
+  const relationViewport = useMemo(() => ({
+    x: viewportRect.x + insets.left / view.zoom, y: viewportRect.y,
+    width: Math.max(0, viewportSize.width - insets.left - insets.right) / view.zoom, height: viewportRect.height,
+  }), [viewportRect, insets.left, insets.right, viewportSize.width, view.zoom]);
+  const relationOcclusions = useMemo(() => screenOcclusions.map(r => ({
+    x: (r.x - view.x) / view.zoom, y: (r.y - view.y) / view.zoom, width: r.width / view.zoom, height: r.height / view.zoom,
+  })), [screenOcclusions, view]);
   const expandedEdgeIds = useMemo(() => [
     ...revealedEdgeIds,
     ...baseModel.edges.filter(e =>
       semanticScene.collapsedGroupIds.has(e.sourceBlockId ?? '') || semanticScene.collapsedGroupIds.has(e.targetBlockId ?? '')).map(e => e.edge.edgeId),
-    ...(hover?.kind === 'edge' ? [hover.id] : []),
     ...(popup?.kind === 'edge' ? [popup.id] : []),
     ...(gesture?.type === 'link' && gesture.edgeId ? [gesture.edgeId] : []),
-  ], [baseModel.edges, semanticScene.collapsedGroupIds, revealedEdgeIds, hover?.kind === 'edge' ? hover.id : null,
+  ], [baseModel.edges, semanticScene.collapsedGroupIds, revealedEdgeIds,
     popup?.kind === 'edge' ? popup.id : null, gesture?.type === 'link' ? gesture.edgeId : null]);
   const routeOptions = useMemo(() => ({ viewport: viewportRect, labels: true, expandedEdgeIds }),
     [viewportRect, expandedEdgeIds]);
   const neighborsMode = neighborsOpen;
-  const routed = useEdgeRouting(baseModel, routeOptions, Boolean(gesture && gesture.type !== 'pan'), canvas.canvasId, !spatial && !neighborsMode, panning2d);
+  const routed = useEdgeRouting(baseModel, routeOptions, Boolean(gesture && gesture.type !== 'pan'), canvas.canvasId, !spatial && !neighborsMode, motion2d);
   // In 2D neighbors mode only 1-hop edges exist; route & place their labels once per graph/selection
   // change instead of rerouting from scratch on every pan/zoom pixel.
   const neighborsEdges = useMemo(
@@ -1042,7 +1079,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   }, [selectedIds, hover?.id, draggedId, snapId, editing.session?.target.id]);
   const prevMountedBlocks = useRef<RenderBlock[]>([]);
   const prevMountedEdges = useRef<RenderEdge[]>([]);
-  const cullMargin = Math.min(600, Math.round(340 / Math.max(0.25, view.zoom)));
+  const cullMargin = planarCullMargin(view.zoom);
   const mounted = {
     blocks: useMemo(() => {
       const next = blockIndex?.(viewportRect, cullMargin, retained) ?? [];
@@ -1218,7 +1255,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
 
   const revealTargetsIfNeeded = useCallback((refs: readonly string[]) => {
     const ids = refs.flatMap(id => {
-      const edge = state.edges.find(e => e.edgeId === id);
+      const edge = visibleEdgesById.get(id);
       return edge ? [edge.sourceNodeId, edge.targetNodeId] : [id];
     });
     const needed = new Set<string>();
@@ -1238,7 +1275,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       return true;
     }
     return false;
-  }, [state.edges, natural.membership, natural.parentOf, revealed, semanticScene.collapsedGroupIds, semanticIndex]);
+  }, [visibleEdgesById, natural.membership, natural.parentOf, revealed, semanticScene.collapsedGroupIds, semanticIndex]);
 
   const queueAiCameraMove = useCallback((refs: readonly string[], recordOrigin: boolean, forceMove = false) => {
     if (!refs.length) return;
@@ -1302,10 +1339,11 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     const pt = (aiOriginSnapshot.anchorId ? planarCameraAnchor(baseModel, semanticIndex, aiOriginSnapshot.anchorId) : undefined)
       ?? aiOriginSnapshot.world2d;
     if (!pt) return;
-    const sx = view.x + pt.x * view.zoom, sy = view.y + pt.y * view.zoom;
+    const live = viewRef.current;
+    const sx = live.x + pt.x * live.zoom, sy = live.y + pt.y * live.zoom;
     if (!pointInRect({ x: sx, y: sy }, safeArea, 10)) return;
     if (aiOriginSnapshot.zoomOnly && aiOriginSnapshot.view2d) {
-      const ratio = view.zoom / Math.max(0.001, aiOriginSnapshot.view2d.zoom);
+      const ratio = live.zoom / Math.max(0.001, aiOriginSnapshot.view2d.zoom);
       if (ratio > 1.22 || ratio < 0.82) return;
     }
     setAiOriginSnapshot(null);
@@ -1314,9 +1352,9 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   // Clear symmetric Shift+click / F focus return only if user manually moved far away in 2D.
   useEffect(() => {
     if (spatial || !focusReturn?.focusedView2d) return;
-    const f = focusReturn.focusedView2d;
-    const ratio = view.zoom / Math.max(0.001, f.zoom);
-    const shift = Math.hypot(view.x - f.x, view.y - f.y);
+    const f = focusReturn.focusedView2d, live = viewRef.current;
+    const ratio = live.zoom / Math.max(0.001, f.zoom);
+    const shift = Math.hypot(live.x - f.x, live.y - f.y);
     if (shift > 180 || ratio > 1.38 || ratio < 0.72) setFocusReturn(null);
   }, [spatial, view, focusReturn]);
 
@@ -1396,13 +1434,13 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     return () => { active = false; };
   }, [canvas.canvasId]);
   useEffect(() => {
-    const exists = (id: string) => natural.membership.has(id) || state.edges.some((edge) => edge.edgeId === id && !edge.removed);
+    const exists = (id: string) => natural.membership.has(id) || visibleEdgesById.has(id);
     setNeighborhoodFocusId(old => old && !exists(old) && !semanticIndex.groupIds.has(old) && !semanticIndex.relations.has(old) && !spatialRelations.relations.has(old) ? null : old);
     setSelected((old) => old && !exists(old.id) ? null : old);
     setPopup((old) => old && !exists(old.id) ? null : old);
     setMultiIds((old) => [...old].every(exists) ? old : new Set([...old].filter(exists)));
     setSelectedRelationId(old=>old && !semanticIndex.relations.has(old) && !spatialRelations.relations.has(old) ? null : old);
-  }, [natural, state.edges, semanticIndex, spatialRelations]);
+  }, [natural, visibleEdgesById, semanticIndex, spatialRelations]);
   useEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -1481,11 +1519,11 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       if (!delta) return;
       event.preventDefault(); planarInterruptFinalizeRef.current?.(); stopCameraFollow(canvas.canvasId); updateView((old) => ({ ...old, x: old.x + delta.x, y: old.y + delta.y }));
     };
-    const onBlur = () => { updateGesture(null); clearHover(); dismissPreview(); };
+    const onBlur = () => { flushPanView(); updateGesture(null); clearHover(); dismissPreview(); };
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('keydown', onKey); window.addEventListener('blur', onBlur);
     return () => { window.removeEventListener('wheel', onWheel); window.removeEventListener('keydown', onKey); window.removeEventListener('blur', onBlur); };
-  }, [spatial, zoomAt, updateView, insets.left, insets.right, bottomInset, fitPlanarView]);
+  }, [spatial, zoomAt, updateView, flushPanView, insets.left, insets.right, bottomInset, fitPlanarView]);
   useEffect(() => () => { if (dismissTimer.current) clearTimeout(dismissTimer.current); if (holdTimer.current) clearTimeout(holdTimer.current); }, []);
 
   useEffect(() => {
@@ -1525,14 +1563,31 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     }
     return (model.blocksById.get(id) ?? natural.blocksById.get(id))?.anchor ?? { x: 0, y: 0 };
   };
-  const attachDetail = (kind: Hover['kind'], id: string, screen: Point, transform = view, edgeAnchor?: Point): Point => {
+  const attachDetail = (kind: Hover['kind'], id: string, screen: Point, transform = viewRef.current, edgeAnchor?: Point): Point => {
     const anchor = edgeAnchor ?? detailAnchor(kind, id);
     return { x: (screen.x - transform.x) / transform.zoom - anchor.x, y: (screen.y - transform.y) / transform.zoom - anchor.y };
   };
-  const panelPosition = (item: Hover): Point => {
+  const panelAnchor = (item: Hover): Point => {
     const anchor = item.edgeAnchor ?? detailAnchor(item.kind, item.id);
-    return { x: view.x + (anchor.x + item.position.x) * view.zoom, y: view.y + (anchor.y + item.position.y) * view.zoom };
+    return { x: anchor.x + item.position.x, y: anchor.y + item.position.y };
   };
+  const panelPosition = (item: Hover): Point => {
+    const anchor = panelAnchor(item), live = viewRef.current;
+    return { x: live.x + anchor.x * live.zoom, y: live.y + anchor.y * live.zoom };
+  };
+  useLayoutEffect(() => {
+    if (view !== committedViewRef.current.view) pendingCullRef.current = undefined;
+    committedViewRef.current = { view, size: viewportSize };
+    popupAnchorRef.current = popup ? panelAnchor(popup) : undefined;
+    // A React commit may have started before the compositor advanced.
+    applyPlanarTransform(viewRef.current);
+    // Focus only after applying the real transform. Otherwise focus() lays
+    // out the entire board once at 100% and once more at its actual zoom.
+    if (focusAfterSwitch.current) {
+      focusAfterSwitch.current = false;
+      (viewport.current?.querySelector<SVGSVGElement>('[data-granular-view]') ?? viewport.current)?.focus({ preventScroll: true });
+    }
+  });
   // A route can change while its detail controls are being used. Snapshot the
   // edge anchor when opening; keep fields still as endpoints/direction change.
   const detailGeometryKey = (!selected && !hover && !popup) ? '' : JSON.stringify([...new Map([selected, hover, popup].filter((item): item is Hover => Boolean(item))
@@ -1548,7 +1603,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       const height = Math.min(detailSize.height, Math.max(150, limit - 16));
       const point = panelPosition(item);
       const bounded = { x: Math.max(8, Math.min(viewportSize.width - width - 8, point.x)), y: Math.max(8, Math.min(limit - height - 8, point.y)) };
-      return point.x === bounded.x && point.y === bounded.y ? item : { ...item, position: attachDetail(item.kind, item.id, bounded, view, item.edgeAnchor) };
+      return point.x === bounded.x && point.y === bounded.y ? item : { ...item, position: attachDetail(item.kind, item.id, bounded, viewRef.current, item.edgeAnchor) };
     };
     setSelected(keepReachable); setHover(keepReachable); setPopup(keepReachable);
   }, [detailGeometryKey, bottomInset, viewportSize.width, viewportSize.height, detailSize.width, detailSize.height]);
@@ -1576,7 +1631,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     if (editing.session?.target.id !== id && !await editing.finish()) return;
     if (request !== popupRequest.current || (!pinned && preview !== previewRequest.current)) return;
     const edgeAnchor = kind === 'edge' ? detailAnchor(kind, id) : undefined;
-    setPopup({ kind, id, pinned, edgeAnchor, position: attachDetail(kind, id, detailPosition(kind, id, cursor), view, edgeAnchor) });
+    setPopup({ kind, id, pinned, edgeAnchor, position: attachDetail(kind, id, detailPosition(kind, id, cursor), viewRef.current, edgeAnchor) });
   };
   const showHover = (kind: Hover['kind'], id: string, event: ReactPointerEvent, _block?: RenderBlock) => {
     if (gestureRef.current) return;
@@ -1588,7 +1643,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       const cursor = { x: event.clientX, y: event.clientY };
       if (old?.kind === kind && old.id === id) return old;
       const edgeAnchor = kind === 'edge' ? detailAnchor(kind, id) : undefined;
-      return { kind, id, edgeAnchor, position: attachDetail(kind, id, detailPosition(kind, id, cursor), view, edgeAnchor) };
+      return { kind, id, edgeAnchor, position: attachDetail(kind, id, detailPosition(kind, id, cursor), viewRef.current, edgeAnchor) };
     });
     if (event.altKey) void openDetail(kind, id, { x: event.clientX, y: event.clientY });
     if (kind !== 'edge') clearEnd();
@@ -1646,7 +1701,8 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     setPopup(old => old?.kind === kind && old.id === id ? old : null);
     if (force) { setMultiMode(false); setMultiIds(new Set()); }
     const block = model.blocksById.get(id);
-    const point = cursor ?? pointer.current ?? (block ? { x: view.x + (block.rect.x + block.rect.width / 2) * view.zoom, y: view.y + (block.rect.y + block.rect.height / 2) * view.zoom } : visibleCenter());
+    const live = viewRef.current;
+    const point = cursor ?? pointer.current ?? (block ? { x: live.x + (block.rect.x + block.rect.width / 2) * live.zoom, y: live.y + (block.rect.y + block.rect.height / 2) * live.zoom } : visibleCenter());
     setSelected((old) => old?.kind === kind && old.id === id && !cursor ? old : { kind, id,
       edgeAnchor: kind === 'edge' ? detailAnchor(kind, id) : undefined, position: attachDetail(kind, id, detailPosition(kind, id, point)) });
     return true;
@@ -1787,7 +1843,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     const origin = parent ? regionContentOrigin(parent) : { x: 0, y: 0 };
     const pos = { x: block.anchor.x - origin.x, y: block.anchor.y - origin.y };
     return { type: 'block', kind: block.kind === 'node' ? 'node' : 'record', pointerId, id: block.id,
-      parentId: block.parentId, startClient, startLocal: pos, zoom: view.zoom, offset: { x: 0, y: 0 } };
+      parentId: block.parentId, startClient, startLocal: pos, zoom: viewRef.current.zoom, offset: { x: 0, y: 0 } };
   };
   const blockDown = (event: ReactPointerEvent, block: RenderBlock) => {
     if (event.button !== 0) return;
@@ -1822,7 +1878,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     const candidates = (['source', 'target'] as const).filter((end) => {
       const id = end === 'source' ? rendered.edge.sourceNodeId : rendered.edge.targetNodeId;
       return Boolean(state.nodes[id]) && id === (end === 'source' ? rendered.sourceBlockId : rendered.targetBlockId);
-    }).map((end) => ({ end, distance: Math.hypot(rendered[end].x - point.x, rendered[end].y - point.y) * view.zoom })).sort((a, b) => a.distance - b.distance);
+    }).map((end) => ({ end, distance: Math.hypot(rendered[end].x - point.x, rendered[end].y - point.y) * viewRef.current.zoom })).sort((a, b) => a.distance - b.distance);
     return candidates[0]?.distance < 80 ? candidates[0].end : null;
   };
   const edgeMove = (event: ReactPointerEvent, hit: RenderEdge) => {
@@ -1858,10 +1914,9 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     return best;
   };
   const chooseGroupedEdge = (ids: readonly string[], position: Point, toggle: boolean, details = false) => {
-    const byId = new Map(state.edges.map(edge => [edge.edgeId, edge]));
     const items = ids.flatMap(id => {
-      const edge = byId.get(id);
-      if (!edge || edge.removed) return [];
+      const edge = visibleEdgesById.get(id);
+      if (!edge) return [];
       return [{ key: id, label: <><GraphNameLabel id={edge.sourceNodeId} name={endpointName(edge.sourceNodeId)} />
         {edge.directed ? ' → ' : ' — '}<GraphNameLabel id={edge.targetNodeId} name={endpointName(edge.targetNodeId)} />
         {edge.edgeContent && ` · ${edge.edgeContent.slice(0, 35)}`}</>,
@@ -1900,7 +1955,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     }
     if (current.pointerId !== event.pointerId) return;
     event.preventDefault();
-    if (current.type === 'pan') { panViewDirect({ ...current.startView, x: current.startView.x + event.clientX - current.startClient.x, y: current.startView.y + event.clientY - current.startClient.y }, Boolean(popup)); }
+    if (current.type === 'pan') { pushViewDirect({ ...current.startView, x: current.startView.x + event.clientX - current.startClient.x, y: current.startView.y + event.clientY - current.startClient.y }); }
     else if (current.type === 'block') updateGesture({ ...current, offset: { x: (event.clientX - current.startClient.x) / current.zoom, y: (event.clientY - current.startClient.y) / current.zoom } }, true);
     else if (current.type === 'edgePress') {
       if (Math.hypot(event.clientX - current.startClient.x, event.clientY - current.startClient.y) <= 6) return;
@@ -1912,12 +1967,12 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
         updateGesture({ type: 'link', pointerId: current.pointerId, edgeId: current.edgeId, end: current.end,
           otherId: opposite === 'source' ? rendered.edge.sourceNodeId : rendered.edge.targetNodeId,
           fixed: rendered[opposite], fixedSide: opposite === 'source' ? rendered.sourceSide : rendered.targetSide,
-          point, snap: nearestPort(model.blocks.filter(block => block.kind === 'node'), point, view.zoom,
+          point, snap: nearestPort(model.blocks.filter(block => block.kind === 'node'), point, viewRef.current.zoom,
             opposite === 'source' ? rendered.edge.sourceNodeId : rendered.edge.targetNodeId), directed: rendered.edge.directed, hasLeft: true });
       } else updateGesture({ ...current, cancelled: true });
     } else {
       const point = worldPoint({ x: event.clientX, y: event.clientY });
-      updateGesture({ ...current, point, snap: nearestPort(model.blocks.filter((block) => block.kind === 'node'), point, view.zoom, current.otherId),
+      updateGesture({ ...current, point, snap: nearestPort(model.blocks.filter((block) => block.kind === 'node'), point, viewRef.current.zoom, current.otherId),
         directed: current.directed || (event.buttons & 3) === 3, hasLeft: current.hasLeft || Boolean(event.buttons & 1) }, true);
       if (event.buttons & 2) suppressContextUntil.current = Date.now() + 1000;
     }
@@ -1979,7 +2034,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     } else if (current.type === 'edgePress') {
       if (!current.cancelled) void clickItem('edge', current.edgeId, cursor, event.altKey);
     } else if (current.type === 'link' && current.hasLeft) {
-      const snap = nearestPort(model.blocks.filter((block) => block.kind === 'node'), worldPoint({ x: event.clientX, y: event.clientY }), view.zoom, current.otherId);
+      const snap = nearestPort(model.blocks.filter((block) => block.kind === 'node'), worldPoint({ x: event.clientX, y: event.clientY }), viewRef.current.zoom, current.otherId);
       if (snap) {
         if (current.edgeId && current.end) {
           await commitReconnect(current.edgeId, current.end, snap.id, cursor);
@@ -1998,7 +2053,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
   const navigateTo = async (id: string, forceSelect = false, showDetails = false, clicked = false) => {
     if (id === canvas.canvasId) { if (spatial) setSpatialFocus({ fit: true, animate: true, sequence: ++spatialSequence.current }); else fitPlanarView(true); return; }
     const block = natural.blocksById.get(id);
-    const edge = !block ? state.edges.find(item => item.edgeId === id && !item.removed) : undefined;
+    const edge = !block ? visibleEdgesById.get(id) : undefined;
     const endpoints = edge ? [edge.sourceNodeId, edge.targetNodeId].map(ref => natural.blocksById.get(ref)).filter((item): item is RenderBlock => !!item) : [];
     if (!block && !endpoints.length) return;
     if (!await editing.finish()) return;
@@ -2068,7 +2123,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       if (restoreDuringNeighborhood) return;
       const targets = refs.flatMap(id => {
         const block = natural.blocksById.get(id); if (block) return [block];
-        const edge = state.edges.find(e => e.edgeId === id && !e.removed);
+        const edge = visibleEdgesById.get(id);
         return edge ? [edge.sourceNodeId, edge.targetNodeId].flatMap(ref => natural.blocksById.get(ref) ?? []) : [];
       });
       const ancestors = new Set<string>();
@@ -2177,13 +2232,17 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       { key: 'move', label: '将选中节点移动到…', run: action({ type: 'move', ids: selectedNodes }) });
     if (nodeId && state.nodes[nodeId]?.design) items.push({ key: 'editDesign', label: '编辑设计信息', run: action({ type: 'editDesign', id: nodeId }) });
     if (nodeId) items.push({ key: 'deleteNode', label: '删除节点', danger: true, run: action({ type: 'deleteNode', id: nodeId }) });
-    else if (edgeId) { const membership = state.edges.find(edge => edge.edgeId === edgeId)?.membershipFor;
+    else if (edgeId) { const membership = visibleEdgesById.get(edgeId)?.membershipFor;
       items.push(membership ? { key: 'editDesign', label: '编辑组合成员', run: action({ type: 'editDesign', id: membership }) } : { key: 'deleteEdge', label: '删除边', danger: true, run: action({ type: 'deleteEdge', id: edgeId }) }); }
+    else if (region && state.documents[region.id]?.kind === 'document') items.push(
+      { key: 'detachDocument', label: '移出画布', run: action({ type: 'deleteDocument', id: region.id }) },
+      { key: 'replaceDocument', label: '转为普通子图', run: action({ type: 'replaceDocument', id: region.id }) });
     else if (region && (canvasDirectory(canvas, region.id) || state.documents[region.id]?.kind === 'subgraph')) items.push({ key: 'deleteSubgraph', label: '删除子图…', danger: true, run: action({ type: 'deleteSubgraph', id: region.id }) });
     clearHover(); setMenu({ position: menuPosition, items });
   };
   const prepareScopePin = (nextScope: ObservationScope, preferredAnchor?: string) => {
     viewTransitionToken.current++;
+    viewTransition.interrupt();
     spatialCameraRef.current?.interrupt();
     setSpatialFocus(null);
     planarTransToken.current++;
@@ -2245,9 +2304,10 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     setSelectedScope(false);
   };
   const drop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault(); setDropActive(false);
     const id = event.dataTransfer.getData('application/x-qixue-document');
-    if (id) onAddDocument(id, spatial || neighborsOpen ? undefined : worldPoint({ x: event.clientX, y: event.clientY }));
+    if (!id) return;
+    event.preventDefault(); setDropActive(false);
+    onAddDocument(id, spatial || neighborsOpen ? undefined : worldPoint({ x: event.clientX, y: event.clientY }));
   };
 
   const directoryNames = useMemo(() => {
@@ -2270,12 +2330,12 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       const node = state.nodes[hover.id];
       if (!node) return null;
       const directory = nodeOptions.find(item => item.id === node.nodeId)?.segments.slice(0, -1);
-      return { kind: 'node', id: node.nodeId, title: node.name, content: node.content,
+      return { kind: 'node', id: node.nodeId, title: node.name, content: node.content, canvasId:canvas.canvasId,figure:node.figure,
         meta: node.design && DESIGN_LABELS[node.design.type], pathSegments: directory,
         accent: edgeAccents[connectionLevel(connections.get(node.nodeId) ?? 0)] };
     }
     if (hover.kind === 'edge') {
-      const edge = state.edges.find((item) => item.edgeId === hover.id); if (!edge) return null;
+      const edge = visibleEdgesById.get(hover.id); if (!edge) return null;
       const rendered = model.edges.find((item) => item.edge.edgeId === hover.id);
       return { kind: 'edge', id: edge.edgeId, title: `${endpointName(edge.sourceNodeId)} ${edge.directed ? '→' : '—'} ${endpointName(edge.targetNodeId)}`, content: edge.edgeContent, accent: edgeAccents[accentLevel(rendered?.sourceBlockId ?? edge.sourceNodeId)],
         targetAccent: edgeAccents[accentLevel(rendered?.targetBlockId ?? edge.targetNodeId)], meta: `${rendered?.kind === 'outside' ? '另一端在画布外' : rendered?.kind === 'filtered' ? '另一端在画布内，当前被过滤' : '画布内关系'}\n连接点：自动（由当前布局决定）` };
@@ -2314,24 +2374,36 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     if (neighborhood) return neighborhood.incident.has(id) ? 1 : lightGrid ? .32 : .22;
     // Fade resting cross-subgraph edges in full 2D view so intra-subgraph structure stays primary (#1).
     if (!selectedScope && !neighborsOpen && rendered.scope === 'cross') return lightGrid ? .50 : .40;
-    const dimmed = selectedEdgeId || hover?.kind === 'edge';
-    return dimmed ? (lightGrid ? .7 : .4) : 1;
+    return undefined;
   };
   // Use routed endpoints, including live move/reconnect previews. Shared
   // attachment points get one dot instead of accumulating a brighter halo.
-  const connectionPoints = new Map<string, Map<string, Point & { opacity: number }>>();
+  const connectionPoints = new Map<string, Map<string, Point & { opacity: number; usesRestOpacity: boolean }>>();
   for (const rendered of renderedEdges) {
+    const opacity = edgeOpacity(rendered);
     for (const end of ['source', 'target'] as const) {
       const reconnecting = gesture?.type === 'link' && gesture.edgeId === rendered.edge.edgeId && gesture.end === end;
       const id = reconnecting ? gesture.snap?.id : rendered[`${end}BlockId`];
       if (!id || !state.nodes[id]) continue;
       const point = rendered[end];
-      const points = connectionPoints.get(id) ?? new Map<string, Point & { opacity: number }>();
+      const points = connectionPoints.get(id) ?? new Map();
       const key = `${point.x.toFixed(2)},${point.y.toFixed(2)}`;
-      points.set(key, { ...point, opacity: Math.max(points.get(key)?.opacity ?? 0, edgeOpacity(rendered)) });
+      const old = points.get(key);
+      points.set(key, { ...point, opacity: Math.max(old?.opacity ?? 0, opacity ?? 0),
+        usesRestOpacity: Boolean(old?.usesRestOpacity || opacity === undefined) });
       connectionPoints.set(id, points);
     }
   }
+  const previousConnectionPoints = useRef(connectionPoints);
+  for (const [id, points] of connectionPoints) {
+    const previous = previousConnectionPoints.current.get(id);
+    if (previous?.size !== points.size) continue;
+    if ([...points].every(([key, point]) => {
+      const old = previous.get(key);
+      return old?.x === point.x && old.y === point.y && old.opacity === point.opacity && old.usesRestOpacity === point.usesRestOpacity;
+    })) connectionPoints.set(id, previous);
+  }
+  previousConnectionPoints.current = connectionPoints;
   const details = popup ? [popup] : [];
   const focusCanvas = () => (viewport.current?.querySelector<SVGSVGElement>('[data-granular-view]') ?? viewport.current)?.focus({ preventScroll: true });
   const nameOf = useCallback((id: string) => id === canvas.canvasId ? canvas.canvasName : endpointName(id),
@@ -2459,17 +2531,18 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
 
   const planarExternalCapsules = useMemo<PositionedExternalCapsule[]>(() => {
     if (spatial || !isSelectedScope || !selectedExternalGroups.length || panning2d) return [];
+    const live = viewRef.current;
     const list: PositionedExternalCapsule[] = [];
     for (const group of selectedExternalGroups) {
       const block = baseModel.blocksById.get(group.anchorId);
       if (!block) continue;
-      const sx = view.x + (block.rect.x + block.rect.width) * view.zoom + 6;
-      const sy = view.y + (block.rect.y + block.rect.height / 2) * view.zoom;
+      const sx = live.x + (block.rect.x + block.rect.width) * live.zoom + 6;
+      const sy = live.y + (block.rect.y + block.rect.height / 2) * live.zoom;
       if (!pointInRect({ x: sx, y: sy }, safeArea, 4)) continue;
       list.push({ anchorId: group.anchorId, at: { x: sx, y: sy }, items: group.items });
     }
     return list;
-  }, [spatial, isSelectedScope, selectedExternalGroups, panning2d, baseModel.blocksById, view.x, view.y, view.zoom, safeArea]);
+  }, [spatial, isSelectedScope, selectedExternalGroups, panning2d, baseModel.blocksById, view, safeArea]);
 
   const handleEdgeJump = useCallback((targetId: string) => {
     if (!targetId) return;
@@ -2525,7 +2598,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
           paths.set(owner, targetSubgraphPath);
         }
       }
-      return { targetKind, targetSubgraphPath, accentColor: graphNameAppearance(state, id, targetKind, lightGrid).accent };
+      return { targetKind, targetSubgraphPath, accentColor: graphNameAppearance(state, id, targetKind, lightGrid, canvas).accent };
     };
     const addRoute = (edgeId: string, sourceId: string, targetId: string, worldPoints: Point[], label?: string) => {
       list.push({ edgeId, sourceId, targetId, worldPoints,
@@ -2556,10 +2629,11 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
 
   const planarEdgeJumpCards = useMemo(() => {
     if (!planarJumpWorldRoutes.length || Boolean(gesture)) return [];
+    const live = viewRef.current;
     const isSel = (id: string) => selectedIds.has(id) || selectedRelationId === id;
     const list = planarJumpWorldRoutes.map(item => ({
       ...item,
-      screenPoints: item.worldPoints.map(p => ({ x: view.x + p.x * view.zoom, y: view.y + p.y * view.zoom })),
+      screenPoints: item.worldPoints.map(p => ({ x: live.x + p.x * live.zoom, y: live.y + p.y * live.zoom })),
       isSelectedScope,
       isSelected: isSel,
     }));
@@ -2584,17 +2658,23 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     }
     return list;
   }, [spatial, aiSelection.active, aiTargets, resolvePlanarItems, baseModel, natural, semanticIndex, objectLabel]);
-  const planarOffscreenArrows = useMemo(() => computeOffscreenArrows(planarAiAnchors.map(({ id, name, point }) => ({
-    id, name, screen: { x: view.x + point.x * view.zoom, y: view.y + point.y * view.zoom },
-  })), safeArea), [planarAiAnchors, view, safeArea]);
+  const planarOffscreenArrows = useMemo(() => {
+    const live = viewRef.current;
+    return computeOffscreenArrows(planarAiAnchors.map(({ id, name, point }) => ({
+      id, name, screen: { x: live.x + point.x * live.zoom, y: live.y + point.y * live.zoom },
+    })), safeArea);
+  }, [planarAiAnchors, view, safeArea]);
 
   const switchView = async (next: CanvasViewKind) => {
     const token=++viewTransitionToken.current;
-    spatialCameraRef.current?.interrupt();
+    viewTransition.interrupt();
     if(next===activeView)return;
+    if(spatial)spatialCameraRef.current?.interrupt();
     if(!await editing.finish() || token!==viewTransitionToken.current || viewportCanvasId.current!==canvas.canvasId)return;
+    flushPanView();
     updateGesture(null);clearHover();setPopup(null);setMenu(null);setDropActive(false);
     aiJumpActiveRef.current = false;
+    let frame=spatial ? spatialFrame.current : undefined;
     // Shared stage box matching GranularSpatialCanvas's projection frame (left=insets.left, top=40)
     // so 2D ↔ layered keeps sub-pixel alignment.
     const stageLeft = insets.left, stageTop = 40;
@@ -2602,13 +2682,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     const stageH = Math.max(1, viewportSize.height - stageTop - bottomInset);
     const stageCenter = { x: stageLeft + stageW / 2, y: stageTop + stageH / 2 };
 
-    const activeIds = activeNeighbor ? [activeNeighbor]
-      : multiMode && multiIds.size ? [...multiIds]
-      : selectedRelationId ? [selectedRelationId]
-      : selected?.id ? [selected.id]
-      : aiSelection.active && aiTargets.size ? [...aiTargets]
-      : hasAnyScope ? [...scopeSelection]
-      : [];
+    const activeIds = transferIds;
     const hasSelection = activeIds.length > 0;
     const nextPlanarScene = spatial && next === '2d'
       ? projectPlanarGranularity(semanticIndex, granularity, scopeSelection, scope, edgeVisibility, { neighborLimit, subsetSelection })
@@ -2642,7 +2716,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
       }
       const p = id ? screenPoint(id) : undefined;
       const overviewRatio = current.zoom / Math.max(0.001, neighborsOpen ? planarFitZoomFor(planarFrame) : fullFit2d);
-      incomingFrame.current = {
+      frame = {
         id,
         centerId,
         ids: activeIds.length > 1 ? activeIds : undefined,
@@ -2657,43 +2731,64 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
         fromMode: '2d',
         scope,
       };
-    } else {
-      const frame = spatialFrame.current;
-      incomingFrame.current = frame;
-      if (next === '2d') {
-        const targetIds = frame?.ids?.length ? frame.ids : activeIds.length ? activeIds : frame?.id ? [frame.id] : [];
-        const items = resolvePlanarItems(targetIds, planarFrame);
-        const primaryId = neighborsOpen ? (activeIds[0] ?? frame?.id ?? frame?.centerId)
-          : frame?.fromMode === 'sphere'
-          ? (frame.centerId ?? frame.id ?? targetIds[0])
-          : (frame?.id ?? frame?.centerId ?? targetIds[0]);
-        const primaryAnchor = primaryId ? screenPoint(primaryId) : undefined;
-        const stageRect = { x: stageLeft, y: stageTop, width: stageW, height: stageH };
-        if (neighborsOpen && planarFrame.blocks.length) {
-          // Generous reading scale based on the temporary 2D neighbors layout bounds (#2 / #8).
-          const fitNeighborsZoom = clamp(
-            Math.min((safeArea.width * 0.86) / Math.max(1, planarFrame.bounds.width),
-              (safeArea.height * 0.82) / Math.max(1, planarFrame.bounds.height)),
-            0.42, 1.28,
-          );
-          const ratio = clamp(frame?.overviewRatio ?? 1, 0.82, 1.35);
-          const zoom = clamp(fitNeighborsZoom * ratio, Math.min(0.68, fitNeighborsZoom), 1.32);
-          const boundsCenter = {
-            x: planarFrame.bounds.x + planarFrame.bounds.width / 2,
-            y: planarFrame.bounds.y + planarFrame.bounds.height / 2,
-          };
-          const pt = primaryAnchor
-            ? { x: primaryAnchor.x * 0.55 + boundsCenter.x * 0.45, y: primaryAnchor.y * 0.55 + boundsCenter.y * 0.45 }
-            : boundsCenter;
-          updateView(() => ({
-            zoom,
-            x: safeArea.x + safeArea.width / 2 - pt.x * zoom,
-            y: safeArea.y + safeArea.height / 2 - pt.y * zoom,
-          }));
-        } else {
-          const next2d = transferToPlanarView(items, primaryAnchor, frame, stageRect, fullFit2d, viewRef.current);
-          if (next2d) updateView(() => next2d);
-        }
+    }
+    // The globe caps reading zoom to keep the surrounding chapters visible.
+    // On a quick round trip, don't use that capped scale to shrink the text.
+    const reading = readingBeforeGlobe.current;
+    if (activeView === 'sphere' && reading && !spatialFocus && frame?.allSelectedInView
+        && frame.id === reading.id && activeIds.length === 1 && activeIds[0] === reading.id) {
+      frame = { ...frame, u: reading.u, v: reading.v, overviewRatio: reading.overviewRatio, readingZoom: reading.worldZoom };
+    }
+    const focusId = frame?.id;
+    const explicit = !!focusId && activeIds.includes(focusId);
+    const neighbors = new Set<string>();
+    if (explicit && semanticScene.nodeIds.has(focusId)) {
+      for (const edge of semanticScene.edges) {
+        const [a, b] = projectedEdgeEndpoints(semanticScene, edge);
+        const peer: string | undefined = a === focusId ? b : b === focusId ? a : undefined;
+        if (peer && peer !== focusId && semanticScene.nodeIds.has(peer)) neighbors.add(peer);
+        if (neighbors.size === 2) break;
+      }
+    }
+    const focus = focusId && semanticScene.nodeIds.has(focusId) ? {
+      id: focusId, label: explicit ? nameOf(focusId) : undefined, neighbors: [...neighbors],
+      color: aiTargets.has(focusId) ? edgeAccents.ai : edgeAccents.low, light: lightGrid, area: safeArea,
+    } : undefined;
+    if(!await viewTransition.leave(next,neighborsOpen,spatialCameraRef.current?.setFlatten,focus)
+      || token!==viewTransitionToken.current || viewportCanvasId.current!==canvas.canvasId)return;
+    readingBeforeGlobe.current = next === 'sphere' && scope !== 'neighbors' && explicit && activeIds.length === 1
+      && (frame?.overviewRatio ?? 1) >= READING_RATIO && frame?.allSelectedInView ? frame : undefined;
+    incomingFrame.current = frame;
+    if (spatial && next === '2d') {
+      const targetIds = frame?.ids?.length ? frame.ids : activeIds.length ? activeIds : frame?.id ? [frame.id] : [];
+      const items = resolvePlanarItems(targetIds, planarFrame);
+      const primaryId = frame?.id ?? frame?.centerId ?? targetIds[0];
+      const primaryAnchor = primaryId ? screenPoint(primaryId) : undefined;
+      const stageRect = { x: stageLeft, y: stageTop, width: stageW, height: stageH };
+      if (neighborsOpen && planarFrame.blocks.length) {
+        // Generous reading scale based on the temporary 2D neighbors layout bounds (#2 / #8).
+        const fitNeighborsZoom = clamp(
+          Math.min((safeArea.width * 0.86) / Math.max(1, planarFrame.bounds.width),
+            (safeArea.height * 0.82) / Math.max(1, planarFrame.bounds.height)),
+          0.42, 1.28,
+        );
+        const ratio = clamp(frame?.overviewRatio ?? 1, 0.82, 1.35);
+        const zoom = clamp(fitNeighborsZoom * ratio, Math.min(0.68, fitNeighborsZoom), 1.32);
+        const boundsCenter = {
+          x: planarFrame.bounds.x + planarFrame.bounds.width / 2,
+          y: planarFrame.bounds.y + planarFrame.bounds.height / 2,
+        };
+        const pt = primaryAnchor
+          ? { x: primaryAnchor.x * 0.55 + boundsCenter.x * 0.45, y: primaryAnchor.y * 0.55 + boundsCenter.y * 0.45 }
+          : boundsCenter;
+        updateView(() => ({
+          zoom,
+          x: safeArea.x + safeArea.width / 2 - pt.x * zoom,
+          y: safeArea.y + safeArea.height / 2 - pt.y * zoom,
+        }));
+      } else {
+        const next2d = transferToPlanarView(items, primaryAnchor, frame, stageRect, fullFit2d, viewRef.current, planarFrame.bounds);
+        if (next2d) updateView(() => next2d);
       }
     }
     cancelPan();focusAfterSwitch.current=true;setSpatialFocus(null);setActiveView(next);
@@ -2713,10 +2808,14 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     if(command==='toggle'&&!pair&&!group || command==='locate'&&!target)return;
     if(command==='selected' && !selectedScope && !hasSelectedAnchor ||
       command==='neighbors' && !neighborsOpen && !canNeighbors)return;
-    event.preventDefault();stopCameraFollow(canvas.canvasId);
+    event.preventDefault();
+    if (!['2d','layered','sphere','next','previous'].includes(command)) {
+      viewTransition.interrupt();
+      stopCameraFollow(canvas.canvasId);
+    }
     switch(command){
       case '2d':case 'layered':case 'sphere':void switchView(command);break;
-      case 'next':case 'previous':void switchView(order[(order.indexOf(activeView)+(command==='next'?1:2))%3]);break;
+      case 'next':case 'previous':void switchView(order[(order.indexOf(viewTransition.requestedView())+(command==='next'?1:2))%3]);break;
       case 'selected':toggleSelectedScope();break;
       case 'neighbors':toggleNeighborsOpen();break;
       case 'toggle':if(pair)toggleRelation(pair);else if(group)toggleGroup(group);break;
@@ -2817,9 +2916,30 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     } else void clickBackground(toggle, client, altKey ? canvas.canvasId : undefined);
   };
 
-  return <GraphAppearanceProvider state={state} light={lightGrid}><CanvasEditingProvider value={editing}><div ref={viewport} tabIndex={-1} data-canvas-viewport data-canvas-mode={spatial ? '3d' : '2d'} data-canvas-view={activeView} data-canvas-id={canvas.canvasId} data-canvas-zoom={view.zoom} data-pan-x={view.x} data-pan-y={view.y} data-canvas-bottom-inset={bottomInset}
-    onPointerDownCapture={() => { cancelPan(); planarInterruptFinalizeRef.current?.(); aiJumpActiveRef.current = false; stopCameraFollow(canvas.canvasId); }}
-    onWheelCapture={() => { cancelPan(); planarInterruptFinalizeRef.current?.(); aiJumpActiveRef.current = false; stopCameraFollow(canvas.canvasId); }}
+  const planarDispatch = useRef<PlanarObjectActions>(null!);
+  planarDispatch.current = {
+    blockDown, startEdge, edgeMove, edgeDown, leave: scheduleDismiss, activate: selectByPointer,
+    nodeHover: (event, block) => showHover('node', block.id, event, block),
+  };
+  const planarObjectActions = useMemo<PlanarObjectActions>(() => ({
+    blockDown: (event, block) => planarDispatch.current.blockDown(event, block),
+    nodeHover: (event, block) => planarDispatch.current.nodeHover(event, block),
+    startEdge: (event, block) => planarDispatch.current.startEdge(event, block),
+    edgeMove: (event, edge) => planarDispatch.current.edgeMove(event, edge),
+    edgeDown: (event, edge) => planarDispatch.current.edgeDown(event, edge),
+    leave: () => planarDispatch.current.leave(),
+    activate: (kind, id, ctrl) => planarDispatch.current.activate(kind, id, ctrl),
+  }), []);
+  const isPlanarEdgeSelected = (id: string) => isSelectedScope ? selectedScopeFocusId === id : selectedEdgeId === id || multiIds.has(id);
+
+  return <GraphAppearanceProvider state={state} canvas={canvas} light={lightGrid}><CanvasEditingProvider value={editing}><div ref={viewport} tabIndex={-1} data-canvas-viewport data-canvas-mode={spatial ? '3d' : '2d'} data-canvas-view={activeView} data-canvas-id={canvas.canvasId} data-canvas-zoom={view.zoom} data-pan-x={view.x} data-pan-y={view.y} data-canvas-bottom-inset={bottomInset}
+    onPointerDownCapture={event => {
+      if (event.target instanceof Element && event.target.closest('[data-canvas-view-toggle]')) return;
+      viewTransition.interrupt();
+      if (wheelMotionRef.current || pendingViewRef.current || gestureRef.current?.type === 'pan') flushPanView();
+      cancelPan(); planarInterruptFinalizeRef.current?.(); aiJumpActiveRef.current = false; stopCameraFollow(canvas.canvasId);
+    }}
+    onWheelCapture={() => { viewTransition.interrupt(); cancelPan(); planarInterruptFinalizeRef.current?.(); aiJumpActiveRef.current = false; stopCameraFollow(canvas.canvasId); }}
     data-neighborhood-focus={activeNeighbor ?? undefined} data-canvas-scope={scope} data-selected-scope={selectedScope || undefined} data-neighbors-open={neighborsOpen || undefined} data-selected-id={selectedRelationId ?? selected?.id ?? ''} data-selected-kind={selectedRelationId ? 'relation' : selected?.kind ?? ''} data-selected-mode={multiMode ? 'multi' : selected || selectedRelationId ? 'single' : 'none'} data-selected-count={multiMode ? multiIds.size : selected || selectedRelationId ? 1 : 0}
     data-route-cache-hits={routed.stats?.cacheHits ?? 0} data-rerouted-edges={routed.stats?.rerouted ?? 0} data-route-fallbacks={routed.stats?.fallbacks ?? 0}
     data-route-version={routed.sequence} data-route-validated={routed.stats?.validated ?? 0} data-route-ready={spatial || neighborsMode || Boolean(routed.stats)}
@@ -2830,12 +2950,12 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     onPointerLeave={spatial ? undefined : scheduleDismiss}
     onPointerCancel={spatial ? undefined : () => updateGesture(null)} onLostPointerCapture={spatial ? undefined : () => updateGesture(null)}
     onContextMenu={spatial ? undefined : openContextMenu}
-    onDragOver={(event) => { if (!spatial && event.dataTransfer.types.includes('application/x-qixue-document')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropActive(true); } }}
-    onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropActive(false); }} onDrop={spatial ? undefined : drop}>
-    {activeView !== '2d' ? <GranularSpatialCanvas endpointPaths={endpointPaths} natural={spatialNatural} index={semanticIndex} projectedIndex={spatialRelations} scene={semanticScene} mode={activeView} scope={scope}
+    onDragOver={(event) => { if (event.dataTransfer.types.includes('application/x-qixue-document')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropActive(true); } }}
+    onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropActive(false); }} onDrop={drop}>
+    {activeView !== '2d' ? <GranularSpatialCanvas size={viewportSize} preparedLines={deck?.lines} endpointPaths={endpointPaths} natural={spatialNatural} index={semanticIndex} projectedIndex={spatialRelations} scene={semanticScene} mode={activeView} scope={scope}
       canvasId={canvas.canvasId} canvasName={canvas.canvasName} selectedId={selectedRelationId ?? selected?.id ?? null}
       neighborhoodFocus={activeNeighbor} scopeFocusId={isSelectedScope ? selectedScopeFocusId : activeNeighbor} aiTargets={aiTargets} aiTargetsActive={aiSelection.active} hoveredId={hover?.id} occlusions={screenOcclusions} onExpandRelation={expandRelation}
-      selectedIds={semanticSelection} manualSelectedIds={selectedIds} editorOpen={Boolean(editing.session)}
+      selectedIds={semanticSelection} manualSelectedIds={selectedIds} transferIds={transferIds} editorOpen={Boolean(editing.session)}
       lightGrid={lightGrid} insets={{ left: insets.left, right: insets.right, bottom: bottomInset }}
       initialFrame={incomingFrame.current} onFrame={frame => { spatialFrame.current = frame; }} focusRequest={spatialFocus}
       nameOf={objectLabel} onEdgeJump={handleEdgeJump}
@@ -2847,6 +2967,7 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
         }
       }}
       onUserCameraMove={cam => {
+        readingBeforeGlobe.current = undefined;
         const fr = focusReturnRef.current;
         if (fr?.focusedCamera3d) {
           const prev = fr.focusedCamera3d;
@@ -2901,10 +3022,12 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
         } else {clearHover();dismissPreview();}
       }}
       onLeaveObject={scheduleDismiss} /> : <>
-    <CanvasReviewOverlay canvasId={canvas.canvasId} model={model} liveEdges={previewState.edges} view={view} />
+    <CanvasReviewOverlay canvasId={canvas.canvasId} model={model} liveEdges={previewState.edges} viewRef={viewRef} syncView={reviewViewSync} />
     {dropActive && <div className="absolute inset-3 z-30 pointer-events-none rounded-2xl border-2 border-dashed border-blue-400/70 bg-blue-400/5" />}
-    <div ref={worldElRef} data-canvas-world className="absolute left-0 top-0 pointer-events-none" style={{ transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.zoom})`, transformOrigin: '0 0',
-      '--neighbor-ring': 1.4 / view.zoom + 'px' } as CSSProperties}>
+    <div ref={worldElRef} data-canvas-world data-in-motion={motion2d ? 'true' : undefined}
+      data-overview-reveal={openingOverview || undefined}
+      data-dim-edges={selectedEdgeId || hover?.kind === 'edge' ? lightGrid ? 'light' : 'dark' : undefined}
+      className="absolute left-0 top-0 pointer-events-none" style={{ transformOrigin: '0 0' }}>
       {mounted.blocks.filter(block => block.kind !== 'node').sort((a, b) => a.depth - b.depth).map(block =>
         <CanvasRegion key={block.id} block={block} accent={groupAccent(block.id)} zoom={view.zoom} document={state.documents[block.id]?.kind === 'document'}
           active={isSelectedScope ? (selectedScopeFocusId === block.id || hover?.id === block.id) : (multiMode ? (hover?.id === block.id || hoveredEndpoints.has(block.id)) : (planarAncestors.has(block.id) || hover?.id === block.id || hoveredEndpoints.has(block.id) || !!neighborhood?.neighbors.has(block.id)))}
@@ -2917,134 +3040,51 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
             <marker key={level} id={`${paintId}-arrow-${level}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 L 2 5 z" fill={color} /></marker>)}
         </defs>
         {!isSelectedScope && mounted.blocks.filter((block) => aiTargets.has(block.id)).map((block) => <g key={`ai:${block.id}`} data-ai-highlighted={block.id}><rect x={block.rect.x - 3} y={block.rect.y - 3} width={block.rect.width + 6} height={block.rect.height + 6} rx={12} fill="none" stroke={edgeAccents.ai} strokeWidth={2 / view.zoom} /></g>)}
-        {renderedEdges.map((rendered, index) => {
-          const { edge, kind, source, target, freeEnd } = rendered;
-          const readingLabel = readingLabels.get(edge.edgeId);
-          const label = readingLabel ?? rendered.label, scale = readingLabel ? readingScale : 1;
-          const edgeSelected = isSelectedScope ? selectedScopeFocusId === edge.edgeId : (selectedEdgeId === edge.edgeId || multiIds.has(edge.edgeId));
-          const edgeHovered = (hover?.kind === 'edge' && hover.id === edge.edgeId) || jumpHoveredEdges.has(edge.edgeId);
-          const active = edgeSelected || edgeHovered;
-          const hoverRelated = hoverIncident.has(edge.edgeId);
-          const incident = neighborhood?.incident.has(edge.edgeId);
-          const aiHighlighted = !isSelectedScope && aiTargets.has(edge.edgeId);
-          const dragging = gesture?.type === 'link' && gesture.edgeId === edge.edgeId;
-          const indicator = nearEnd?.edgeId === edge.edgeId ? rendered[nearEnd.end] : null;
-          const arrowLevel = dragging ? 'drag' : aiHighlighted ? 'ai' : active ? 'active' : kind === 'outside' ? 'outside' : accentLevel(rendered.targetBlockId);
-          const sourceColor = edgeAccents[accentLevel(rendered.sourceBlockId)], targetColor = edgeAccents[arrowLevel];
-          const solid = dragging || aiHighlighted || active || kind === 'outside';
-          const gradient = !solid && sourceColor !== targetColor && (source.x !== target.x || source.y !== target.y);
-          const stroke = gradient ? `url(#${paintId}-edge-${index})` : solid ? targetColor : sourceColor;
-          const edgeEntering = Boolean(planarNeighborTrans?.enteringEdgeIds.has(edge.edgeId));
-          const edgeLeaving = Boolean(planarNeighborTrans?.pruning && planarNeighborTrans.leavingEdgeIds.has(edge.edgeId));
-          return <g key={edge.edgeId} data-canvas-interactive data-hover-id={edge.edgeId} data-hover-kind="edge" data-edge-id={edge.edgeId}
-            data-neighbor-focus={activeNeighbor === edge.edgeId || undefined}
-            data-neighbor-entering={edgeEntering || undefined} data-neighbor-leaving={edgeLeaving || undefined}
-            data-selected={edgeSelected} data-preselected={edgeHovered}
-            data-hover-related={hoverRelated || undefined} data-ai-highlighted={aiHighlighted ? edge.edgeId : undefined}
-            data-aggregate-count={rendered.aggregateEdgeIds?.length ?? 1} data-route-fallback={rendered.route.fallback || undefined}
-            data-route-provisional={rendered.route.provisional || undefined}
-            data-edge-scope={rendered.scope} data-edge-kind={kind} data-reading-incident={incident} opacity={edgeOpacity(rendered)}
-            onPointerEnter={(event) => edgeMove(event, rendered)} onPointerMove={(event) => edgeMove(event, rendered)} onPointerLeave={scheduleDismiss}
-            onPointerDown={(event) => edgeDown(event, rendered)}>
-            {gradient && <linearGradient id={`${paintId}-edge-${index}`} gradientUnits="userSpaceOnUse"
-              x1={source.x} y1={source.y} x2={target.x} y2={target.y}>
-              <stop offset="0" stopColor={sourceColor} /><stop offset="1" stopColor={targetColor} />
-            </linearGradient>}
-            <path data-edge-visible data-reconnect-preview={dragging || undefined} data-reconnect-preview-mode={dragging ? gesture.snap ? 'snapped' : 'free' : undefined} d={rendered.route.path} fill="none" stroke={stroke}
-              vectorEffect="non-scaling-stroke"
-              strokeWidth={edgeSelected ? 2.6 : active || aiHighlighted ? 2.2 : (incident || hoverRelated) ? 1.85 : 1.4} strokeDasharray={kind === 'outside' ? '5 5' : undefined} strokeLinecap="round" strokeLinejoin="round"
-              markerEnd={edge.directed ? `url(#${paintId}-arrow-${arrowLevel})` : undefined}
-              style={{ filter: active ? 'drop-shadow(0 0 3px #9bbff560)' : undefined }} />
-            {freeEnd && <circle cx={freeEnd === 'target' ? target.x : source.x} cy={freeEnd === 'target' ? target.y : source.y} r={3 / view.zoom} fill={kind === 'outside' ? '#94a3b8' : '#93c5fd'} />}
-            {indicator && !dragging && <circle data-edge-end-indicator cx={indicator.x} cy={indicator.y} r={7 / view.zoom} fill="#0b1220" stroke="#fbbf24" strokeWidth={2 / view.zoom} />}
-            {dragging && gesture?.type === 'link' && <circle cx={gesture.end === 'source' ? source.x : target.x} cy={gesture.end === 'source' ? source.y : target.y} r={6 / view.zoom} fill="#34d399" />}
-            {label && (incident !== false || active || hoverRelated || aiHighlighted || editing.session?.target.id === edge.edgeId) &&
-              (edge.edgeContent?.trim() || rendered.aggregateEdgeIds || active || hoverRelated) && <g data-edge-label style={{ pointerEvents: 'all', cursor: 'pointer' }}>
-              {Math.hypot(label.anchor.x - label.point.x, label.anchor.y - label.point.y) > Math.max(18, label.rect.height * .8) &&
-                <line x1={label.anchor.x} y1={label.anchor.y} x2={label.point.x} y2={label.point.y} stroke="#7287a5" strokeOpacity=".5" strokeWidth="0.8" />}
-              <rect className="canvas-edge-label-face" x={label.rect.x} y={label.rect.y} width={label.rect.width} height={label.rect.height} rx={6 * scale} fill="#0d1727" stroke={active ? '#9bbff580' : '#9bbff520'} />
-              <foreignObject x={label.rect.x / scale} y={label.rect.y / scale} width={label.rect.width / scale} height={label.rect.height / scale} transform={scale === 1 ? undefined : `scale(${scale})`}>
-                {rendered.aggregateEdgeIds || edge.membershipFor ? <div className="px-2 h-full overflow-hidden text-center text-slate-300"><CanvasTextPreview zoom={view.zoom * scale} textRole="edge" {...canvasTextMetrics('edge', view.zoom * scale)} center>{label.text}</CanvasTextPreview></div> :
-                  <CanvasTextField target={{ kind: 'edge', id: edge.edgeId, field: 'edgeContent' }} value={edge.edgeContent} surface="canvas"
-                    zoom={view.zoom * scale} fontSize={11} wrap maxLines={3}
-                    className="px-2 h-full text-center text-[11px] leading-[22px] text-slate-300" placeholder="关系" onActivate={(ctrl) => selectByPointer('edge', edge.edgeId, ctrl)} />}
-              </foreignObject>
-            </g>}
-          </g>;
+        {renderedEdges.map(rendered => {
+          const { edge, kind } = rendered, id = edge.edgeId;
+          const readingLabel = readingLabels.get(id);
+          const edgeSelected = isPlanarEdgeSelected(id);
+          const edgeHovered = hover?.kind === 'edge' && hover.id === id || jumpHoveredEdges.has(id);
+          const aiHighlighted = !isSelectedScope && aiTargets.has(id);
+          const reconnect = gesture?.type === 'link' && gesture.edgeId === id ? gesture : undefined;
+          const arrowLevel = reconnect ? 'drag' : aiHighlighted ? 'ai' : edgeSelected || edgeHovered ? 'active'
+            : kind === 'outside' ? 'outside' : accentLevel(rendered.targetBlockId);
+          return <PlanarEdge key={id} rendered={rendered} label={readingLabel ?? rendered.label} scale={readingLabel ? readingScale : 1}
+            zoom={view.zoom} motionActive={motion2d} paintId={paintId} arrowLevel={arrowLevel}
+            sourceColor={edgeAccents[accentLevel(rendered.sourceBlockId)]} targetColor={edgeAccents[arrowLevel]} opacity={edgeOpacity(rendered)}
+            edgeSelected={edgeSelected} edgeHovered={edgeHovered} hoverRelated={hoverIncident.has(id)}
+            incident={neighborhood?.incident.has(id)} aiHighlighted={aiHighlighted} editing={editing.session?.target.id === id}
+            focused={activeNeighbor === id} entering={Boolean(planarNeighborTrans?.enteringEdgeIds.has(id))}
+            leaving={Boolean(planarNeighborTrans?.pruning && planarNeighborTrans.leavingEdgeIds.has(id))}
+            indicator={nearEnd?.edgeId === id ? rendered[nearEnd.end] : undefined} reconnectEnd={reconnect?.end}
+            reconnectMode={reconnect ? reconnect.snap ? 'snapped' : 'free' : undefined} actions={planarObjectActions} />;
         })}
-        {/* Hit bands sit above every label, so the line you can see is always
-            the line you can click. A label that covers another relation's path
-            used to make that relation impossible to select in a dense cluster. */}
-        {renderedEdges.map((rendered) => {
-          const { edge } = rendered;
-          const edgeSelected = isSelectedScope ? selectedScopeFocusId === edge.edgeId : (selectedEdgeId === edge.edgeId || multiIds.has(edge.edgeId));
-          return <g key={`hit:${edge.edgeId}`} data-canvas-interactive data-hover-id={edge.edgeId} data-hover-kind="edge" data-edge-id={edge.edgeId}
-            data-selected={edgeSelected} data-route-fallback={rendered.route.fallback || undefined}
-            data-route-provisional={rendered.route.provisional || undefined}
-            data-aggregate-count={rendered.aggregateEdgeIds?.length ?? 1}
-            onPointerEnter={(event) => edgeMove(event, rendered)} onPointerMove={(event) => edgeMove(event, rendered)} onPointerLeave={scheduleDismiss}
-            onPointerDown={(event) => edgeDown(event, rendered)}>
-            <path data-edge-hit data-edge-hit-layer d={rendered.route.path} fill="none" stroke="transparent" strokeWidth={14 / view.zoom}
-              style={{ pointerEvents: 'stroke', cursor: nearEnd?.edgeId === edge.edgeId ? 'crosshair' : 'pointer' }} />
-          </g>;
-        })}
+        {/* Paint hit bands above all labels to keep crossing relations selectable. */}
+        {renderedEdges.map(rendered => <PlanarEdgeHit key={`hit:${rendered.edge.edgeId}`} rendered={rendered}
+          edgeSelected={isPlanarEdgeSelected(rendered.edge.edgeId)} nearEnd={nearEnd?.edgeId === rendered.edge.edgeId}
+          actions={planarObjectActions} />)}
         <PlanarSubgraphRelations endpointPaths={endpointPaths} renderedEdges={emptyRenderedEdges} blocks={baseModel.blocks} rootId={canvas.canvasId} rootName={canvas.canvasName} bounds={baseModel.bounds}
           relations={semanticScene.relations} neighborhoodFocus={activeNeighbor} selectedId={isSelectedScope ? (selectedScopeFocusId && semanticIndex.relations.has(selectedScopeFocusId) ? selectedScopeFocusId : null) : selectedRelationId} zoom={view.zoom} light={lightGrid} activeInk={edgeAccents.active}
-          panning={panning2d}
+          motionMargin={motion2d ? cullMargin : 0} motionActive={motion2d}
           hoveredId={hoveredPlanarRelationId} related={hoverIncident} onHover={onPlanarRelationHover}
           visibleArea={relationViewport} occlusions={relationOcclusions} onOpen={onPlanarRelationOpen} onShiftFocus={onPlanarRelationShiftFocus} onExpand={onPlanarRelationExpand} onToggle={onPlanarRelationToggle} />
         {linkPreview && gesture?.type === 'link' && !gesture.edgeId && <path data-link-preview d={linkPreview.path} fill="none" stroke={gesture.snap ? edgeAccents.drag : edgeAccents.high} strokeWidth="2.5" strokeDasharray="6 4" markerEnd={gesture.directed ? `url(#${paintId}-arrow-${gesture.snap ? 'drag' : 'high'})` : undefined} />}
       </svg>
-      {mounted.blocks.filter((block) => block.kind === 'node').map((block) => {
-        const preselected = hover?.kind === 'node' && hover.id === block.id;
-        const portsVisible = preselected || selectedIds.has(block.id) || gesture?.type === 'link';
-        const connectionCount = connections.get(block.id) ?? 0;
-        const level = connectionLevel(connectionCount);
-        const pointSize = 8 / Math.max(view.zoom, .65);
-        const titleLine = canvasTextMetrics('title', view.zoom).lineHeight;
-        const paddingY = Math.min(8, Math.max(0, (block.rect.height - 2 - titleLine) / 2));
-        const titleHeight = Math.min(block.rect.height - 2 - paddingY * 2,
-          view.zoom < .55 ? titleLine : Math.max(nodeTitleHeights.get(block.id) ?? titleLine, titleLine));
-        const nodeEntering = Boolean(planarNeighborTrans?.enteringNodeIds.has(block.id));
-        const nodeLeaving = Boolean(planarNeighborTrans?.pruning && planarNeighborTrans.leavingNodeIds.has(block.id));
-        return <div key={block.id} data-canvas-interactive data-node-id={block.id} data-hover-id={block.id} data-hover-kind="node"
-          data-selected={isSelectedScope ? selectedScopeFocusId === block.id : selectedIds.has(block.id)} data-preselected={preselected} data-hover-related={hoveredEndpoints.has(block.id) || undefined}
-          data-neighbor-focus={activeNeighbor === block.id || undefined}
-          data-neighbor-entering={nodeEntering || undefined} data-neighbor-leaving={nodeLeaving || undefined}
-          data-reading-neighbor={!isSelectedScope && neighborhood?.neighbors.has(block.id) || undefined}
-          data-connection-count={connectionCount} data-connection-level={level}
-          className="canvas-node absolute pointer-events-auto cursor-grab active:cursor-grabbing"
-          style={{ '--node-accent': edgeAccents[level], left: block.rect.x, top: block.rect.y, width: block.rect.width, height: block.rect.height, zIndex: 110 + block.depth } as CSSProperties}
-          onPointerDown={(event) => blockDown(event, block)} onDragStart={(event) => event.preventDefault()}
-          onPointerEnter={(event) => showHover('node', block.id, event, block)} onPointerMove={(event) => { if (!gestureRef.current) showHover('node', block.id, event, block); }} onPointerLeave={scheduleDismiss}>
-          {state.nodes[block.id]?.design && <span data-design-badge className="absolute -top-2 right-2 rounded border border-slate-600 bg-slate-900 px-1 text-[10px] leading-4 text-blue-200 pointer-events-none">{DESIGN_LABELS[state.nodes[block.id].design!.type]}</span>}
-          <div className={`h-full px-3 overflow-hidden rounded-xl flex flex-col ${block.content ? '' : 'justify-center'}`} style={{ paddingTop: paddingY, paddingBottom: paddingY }}>
-            <CanvasTextField target={{ kind: 'node', id: block.id, field: 'name' }} value={block.name} surface="canvas" multiline={false}
-              zoom={view.zoom} fontSize={14} maxLines={view.zoom < .55 ? 1 : undefined} wrap
-              style={{ height: titleHeight, flexShrink: 0 }}
-              className="canvas-node-title" placeholder="未命名节点" onActivate={(ctrl) => selectByPointer('node', block.id, ctrl)} />
-            {block.content && <CanvasTextField target={{ kind: 'node', id: block.id, field: 'content' }} value={block.content} surface="canvas"
-              zoom={view.zoom} fontSize={12} wrap
-              className="canvas-node-summary mt-1 flex-1 min-h-0" onActivate={(ctrl) => selectByPointer('node', block.id, ctrl)} />}
-          </div>
-          {neighborsMode && block.parentId !== canvas.canvasId && (
-            <span className="canvas-neighbor-subtag pointer-events-none" aria-hidden="true">
-              {nameOf(block.parentId).split(/[｜|]/)[0]?.trim() || nameOf(block.parentId)}
-            </span>
-          )}
-          {Array.from(connectionPoints.get(block.id) ?? []).map(([key, point]) => <span key={key} aria-hidden="true" data-node-connection-point
-            className="canvas-node-connection-point" style={{ left: point.x - block.rect.x - 1, top: point.y - block.rect.y - 1, width: pointSize, height: pointSize, opacity: point.opacity }} />)}
-          {/* One handle: there is no side to pick, so four handles would only
-              ask a question the app already answers. */}
-          {(() => {
-            const snapped = gesture?.type === 'link' && gesture.snap?.id === block.id;
-            return <button type="button" data-canvas-interactive data-port-node={block.id} data-port-side="auto" aria-label={`从${block.name}拖出关系`}
-              data-snapped={Boolean(snapped)} className={`canvas-node-port absolute rounded-full transition-opacity ${portsVisible ? 'opacity-100' : 'opacity-0'}`}
-              style={{ left: block.rect.width / 2 - 1 - 6 / view.zoom, top: -1 - 6 / view.zoom, width: 12 / view.zoom, height: 12 / view.zoom, cursor: 'crosshair' }}
-              onPointerDown={(event) => startEdge(event, block)} />;
-          })()}
-        </div>;
+      {mounted.blocks.filter(block => block.kind === 'node').map(block => {
+        const id = block.id, connectionCount = connections.get(id) ?? 0, design = state.nodes[id]?.design;
+        const preselected = hover?.kind === 'node' && hover.id === id;
+        const groupName = neighborsMode && block.parentId !== canvas.canvasId ? nameOf(block.parentId) : undefined;
+        return <PlanarNodeCard key={id} block={block} figure={state.nodes[id]?.figure?.description} zoom={view.zoom} motionActive={motion2d} measuredTitleHeight={nodeTitleHeights.get(id)}
+          deferText={openingOverview}
+          connectionCount={connectionCount} accent={edgeAccents[connectionLevel(connectionCount)]} points={connectionPoints.get(id)}
+          designLabel={design && DESIGN_LABELS[design.type]} subgraphName={groupName?.split(/[\uFF5C|]/)[0]?.trim() || groupName}
+          selected={isSelectedScope ? selectedScopeFocusId === id : selectedIds.has(id)} preselected={preselected}
+          portsVisible={preselected || selectedIds.has(id) || gesture?.type === 'link'} snapped={gesture?.type === 'link' && gesture.snap?.id === id}
+          related={hoveredEndpoints.has(id)} focused={activeNeighbor === id} readingNeighbor={!isSelectedScope && neighborhood?.neighbors.has(id)}
+          entering={Boolean(planarNeighborTrans?.enteringNodeIds.has(id))}
+          leaving={Boolean(planarNeighborTrans?.pruning && planarNeighborTrans.leavingNodeIds.has(id))} actions={planarObjectActions} />;
       })}
+
     </div>
     </>}
     {!(spatial ? semanticScene.nodeIds.size || semanticScene.groupIds.size > 1 : model.blocks.length) && <div className="canvas-empty-view" style={{ left: insets.left, right: insets.right, bottom: bottomInset }}>
@@ -3111,12 +3151,15 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     {editing.error && <div role="alert" data-canvas-edit-error className="absolute top-16 z-30 max-w-sm rounded-lg border border-red-400/40 bg-slate-950/95 px-3 py-2 text-xs text-red-200" style={{ right: insets.right + 16 }}>{editing.error}</div>}
     {createPortal(<div ref={toolbarRef} data-canvas-interactive data-canvas-toolbar className="canvas-toolbar fixed top-4 z-[170] flex flex-wrap items-center justify-end gap-1 p-1"
       style={{ right: controlInsets.right + 16, width: 'max-content', maxWidth: `calc(100% - ${controlInsets.left + controlInsets.right + 32}px)` }}>
+      {draftPreviewActive && <p role="status" data-draft-preview className="pointer-events-none absolute right-0 top-full mt-2 w-max max-w-full rounded-lg border border-slate-700 bg-slate-950/90 px-3 py-1.5 text-xs text-slate-300">
+        图文档预览 · 编辑将保存到源图文档
+      </p>}
       {!multiMode && selected && (selected.kind === 'node' || selected.kind === 'edge') &&
         <button type="button" data-canvas-edit-selected={selected.id} aria-label="编辑选中对象" title="编辑选中对象"
           onClick={() => void openDetail(selected.kind, selected.id, visibleCenter(), true)}><Pencil size={16} aria-hidden="true" /></button>}
       <CanvasDisplayOptions
         activeView={activeView}
-        onViewChange={next => { stopCameraFollow(canvas.canvasId); void switchView(next); }}
+        onViewChange={next => { void switchView(next); }}
         neighborsActive={neighborsOpen}
         selectedScopeActive={selectedScope}
         canNeighbors={canNeighbors}
@@ -3141,16 +3184,16 @@ export function NewStageLayer({ state, canvas, graphRevision, onAddDocument, onM
     {details.map((item) => {
       const detail = detailFor(item); if (!detail) return null;
       const isSelected = Boolean(item.pinned);
-      return <CanvasDetailPanel key={`${item.kind}:${item.id}`} detail={detail} position={panelPosition(item)} size={detailSize} selected={isSelected}
+      return <CanvasDetailPanel key={`${item.kind}:${item.id}`} detail={detail} position={panelPosition(item)} panelRef={popupElRef} size={detailSize} selected={isSelected}
         maxWidth={viewportSize.width - (spatial ? insets.left + insets.right : 0) - 16} maxHeight={(item.manual?viewportSize.height:visibleHeight) - (spatial && !item.manual ? 72 : 16)}
-        edge={item.kind === 'edge' ? state.edges.find((edge) => edge.edgeId === item.id) : undefined}
+        edge={item.kind === 'edge' ? visibleEdgesById.get(item.id) : undefined}
         designDetails={item.kind === 'node' && state.nodes[item.id]?.design ? <DesignDetails data={state.nodes[item.id].design!} endpointName={id => natural.membership.has(id) ? endpointName(id) : '当前画布外的关联内容'} onEdit={() => onAction({ type: 'editDesign', origin: 'canvas', id: item.id })} /> : undefined}
         nodeOptions={nodeOptions} endpointName={endpointName} onEdgeChange={(patch) => onUpdateEdge(item.id, patch)}
-        dependencyLinks={item.kind==='node' && <NodeDependencyLinks nodeId={item.id} edges={state.edges} options={nodeOptions} onLocate={id=>{void navigateTo(id,true,true,true);}} />}
+        dependencyLinks={item.kind==='node' && <NodeDependencyLinks nodeId={item.id} edges={visibleEdges} options={nodeOptions} onLocate={id=>{void navigateTo(id,true,true,true);}} />}
         onActivate={() => activateDetail(item)} onClose={() => { void editing.finish().then((saved) => { if (!saved) return; popupRequest.current++; setPopup(null); clearHover(); }); }}
         onMove={(position) => {
           const offset = attachDetail(item.kind, item.id, { x: position.x,
-            y: Math.max(8,Math.min(viewportSize.height-Math.min(detailSize.height,viewportSize.height-16)-8,position.y)) }, view, item.edgeAnchor);
+            y: Math.max(8,Math.min(viewportSize.height-Math.min(detailSize.height,viewportSize.height-16)-8,position.y)) }, viewRef.current, item.edgeAnchor);
           setPopup((old) => old?.id === item.id && old.kind === item.kind ? { ...old, position: offset, manual: true, pinned: true } : old);
         }}
         onResize={(size) => { setPopup(old=>old?.id===item.id&&old.kind===item.kind?{...old,manual:true,pinned:true}:old);

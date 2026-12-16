@@ -5,8 +5,10 @@ export type CanvasTextRole = 'title' | 'body' | 'edge' | 'region';
 export function canvasTextMetrics(role: CanvasTextRole, zoom: number, baseFont?: number) {
   const base = baseFont ?? (role === 'title' ? 14 : role === 'body' ? 12 : role === 'region' ? 13 : 11);
   const floor = role === 'title' ? 11 : role === 'region' ? 12 : 0;
-  return { fontSize: Math.max(base, floor / zoom),
-    lineHeight: Math.max(role === 'region' ? 18 : role === 'edge' ? 22 : 20, floor ? (floor + 3) / zoom : 0) };
+  const sizeZoom = role === 'title' && zoom < floor / base
+    ? Math.max(.12, floor / base - Math.ceil((floor / base - zoom) / .08) * .08) : zoom;
+  return { fontSize: Math.max(base, floor / sizeZoom),
+    lineHeight: Math.max(role === 'region' ? 18 : role === 'edge' ? 22 : 20, floor ? (floor + 3) / sizeZoom : 0) };
 }
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value));

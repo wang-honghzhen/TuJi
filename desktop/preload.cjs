@@ -42,21 +42,33 @@ if (process.isMainFrame) {
       return () => prepareListeners.delete(callback);
     },
   }));
-  if (role === 'main') contextBridge.exposeInMainWorld('tujiWindow', Object.freeze({
-    minimize: () => ipcRenderer.send('tuji:window-action', 'minimize'),
-    toggleMaximize: () => ipcRenderer.send('tuji:window-action', 'toggle-maximize'),
-    drag: phase => ipcRenderer.send('tuji:window-drag', phase),
-    close: () => ipcRenderer.send('tuji:window-action', 'close'),
-    getState: () => ipcRenderer.invoke('tuji:window-state'),
-    onControlsPointer: callback => {
-      const listener = (_event, pointer) => callback(pointer);
-      ipcRenderer.on('tuji:window-controls-pointer', listener);
-      return () => ipcRenderer.removeListener('tuji:window-controls-pointer', listener);
-    },
-    onStateChanged: callback => {
-      const listener = (_event, state) => callback(state);
-      ipcRenderer.on('tuji:window-state-changed', listener);
-      return () => { ipcRenderer.removeListener('tuji:window-state-changed', listener); };
-    },
-  }));
+  if (role === 'main') {
+    contextBridge.exposeInMainWorld('tujiWindow', Object.freeze({
+      notifyReady: () => ipcRenderer.send('tuji:main-ready'),
+      minimize: () => ipcRenderer.send('tuji:window-action', 'minimize'),
+      toggleMaximize: () => ipcRenderer.send('tuji:window-action', 'toggle-maximize'),
+      drag: phase => ipcRenderer.send('tuji:window-drag', phase),
+      close: () => ipcRenderer.send('tuji:window-action', 'close'),
+      getState: () => ipcRenderer.invoke('tuji:window-state'),
+      onControlsPointer: callback => {
+        const listener = (_event, pointer) => callback(pointer);
+        ipcRenderer.on('tuji:window-controls-pointer', listener);
+        return () => ipcRenderer.removeListener('tuji:window-controls-pointer', listener);
+      },
+      onStateChanged: callback => {
+        const listener = (_event, state) => callback(state);
+        ipcRenderer.on('tuji:window-state-changed', listener);
+        return () => { ipcRenderer.removeListener('tuji:window-state-changed', listener); };
+      },
+    }));
+    contextBridge.exposeInMainWorld('tujiUpdater', Object.freeze({
+      getState: () => ipcRenderer.invoke('tuji:update-state'),
+      action: (action, payload) => ipcRenderer.invoke('tuji:update-action', action, payload),
+      onState: callback => {
+        const listener = (_event, state) => callback(state);
+        ipcRenderer.on('tuji:update-state', listener);
+        return () => { ipcRenderer.removeListener('tuji:update-state', listener); };
+      },
+    }));
+  }
 }

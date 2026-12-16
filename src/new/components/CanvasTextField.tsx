@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { soundForHandledInsertion } from '../uiSoundEvents';
+import { ReadingContent, cardExcerpt, hasMarkup } from '@/rich/Content';
 import { CanvasTextPreview } from './CanvasTextPreview';
 import { canvasTextMetrics } from '../canvasTextPresentation';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
@@ -98,27 +99,32 @@ export const CanvasEditingProvider = Context.Provider;
 function offsetIn(element: HTMLElement, node: Node, offset: number): number {
   const range = document.createRange(); range.selectNodeContents(element); range.setEnd(node, offset); return range.toString().length;
 }
-function clickOffset(element: HTMLElement, event: ReactPointerEvent): number {
+function clickOffset(element: HTMLElement, event: Pick<ReactPointerEvent,'clientX'|'clientY'|'target'>): number {
   const caretDocument = document as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null };
   const range = caretDocument.caretRangeFromPoint?.(event.clientX, event.clientY);
+  const block = (event.target as Element).closest<HTMLElement>('[data-source-start]');
+  if (block && range && block.contains(range.startContainer)) return Number(block.dataset.sourceStart)+offsetIn(block,range.startContainer,range.startOffset);
   return range && element.contains(range.startContainer) ? offsetIn(element, range.startContainer, range.startOffset) : element.textContent?.length ?? 0;
 }
 
 interface Props {
   target: TextTarget; value: string; surface: TextSurface; className?: string; placeholder?: string;
   onActivate: (ctrlKey?: boolean) => boolean | void | Promise<boolean | void>; multiline?: boolean;
-  zoom?: number; fontSize?: number; maxLines?: number; wrap?: boolean; style?: CSSProperties;
+  zoom?: number; fontSize?: number; maxLines?: number; wrap?: boolean; style?: CSSProperties; motionActive?: boolean;
 }
 
 /** Only the inspector owns a draft. Canvas text stays a committed, clipped preview. */
-export function CanvasTextField({ target, value, surface, className = '', placeholder = '暂无内容', onActivate, multiline = true, zoom = 1, fontSize, maxLines, wrap = false, style: fieldStyle }: Props) {
+export function CanvasTextField({ target, value, surface, className = '', placeholder = '暂无内容', onActivate, multiline = true, zoom = 1, fontSize, maxLines, wrap = false, style: fieldStyle, motionActive }: Props) {
   const editing = useContext(Context)!;
   const element = useRef<HTMLDivElement | HTMLTextAreaElement | null>(null);
   const composing = useRef(false);
   const session = editing.session; const matching = surface === 'detail' && session && textKey(session.target) === textKey(target);
   const active = Boolean(surface === 'detail' && matching && session.surface === surface);
   const draft = matching ? session.draft : value;
-  const previewContent = useMemo(() => draft || <span className="text-slate-500">{placeholder}</span>, [draft, placeholder]);
+  const rich = useMemo(()=>surface==='detail' && target.field!=='name' && !active && hasMarkup(draft),[surface,target.field,draft,active]);
+  const previewContent = useMemo(() => !draft ? <span className="text-slate-500">{placeholder}</span>
+    : rich ? <ReadingContent text={draft}/> : surface==='canvas' && target.field!=='name' ? cardExcerpt(draft) : draft,
+    [draft,placeholder,rich,surface,target.field]);
   const textRole = target.kind === 'edge' ? 'edge' : target.field === 'name' ? 'title' : 'body';
   const metrics = canvasTextMetrics(textRole, zoom, fontSize);
   const syncSelection = () => {
@@ -151,6 +157,7 @@ export function CanvasTextField({ target, value, surface, className = '', placeh
       if (surface === 'canvas') return;
       event.stopPropagation();
       if (event.ctrlKey) { event.preventDefault(); void onActivate(true); return; }
+      if (rich) { void onActivate(false); return; }
       const offset = draft ? clickOffset(event.currentTarget, event) : 0;
       if (!active) {
         event.preventDefault();
@@ -164,7 +171,7 @@ export function CanvasTextField({ target, value, surface, className = '', placeh
     fontSize: fontSize === undefined ? undefined : metrics.fontSize,
     lineHeight: fontSize === undefined ? undefined : `${metrics.lineHeight}px`,
     ...fieldStyle,
-    overflow: surface === 'canvas' ? 'hidden' : undefined, userSelect: active ? 'text' as const : 'none' as const };
+    overflow: surface === 'canvas' ? 'hidden' : undefined, userSelect: active || rich ? 'text' as const : 'none' as const };
   return active ? <textarea {...common} ref={(root) => { element.current = root; }} value={draft} rows={1} readOnly={editing.saving}
     aria-label={target.field === 'name' ? '节点名' : target.kind === 'edge' ? '边内容' : '节点内容'} spellCheck={false}
     className={`${common.className} block w-full bg-transparent resize-none border-0`}
@@ -186,7 +193,11 @@ export function CanvasTextField({ target, value, surface, className = '', placeh
         if (!multiline || event.ctrlKey || event.metaKey) { event.preventDefault(); editing.finish(); }
       }
     }} /> : <div {...common} ref={(root) => { element.current = root; }} style={style}>
-    {surface === 'canvas' && fontSize !== undefined ? <CanvasTextPreview zoom={zoom} wrap={wrap} textRole={textRole}
+    {rich ? <div onClick={event=>{
+      if(event.ctrlKey || (event.target as Element).closest('button,summary,a,input,textarea,select') || window.getSelection()?.toString())return;
+      const offset=Math.min(value.length,clickOffset(event.currentTarget,event));
+      void Promise.resolve(onActivate(false)).then(ok=>{if(ok!==false)return editing.begin(target,value,surface,offset);});
+    }}>{previewContent}</div> : surface === 'canvas' && fontSize !== undefined ? <CanvasTextPreview zoom={zoom} wrap={wrap} textRole={textRole} motionActive={motionActive}
       fontSize={metrics.fontSize} lineHeight={metrics.lineHeight} maxLines={maxLines}>
       {previewContent}
     </CanvasTextPreview> : previewContent}

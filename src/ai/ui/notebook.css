@@ -1,4 +1,4 @@
-.paper-modal { width: min(740px, 100%); background: #f0eee8; color: #30363c; border-color: #fff9; border-radius: 15px; box-shadow: 0 24px 100px #0006; }
+.paper-modal { width: min(740px, 100%); background: #f2f0ea; color: #30363c; border: 1px solid rgba(255, 255, 255, .65); border-radius: 16px; box-shadow: 0 28px 96px rgba(0, 0, 0, .48); }
 .paper-modal .ai-modal-heading { padding: 14px 22px; border-color: #a8a39435; }
 .paper-modal .ai-modal-heading h2 { font-size: 14px; letter-spacing: .04em; }
 .paper-modal .ai-icon-button { color: #717b80; }

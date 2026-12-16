@@ -9,6 +9,7 @@ import { translateGraphPayload } from './graphReferences';
 import { READ_FORMAT_VERSION } from './readCoverage';
 import { visibleCallResult } from './readVisibility';
 import { summaryReceiptFacts, SUMMARY_PAGE_FACTS_INSTRUCTION } from './summaryReceiptFacts';
+import { referenceInheritedTaskIds } from './inheritedReadScope';
 
 const marker=/\[\[ref:([a-f0-9]{16})\]\]/g;
 /** Catalog entries come from structured source references, never guessed from object names. */
@@ -175,10 +176,13 @@ export function summaryProjection(state:AppSnapshot,task:Task,summary:SummarySna
   const index=bindings.length&&state.graph?.canvases.some(c=>c.canvasId===task.canvasId)?graphIndex(state,task.canvasId):undefined;
   const historicalReadPages=summaryReceiptFacts(state,task,summary);
   const taskId=summary.coverage[0]?.taskId,ordinals=summary.semanticType==='task'?summaryStepOrdinals(state,summary):[];
+  const workspace=state.workspaces.find(w=>w.id===task.workspaceId);
+  const referenceOnly=summary.semanticType==='task'&&taskId&&workspace&&referenceInheritedTaskIds(state,workspace).has(taskId);
   const completeSteps=completeStepOrdinalsForSummary(state,task,summary);
   const readWith=summary.semanticType==='task'&&taskId&&completeSteps?{tool:'context_read_steps',arguments:{taskId,steps:completeSteps}}
     :summary.semanticType==='task'&&taskId?{tool:'context_read_task',arguments:{taskId}}:'context_read_task';
   return {summaryId:summary.id,semanticType:summary.semanticType,summaryType:summary.children.length?'normal':'flat',contentState:'summary',readWith,
+    ...(referenceOnly?{historicalReferenceOnly:true}:{}),
     ...(ordinals.length?{coveredSteps:formatStepRanges(ordinals),coveredStepCount:ordinals.length}:{}),content,
     ...(summary.intermediateUserMessages?.some(message=>message.targetGroups?.length)
       ?{intermediateUserMessages:summary.intermediateUserMessages.filter(message=>message.targetGroups?.length)}:{}),

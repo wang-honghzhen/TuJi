@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { modalResizeDirections, useModalGeometry } from './useModalGeometry';
 import './ai.css';
 
-export function AiModal({ title, children, onClose, wide = false, className = '', navigation, footer, adjustable = false, dismissible = true }: {
+export function AiModal({ title, children, onClose, wide = false, className = '', navigation, footer, adjustable = false, dismissible = true, initialFocus }: {
   title: string; children: ReactNode; onClose: () => void; wide?: boolean; className?: string; navigation?: ReactNode; footer?: ReactNode;
-  adjustable?: boolean;
+  adjustable?: boolean; initialFocus?: RefObject<HTMLElement>;
   dismissible?: boolean;
 }) {
   const dialog = useRef<HTMLDivElement>(null);
@@ -15,7 +15,7 @@ export function AiModal({ title, children, onClose, wide = false, className = ''
   close.current = () => { if (dismissible) onClose(); };
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    dialog.current?.focus();
+    (initialFocus?.current ?? dialog.current)?.focus();
     const key = (event: KeyboardEvent) => {
       const modals = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
       if (modals[modals.length - 1] !== dialog.current) return;

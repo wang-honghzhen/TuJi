@@ -10,11 +10,13 @@ import { copySelectedSummaries, snapshotEvidence } from './historyRepresentation
 import type { AppSnapshot, Artifact, ChangeSet, ChatMessage, MemorySnapshot, Note, ToolCallRecord,
   Session, SessionMode, SourceRef, Task, Workspace } from '../domain';
 import { SESSION_TITLE_LIMIT, TERMINAL_TASK_STATUSES } from '../domain';
-import { getCanvasPaths } from '@/v3/paths';
+import { canvasMemberIds } from '../canvasScope';
 import { requireValue, text } from './errors';
-import { Repository, hash, id, now } from './repository';
+import { Repository, hash, id, now, transactionFor } from './repository';
+import type { Collection, RepositoryRecord } from './repositoryTransaction';
 import type { ColdSourceStore } from './coldStore';
-import { messageAttachments, withNoteProvenance, sectionBudgets } from '../memory';
+import { inputCapacity, messageAttachments, withNoteProvenance, sectionBudgets } from '../memory';
+import { isReferenceOnlyInheritance, measureReferenceHistoryTokens, referenceHistoryCapTokens, referenceInheritedTaskIds } from './inheritedReadScope';
 import { estimateTokens } from '../tokens';
 import { historyTurns, isCompletedHistoryTask } from '../history';
 import { writableNotebook, assertNotebookCapacity, editNotebookContent, deleteNotebookEntry, archiveNotebookEntries, restoreArchivedNotebookEntry } from './notebooks';
@@ -57,12 +59,17 @@ function initializeInheritance(state: AppSnapshot, session: Session, selection: 
   context.taskOrder = selection.map(t => t.taskId);
   context.residentTaskIds = [...context.taskOrder];
   context.excludedTaskIds = [];
+  const noticeIds = new Set([...(workspace.taskNotices ?? []), ...state.snapshots
+    .filter(snapshot => workspace.snapshotIds.includes(snapshot.id) && !snapshot.revoked)
+    .flatMap(snapshot => snapshot.taskNotices ?? [])].map(notice => notice.id));
+  const receiptedNoticeIds = new Set(context.receiptedNoticeIds);
   for (const selected of selection) {
     const source = state.workspaces.find(w => w.sessionId === selected.sessionId)?.sessionContext;
     context.historicalSummaryCounts[selected.taskId] = source?.historicalSummaryCounts[selected.taskId] ?? 0;
     (context.countedSummaryRounds ??= {})[selected.taskId] = [...source?.countedSummaryRounds?.[selected.taskId] ?? []];
-    context.receiptedNoticeIds = [...new Set([...context.receiptedNoticeIds ?? [], ...source?.receiptedNoticeIds ?? []])];
+    for (const id of source?.receiptedNoticeIds ?? []) receiptedNoticeIds.add(id);
   }
+  if (receiptedNoticeIds.size || selection.length) context.receiptedNoticeIds = [...receiptedNoticeIds].filter(id => noticeIds.has(id));
   const sources = [...new Set(selection.map(t => t.sessionId))];
   const isSingleParent = sources.length === 1;
   const shouldCopyNotes = session.mode !== 'temporary' && (isSingleParent ? inheritNotes !== false : inheritNotes === true);
@@ -135,18 +142,29 @@ export interface InheritanceOutcome {
   contentFingerprint: string;
   assemblyFingerprint: string;
   promptReuse: { eligible: boolean; reused: boolean; fingerprint?: string; reason?: string };
+  readonly referenceOnly: boolean;
+  readonly reusedSummaryTaskIds: string[];
+  readonly receiptedCallCount: number;
+  readonly referenceHistoryTokens: number;
+  readonly referenceHistoryCapTokens: number;
 }
 export interface InheritancePreview extends InheritanceMaterial, InheritanceOutcome {}
 export interface CreateSessionResult extends Session { inheritance: InheritanceOutcome }
 export interface CreateSessionInput { canvasId: string; mode?: SessionMode; title?: string; parentSessionId?: string; orderedTasks?: OrderedTaskSelection[]; inheritNotes?: boolean; expectedPreviewHash?: string; sourceSessionId?: string; temporaryMode?: TemporaryMode; expectedForkFingerprint?: string }
+interface ConfigureTemporaryInput {
+  sessionId: string; mode: TemporaryMode; sourceSessionId?: string; currentSessionId?: string;
+  orderedTasks?: OrderedTaskSelection[]; expectedRevision: number;
+}
 export interface UpdateSessionInput { sessionId: string; title?: string; lifecycle?: Session['lifecycle'] }
 export interface SaveNoteInput { sessionId: string; kind: 'pinned' | 'work'; text: string; sourceRefs?: SourceRef[];
   noteId?: string; expectedVersion?: number; type?: Note['type']; lifecycle?: Note['lifecycle']; taskId?: string; clientRequestId?: string }
 
 /** Fixed requirements are live user instructions, including while a response is in flight. */
 function invalidateRequirementResponses(state: AppSnapshot, workspace: Workspace): void {
+  const tx = transactionFor(state);
   const readers = new Set(state.sessions.filter(s => notebookWorkspace(state, s)?.id === workspace.id).map(s => s.workspaceId));
   for (const task of state.tasks.filter(t => readers.has(t.workspaceId) && !TERMINAL_TASK_STATUSES.includes(t.status))) {
+    tx?.touch('tasks', task);
     task.instructionRevision++; task.updatedAt = now();
   }
 }
@@ -194,6 +212,8 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
     requireValue(parent.mode !== 'temporary', '临时会话不能产生子会话', 'TEMPORARY_PARENT');
     const workspace = workspaceOf(state, parent), memories = inheritedOf(state, workspace);
     const sourceTaskIds = orderedTasks.filter(t => t.sessionId === sourceId).map(t => t.taskId);
+    const referenceIds = referenceInheritedTaskIds(state, workspace);
+    const referenceTaskIds = sourceTaskIds.filter(id => referenceIds.has(id));
     const turns = historyTurns(state, sourceId);
     for (const taskId of sourceTaskIds) requireValue(isCompletedHistoryTask(state, sourceId, taskId) && turns.some(t => t.taskId === taskId),
       '只能继承当前来源可访问的已完成任务', 'INCOMPLETE_TASK');
@@ -379,6 +399,7 @@ function buildPreview(state: AppSnapshot, canvasId: string, orderedTasks: Ordere
       instructionRevision:Math.max(1,...messages.filter(m => m.taskId === taskId).map(m => m.instructionRevision ?? 1)),
       rootUserMessageId:state.tasks.find(t=>t.id===taskId)?.rootUserMessageId??memories.flatMap(m=>m.sourceTaskStates??[]).find(t=>t.id===taskId)?.rootUserMessageId }));
     const material = { sourceSessionId: parent.id, sourceTitle: parent.title, sourceTaskIds, messages, operations, notes: [], toolCalls, taskNotices,
+      ...(referenceTaskIds.length ? { referenceTaskIds } : {}),
       artifacts, summaries, progressEvents, completedStepGroups, presentationParts, sourceTaskStates, sourceRefs,
       sourceReferenceAliases: Object.fromEntries(Object.entries(sessionGraphReferences(state,parent.id)?.aliases ?? {}).filter(([,raw]) => boundIds.has(raw))),
       provenancePaths: sourceRefs.map(source => ({ source, viaSessionId:parent.id, viaSnapshotIds:[] })),
@@ -409,12 +430,7 @@ function validateNoteSources(state: AppSnapshot, session: Session, sources: Sour
   const workspace = workspaceOf(state, session), memories = inheritedOf(state, workspace);
   const inheritedSources = memories.flatMap(memory => memory.sourceRefs);
   const graph = state.graph;
-  const graphRefs = new Set<string>();
-  if (graph && graph.canvases.some(canvas => canvas.canvasId === session.canvasId)) {
-    const canvas = graph.canvases.find(value => value.canvasId === session.canvasId)!;
-    getCanvasPaths(graph, canvas).forEach(row => graphRefs.add(row.id));
-    graph.edges.filter(edge => !edge.removed && (graphRefs.has(edge.sourceNodeId) || graphRefs.has(edge.targetNodeId))).forEach(edge => graphRefs.add(edge.edgeId));
-  }
+  const graphRefs = graph ? canvasMemberIds(graph, session.canvasId) : new Set<string>();
   const normalizedSources: SourceRef[] = [];
   for (const rawSource of sources) {
     let source = rawSource;
@@ -582,18 +598,22 @@ export function ensureSessionCanvasRef(state: AppSnapshot, session: Session): st
   if (session.canvasRef) {
     const table = canvasGraphReferences(state, session.canvasId, false);
     if (table && !Object.hasOwn(table.aliases, session.canvasRef)) {
+      transactionFor(state)?.touchMeta('canvasGraphReferences');
       table.aliases[session.canvasRef] = session.id;
     }
     return session.canvasRef;
   }
   const hasCanvas = state.graph?.canvases.some(canvas => canvas.canvasId === session.canvasId);
   if (!hasCanvas) return undefined;
+  const tx = transactionFor(state);
+  if (tx?.rows.get('sessions', session.id) === session) tx.touch('sessions', session);
   const table = canvasGraphReferences(state, session.canvasId, true)!;
   const existingAlias = Object.entries(table.aliases).find(([alias, raw]) => alias.startsWith('h') && raw === session.id)?.[0];
   if (existingAlias) {
     session.canvasRef = existingAlias;
     return existingAlias;
   }
+  tx?.touchMeta('canvasGraphReferences');
   let alias: string;
   do {
     alias = `h${table.next.h++}`;
@@ -605,6 +625,7 @@ export function ensureSessionCanvasRef(state: AppSnapshot, session: Session): st
 
 /** Organization edges carry no memory; repair the current session graph only. */
 export function reconcileSessionRoots(repo: Repository): void {
+  const tx = repo.tx;
   for (const canvas of repo.state.graph?.canvases ?? []) {
     const allNormal = repo.state.sessions
       .filter(session => session.mode !== 'temporary' && session.canvasId === canvas.canvasId)
@@ -619,12 +640,12 @@ export function reconcileSessionRoots(repo: Repository): void {
     if (!root) {
       root = { id: id('session:'), canvasId: canvas.canvasId, workspaceId: id('workspace:'), mode: modeOf(canvas), title: `新建会话${repo.state.sessions.filter(s => s.canvasId === canvas.canvasId).length + 1}（发送第一条消息后改名）`, titleSource: 'pending', lifecycle: 'active', createdAt: now() };
       ensureSessionCanvasRef(repo.state, root);
-      repo.state.sessions.push(root);
-      repo.state.workspaces.push({ id: root.workspaceId, sessionId: root.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] });
+      tx.add('sessions', root);
+      tx.add('workspaces', { id: root.workspaceId, sessionId: root.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [] });
       repo.event(root.workspaceId, 'session.root_repaired', { sessionId: root.id, canvasId: canvas.canvasId });
     }
     for (const formerRoot of roots) if (formerRoot.id !== root.id) {
-      repo.state.inheritanceEdges.push({ id: id('inheritance:'), canvasId: canvas.canvasId, parentSessionId: root.id, childSessionId: formerRoot.id, snapshotIds: [], createdAt: now(), structuralOnly: true });
+      tx.add('inheritanceEdges', { id: id('inheritance:'), canvasId: canvas.canvasId, parentSessionId: root.id, childSessionId: formerRoot.id, snapshotIds: [], createdAt: now(), structuralOnly: true });
       repo.event(formerRoot.workspaceId, 'session.root_organized', { rootSessionId: root.id, memoryInherited: false });
     }
   }
@@ -647,15 +668,27 @@ function inheritanceOutcome(state: AppSnapshot, session: Session, dependencyFing
   const promptReuse = { eligible: !!workspace.promptFork, reused: workspace.promptFork?.reused === true,
     ...(workspace.promptFork ? { fingerprint: workspace.promptFork.fingerprint } : {}),
     ...(workspace.inheritanceStatus?.reason ? { reason: workspace.inheritanceStatus.reason } : {}) };
+  const refTaskIds = referenceInheritedTaskIds(state, workspace);
+  const readRetention = workspace.readRetention;
+  const receiptedCalls = new Set<string>();
+  for (const table of [readRetention?.receipts, readRetention?.writeReceipts]) {
+    for (const [id, entry] of Object.entries(table ?? {})) if (refTaskIds.has(entry.taskId)) receiptedCalls.add(id);
+  }
   return { residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, promptReuse,
+    referenceOnly: isReferenceOnlyInheritance(state, workspace),
+    reusedSummaryTaskIds: [...new Set((stage?.entries ?? []).flatMap(entry =>
+      entry.representation === 'summary' ? entry.coverage.map(coverage => coverage.taskId) : []))],
+    receiptedCallCount: receiptedCalls.size,
+    referenceHistoryTokens: measureReferenceHistoryTokens(stage, refTaskIds),
+    referenceHistoryCapTokens: referenceHistoryCapTokens(inputCapacity(state)),
     assemblyFingerprint: hash([dependencyFingerprint, residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, promptReuse]) };
 }
 
 /** User session and note commands. Every mutation and its event share a repository commit. */
 export class SessionService {
   constructor(private readonly repo: Repository, public creationAssembler?: SessionCreationAssembler) {
-    repo.transaction(state => {
-      if (normalizeTemporaryNumbers(state.sessions)) repo.event('system', 'temporary.numbers_initialized', {});
+    repo.transaction((state, tx) => {
+      if (normalizeTemporaryNumbers(state.sessions, session => tx.touch('sessions', session))) repo.event('system', 'temporary.numbers_initialized', {});
     });
   }
 
@@ -668,7 +701,7 @@ export class SessionService {
   }
 
   private createIndependentTemporary(scope: 'global' | 'desktop'): Session {
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       requireValue(state.sessions.filter(s => s.mode === 'temporary' && s.temporaryContext?.scope === scope && s.lifecycle === 'active').length < TEMPORARY_LIMIT,
         scope === 'desktop' ? '最多保留三个悬浮会话，请先删除一个。' : '最多保留三个全局极简会话，请先删除一个。', 'TEMPORARY_LIMIT');
       const number = nextTemporaryNumber(state.sessions, scope === 'desktop' ? 'desktop' : 'minimal');
@@ -676,8 +709,8 @@ export class SessionService {
         mode: 'temporary', title: `${scope === 'desktop' ? '悬浮窗' : '极简'}${number}`, titleSource: 'pending', lifecycle: 'active', createdAt: now(),
         temporaryContext: { revision: 1, mode: 'minimal', scope, number } };
       touchTemporary(session);
-      state.sessions.push(session);
-      state.workspaces.push({ id: session.workspaceId, sessionId: session.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [],
+      tx.add('sessions', session);
+      tx.add('workspaces', { id: session.workspaceId, sessionId: session.id, workNotes: [], pinnedNotes: [], snapshotIds: [], artifactIds: [],
         readRetention: { version: 1, revision: 0, receipts: {} } });
       initializeInheritance(state, session, []);
       assembleCreatedSession(state, session, this.creationAssembler);
@@ -695,7 +728,7 @@ export class SessionService {
     });
   }
 
-  private assembleNewSession(state: AppSnapshot, payload: CreateSessionInput): { session: Session; preview: InheritancePreview } {
+  private assembleNewSession(state: AppSnapshot, payload: CreateSessionInput, persistHolds = true): { session: Session; preview: InheritancePreview } {
     requireValue(payload && typeof payload === 'object', '会话创建参数无效');
     requireValue(!('parents' in payload)&&!('messageIds' in payload),'记忆选择协议已更新，请刷新界面','SELECTION_PROTOCOL_CHANGED');
     const canvas = state.graph?.canvases.find(c => c.canvasId === payload.canvasId);
@@ -703,6 +736,10 @@ export class SessionService {
     const mode = payload.mode ?? modeOf(canvas);
     requireValue(mode === 'temporary' || mode === modeOf(canvas), '普通会话必须沿用所属画布的模式', 'UNSUPPORTED_MODE');
     const canvasId = text(payload.canvasId, '画布 ID', 1000);
+    const tx = transactionFor(state);
+    const add = <K extends Collection>(kind: K, row: RepositoryRecord<K>) => {
+      if (tx) tx.add(kind, row); else (state[kind] as RepositoryRecord<K>[]).push(row);
+    };
     let parent: Session | undefined;
     if (payload.parentSessionId !== undefined) {
       parent = sessionOf(state, text(payload.parentSessionId, '父会话 ID', 1000));
@@ -749,20 +786,17 @@ export class SessionService {
     workspace.readRetention={version:1,revision:0,receipts:{}};
     const source = preview.parents.length===1 ? state.sessions.find(s => s.id === preview.parents[0].sourceSessionId) : undefined;
     // Temporary sessions keep their own isolated session reference table so `tmp:*` never mutates parent counters.
-    if(source && session.mode !== 'temporary'){source.referenceFamilyId??=source.id;session.referenceFamilyId=source.referenceFamilyId;sessionGraphReferences(state,source.id,true);}
+    if(source && session.mode !== 'temporary'){
+      if (source.referenceFamilyId == null) { tx?.touch('sessions', source); source.referenceFamilyId = source.id; }
+      session.referenceFamilyId=source.referenceFamilyId;sessionGraphReferences(state,source.id,true);
+    }
     if(source && session.mode === 'temporary'){sessionGraphReferences(state,source.id,true);}
     if (source) workspace.canvasView = copy(state.workspaces.find(w => w.id === source.workspaceId)?.canvasView);
     for (const material of preview.parents) {
       const snapshot = { ...copy(material), id: id('snapshot:'), createdAt: now() };
-      state.snapshots.push(snapshot); workspace.snapshotIds.push(snapshot.id);
-      for (const art of snapshot.artifacts ?? []) {
-        const vk = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
-        try {
-          this.repo.cold.addHold('snapshot', snapshot.id, 'version', vk);
-          if (art.hash) this.repo.cold.addHold('snapshot', snapshot.id, 'object', art.hash);
-        } catch { /* Best-effort snapshot hold. */ }
-      }
-      if (session.mode !== 'temporary') state.inheritanceEdges.push({ id: id('inheritance:'), canvasId, parentSessionId: material.sourceSessionId, childSessionId: session.id,
+      add('snapshots', snapshot); workspace.snapshotIds.push(snapshot.id);
+      if (persistHolds) this.holdSnapshotArtifacts(snapshot);
+      if (session.mode !== 'temporary') add('inheritanceEdges', { id: id('inheritance:'), canvasId, parentSessionId: material.sourceSessionId, childSessionId: session.id,
         snapshotIds: [snapshot.id], createdAt: now() });
     }
     if (!parent && !preview.parents.length && session.mode !== 'temporary') {
@@ -772,9 +806,9 @@ export class SessionService {
     }
     // A parent determines the position in the session graph. Only selected tasks grant history access.
     if (parent && !preview.parents.some(material => material.sourceSessionId === parent.id)) {
-      state.inheritanceEdges.push({ id: id('inheritance:'), canvasId, parentSessionId: parent.id, childSessionId: session.id, snapshotIds: [], createdAt: now(), structuralOnly: true });
+      add('inheritanceEdges', { id: id('inheritance:'), canvasId, parentSessionId: parent.id, childSessionId: session.id, snapshotIds: [], createdAt: now(), structuralOnly: true });
     }
-    state.sessions.push(session); state.workspaces.push(workspace);
+    add('sessions', session); add('workspaces', workspace);
     initializeInheritance(state, session, orderedTasks, payload.inheritNotes);
     if(source&&preview.parents[0]){
       installPromptFork(state,workspace,source,preview.parents[0],temporaryMode==='branch',payload.inheritNotes,this.repo.cold);
@@ -794,76 +828,96 @@ export class SessionService {
         '来源提示词已更新，请重新预览', 'VERSION_CONFLICT');
       const workspace = workspaceOf(state, session);
       this.repo.event(workspace.id, 'session.created', { sessionId: session.id, mode: session.mode, snapshotIds: [...workspace.snapshotIds] });
-      const { residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, assemblyFingerprint, promptReuse } = preview;
-      return { ...copy(session), inheritance: copy({ residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, assemblyFingerprint, promptReuse }) };
+      const { residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, assemblyFingerprint, promptReuse,
+        referenceOnly, reusedSummaryTaskIds, receiptedCallCount, referenceHistoryTokens, referenceHistoryCapTokens } = preview;
+      return { ...copy(session), inheritance: copy({ residentTaskIds, excludedTaskIds, historicalSummaryCounts, contentFingerprint, assemblyFingerprint, promptReuse,
+        referenceOnly, reusedSummaryTaskIds, receiptedCallCount, referenceHistoryTokens, referenceHistoryCapTokens }) };
     });
   }
 
-  configureTemporary(payload: {sessionId:string;mode:TemporaryMode;sourceSessionId?:string;currentSessionId?:string;orderedTasks?:OrderedTaskSelection[];expectedRevision:number}) {
-    requireValue(payload&&typeof payload==='object'&&!('parents' in payload)&&!('messageIds' in payload),'记忆选择协议已更新，请刷新界面','SELECTION_PROTOCOL_CHANGED');
-    return this.repo.transaction(state=>{
-      const session=sessionOf(state,payload.sessionId),workspace=workspaceOf(state,session);
-      requireValue(session.mode==='temporary','仅临时会话可配置模式');
-      requireValue(!isIndependentTemporary(session), '独立临时会话固定使用极简模式', 'MODE_LOCKED');
-      requireValue(!session.temporaryContext?.lockedAt&&!state.tasks.some(t=>t.sessionId===session.id),'发送第一条消息后不能更换模式或记忆','MODE_LOCKED');
-      requireValue(payload.expectedRevision===(session.temporaryContext?.revision??1),'模式设置已更新，请重新打开','VERSION_CONFLICT');
-      requireValue(['minimal','branch','custom'].includes(payload.mode),'临时模式无效');
-      const source=payload.mode==='minimal'?undefined:state.sessions.find(s=>s.id===payload.sourceSessionId&&s.id===payload.currentSessionId&&s.mode!=='temporary'&&s.lifecycle==='active'&&s.canvasId===session.canvasId);
-      requireValue(payload.mode==='minimal'||source,'请先进入来源主会话','SOURCE_NOT_CURRENT');
-      if(payload.mode==='branch')requireValue(!hasUnfinishedTask(state,source!.id),'来源会话任务尚未结束，暂不能创建分支','SOURCE_BUSY');
-      const orderedTasks=payload.mode==='branch'?residentSessionTaskIds(state,source!.id).map(taskId=>({sessionId:source!.id,taskId})):payload.orderedTasks??[];
-      requireValue(orderedTasks.every(t=>t.sessionId===source?.id),'临时会话只能选择当前来源任务','SINGLE_SOURCE_REQUIRED');
-      const preview=buildPreview(state,session.canvasId,orderedTasks,this.repo.cold);
-      const oldIds=new Set(workspace.snapshotIds);state.snapshots=state.snapshots.filter(s=>!oldIds.has(s.id));
-      const releasedVersions = new Set<string>();
-      const releasedObjects = new Set<string>();
-      for (const sid of oldIds) {
-        for (const held of this.repo.cold.listHeldTargets('snapshot', sid)) {
-          if (held.targetKind === 'version') {
-            releasedVersions.add(held.targetKey);
-            const sv = this.repo.cold.getSourceVersion(held.targetKey);
-            if (sv?.sourceHash) releasedObjects.add(sv.sourceHash);
-          } else if (held.targetKind === 'object') {
-            releasedObjects.add(held.targetKey);
-          }
-        }
-        this.repo.cold.removeHolds('snapshot', sid);
-      }
-      const artifacts=[...workspace.artifactIds];
-      for(const key of Object.keys(workspace))if(!['id','sessionId'].includes(key))delete (workspace as unknown as Record<string,unknown>)[key];
-      Object.assign(workspace,{workNotes:[],pinnedNotes:[],snapshotIds:[],artifactIds:artifacts,canvasSeen:{},lastSeenGraphRev:state.graphRevision});
-      for(const material of preview.parents){
-        const snapshot={...copy(material),id:id('snapshot:'),createdAt:now()};state.snapshots.push(snapshot);workspace.snapshotIds.push(snapshot.id);
-        for (const art of snapshot.artifacts ?? []) {
-          const vk = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
-          try {
-            this.repo.cold.addHold('snapshot', snapshot.id, 'version', vk);
-            if (art.hash) this.repo.cold.addHold('snapshot', snapshot.id, 'object', art.hash);
-          } catch { /* Best-effort snapshot hold. */ }
-        }
-      }
-      for (const vk of releasedVersions) this.repo.cold.deleteSourceVersionData(vk);
-      const unheldObjects = [...releasedObjects].filter(h => !this.repo.cold.hasAnyHold('object', h));
-      if (unheldObjects.length) {
-        const previousCleanup = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
-        const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []), ...unheldObjects])];
-        this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
-      }
-      const number = sessionTemporaryMode(session) === payload.mode ? session.temporaryContext?.number
-        : nextTemporaryNumber(state.sessions, payload.mode, session.id);
-      session.temporaryContext={mode:payload.mode,sourceSessionId:source?.id,revision:payload.expectedRevision+1,scope:'canvas',number};touchTemporary(session);
-      session.referenceFamilyId=undefined;
-      if(source)sessionGraphReferences(state,source.id,true);
-      initializeInheritance(state,session,orderedTasks);
-      if(source&&preview.parents[0])installPromptFork(state,workspace,source,preview.parents[0],payload.mode==='branch',undefined,this.repo.cold);
-      assembleCreatedSession(state,session,this.creationAssembler);
-      this.repo.event(workspace.id,'temporary.mode_changed',{mode:payload.mode,revision:session.temporaryContext.revision});return copy(session);
+  private holdSnapshotArtifacts(snapshot: MemorySnapshot) {
+    for (const artifact of snapshot.artifacts ?? []) {
+      const key = artifact.versionKey ?? `${artifact.id}@v${artifact.version}#g${artifact.parseGeneration ?? 0}`;
+      try {
+        this.repo.cold.addHold('snapshot', snapshot.id, 'version', key);
+        if (artifact.hash) this.repo.cold.addHold('snapshot', snapshot.id, 'object', artifact.hash);
+      } catch { /* Best-effort snapshot hold. */ }
+    }
+  }
+
+  configureTemporary(payload: ConfigureTemporaryInput) {
+    return this.repo.transaction(state => {
+      const { session } = this.assembleTemporaryConfiguration(state, payload, true);
+      this.repo.event(session.workspaceId, 'temporary.mode_changed', { mode: payload.mode, revision: session.temporaryContext!.revision });
+      return copy(session);
     });
+  }
+
+  private assembleTemporaryConfiguration(state: AppSnapshot, payload: ConfigureTemporaryInput, persistHolds: boolean) {
+    requireValue(payload&&typeof payload==='object'&&!('parents' in payload)&&!('messageIds' in payload),'记忆选择协议已更新，请刷新界面','SELECTION_PROTOCOL_CHANGED');
+    const session=sessionOf(state,payload.sessionId),workspace=workspaceOf(state,session);
+    requireValue(session.mode==='temporary','仅临时会话可配置模式');
+    requireValue(!isIndependentTemporary(session), '独立临时会话固定使用极简模式', 'MODE_LOCKED');
+    requireValue(!session.temporaryContext?.lockedAt&&!state.tasks.some(t=>t.sessionId===session.id),'发送第一条消息后不能更换模式或记忆','MODE_LOCKED');
+    requireValue(payload.expectedRevision===(session.temporaryContext?.revision??1),'模式设置已更新，请重新打开','VERSION_CONFLICT');
+    requireValue(['minimal','branch','custom'].includes(payload.mode),'临时模式无效');
+    const source=payload.mode==='minimal'?undefined:state.sessions.find(s=>s.id===payload.sourceSessionId&&s.id===payload.currentSessionId&&s.mode!=='temporary'&&s.lifecycle==='active'&&s.canvasId===session.canvasId);
+    requireValue(payload.mode==='minimal'||source,'请先进入来源主会话','SOURCE_NOT_CURRENT');
+    if(payload.mode==='branch')requireValue(!hasUnfinishedTask(state,source!.id),'来源会话任务尚未结束，暂不能创建分支','SOURCE_BUSY');
+    const orderedTasks=payload.mode==='branch'?residentSessionTaskIds(state,source!.id).map(taskId=>({sessionId:source!.id,taskId})):payload.orderedTasks??[];
+    requireValue(orderedTasks.every(t=>t.sessionId===source?.id),'临时会话只能选择当前来源任务','SINGLE_SOURCE_REQUIRED');
+    const preview=buildPreview(state,session.canvasId,orderedTasks,this.repo.cold);
+    const tx = transactionFor(state), oldIds = new Set(workspace.snapshotIds);
+    if (tx) {
+      tx.touch('sessions', session);
+      tx.touch('workspaces', workspace);
+      tx.removeWhere('snapshots', s => oldIds.has(s.id));
+    } else state.snapshots = state.snapshots.filter(s => !oldIds.has(s.id));
+    const releasedVersions = new Set<string>();
+    const releasedObjects = new Set<string>();
+    if (persistHolds) for (const sid of oldIds) {
+      for (const held of this.repo.cold.listHeldTargets('snapshot', sid)) {
+        if (held.targetKind === 'version') {
+          releasedVersions.add(held.targetKey);
+          const sv = this.repo.cold.getSourceVersion(held.targetKey);
+          if (sv?.sourceHash) releasedObjects.add(sv.sourceHash);
+        } else if (held.targetKind === 'object') {
+          releasedObjects.add(held.targetKey);
+        }
+      }
+      this.repo.cold.removeHolds('snapshot', sid);
+    }
+    const artifacts=[...workspace.artifactIds];
+    for(const key of Object.keys(workspace))if(!['id','sessionId'].includes(key))delete (workspace as unknown as Record<string,unknown>)[key];
+    Object.assign(workspace,{workNotes:[],pinnedNotes:[],snapshotIds:[],artifactIds:artifacts,canvasSeen:{},lastSeenGraphRev:state.graphRevision,
+      readRetention:{version:1,revision:0,receipts:{}}});
+    for(const material of preview.parents){
+      const snapshot={...copy(material),id:id('snapshot:'),createdAt:now()};
+      if (tx) tx.add('snapshots', snapshot); else state.snapshots.push(snapshot);
+      workspace.snapshotIds.push(snapshot.id);
+      if (persistHolds) this.holdSnapshotArtifacts(snapshot);
+    }
+    for (const vk of releasedVersions) this.repo.cold.deleteSourceVersionData(vk);
+    const unheldObjects = [...releasedObjects].filter(h => !this.repo.cold.hasAnyHold('object', h));
+    if (unheldObjects.length) {
+      const previousCleanup = this.repo.db.prepare("SELECT body FROM metadata WHERE key='temporary_artifact_cleanup'").get();
+      const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []), ...unheldObjects])];
+      this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
+    }
+    const number = sessionTemporaryMode(session) === payload.mode ? session.temporaryContext?.number
+      : nextTemporaryNumber(state.sessions, payload.mode, session.id);
+    session.temporaryContext={mode:payload.mode,sourceSessionId:source?.id,revision:payload.expectedRevision+1,scope:'canvas',number};touchTemporary(session);
+    session.referenceFamilyId=undefined;
+    if(source)sessionGraphReferences(state,source.id,true);
+    initializeInheritance(state,session,orderedTasks);
+    if(source&&preview.parents[0])installPromptFork(state,workspace,source,preview.parents[0],payload.mode==='branch',undefined,this.repo.cold);
+    assembleCreatedSession(state,session,this.creationAssembler);
+    return { session, preview };
   }
 
 
   closeTemporary(sessionId: string) {
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       const session = sessionOf(state, sessionId);
       requireValue(session.mode === 'temporary', '只能通过此入口关闭临时会话');
       const workspace = workspaceOf(state, session), tasks = new Set(state.tasks.filter(t => t.sessionId === sessionId).map(t => t.id));
@@ -897,11 +951,10 @@ export class SessionService {
       this.repo.cold.deleteHistoryFtsBySession(sessionId);
 
       const cleanupHashes: string[] = [];
-      const nextArtifacts: AppSnapshot['artifacts'] = [];
+      const discarded = new Set<string>();
       for (const art of state.artifacts) {
-        if (art.workspaceId !== workspace.id) { nextArtifacts.push(art); continue; }
         // Explicitly promoted canvas sources survive temporary session close untouched.
-        if (!art.temporary) { nextArtifacts.push(art); continue; }
+        if (art.workspaceId !== workspace.id || !art.temporary) continue;
         // Temporary artifacts cited in a bound normal session's delivery note stay private to that notebook,
         // even if the temporary session later re-parsed a newer unreferenced generation (e.g. g2 while g1 is held).
         const currentVersionKey = art.versionKey ?? `${art.id}@v${art.version}#g${art.parseGeneration ?? 0}`;
@@ -914,6 +967,7 @@ export class SessionService {
         if (heldEntries.length) {
           const deliveryHolder = heldEntries[0].holder;
           const heldVersion = heldEntries[0].ver;
+          tx.touch('artifacts', art);
           art.workspaceId = deliveryHolder;
           if (heldVersion && !this.repo.cold.hasAnyHold('version', currentVersionKey)) {
             art.version = heldVersion.version;
@@ -941,9 +995,9 @@ export class SessionService {
               this.repo.cold.deleteSourceVersionData(vk);
             }
           }
-          nextArtifacts.push(art);
           continue;
         }
+        discarded.add(art.id);
         cleanupHashes.push(art.hash);
         const coldSources = this.repo.cold.listCanvasSources(undefined, true).filter(s => s.id === art.id && s.temporary);
         for (const s of coldSources) {
@@ -965,21 +1019,24 @@ export class SessionService {
         const cleanup = [...new Set([...(previousCleanup ? JSON.parse(String(previousCleanup.body)) as string[] : []), ...cleanupHashes])];
         this.repo.db.prepare("INSERT INTO metadata(key,body) VALUES('temporary_artifact_cleanup',?) ON CONFLICT(key) DO UPDATE SET body=excluded.body").run(JSON.stringify(cleanup));
       }
-      state.sessions = state.sessions.filter(s => s.id !== sessionId);
-      state.workspaces = state.workspaces.filter(w => w.id !== workspace.id);
-      state.snapshots = state.snapshots.filter(s => !snapshots.has(s.id));
-      state.inheritanceEdges = state.inheritanceEdges.filter(e => e.childSessionId !== sessionId && e.parentSessionId !== sessionId);
-      state.tasks = state.tasks.filter(t => !tasks.has(t.id));
-      state.chatTurnBookmarks = state.chatTurnBookmarks?.filter(mark => !tasks.has(mark.id));
-      state.messages = state.messages.filter(m => m.workspaceId !== workspace.id);
-      state.steps = state.steps.filter(s => !tasks.has(s.taskId));
-      state.toolCalls = state.toolCalls.filter(c => !tasks.has(c.taskId));
-      state.changes = state.changes.filter(c => c.workspaceId !== workspace.id || c.status==='committed'||c.status==='reverted');
-      state.contextManifests = state.contextManifests.filter(m => !tasks.has(m.taskId));
-      state.presentationParts = state.presentationParts?.filter(p => !tasks.has(p.taskId));
-      state.artifacts = nextArtifacts;
-      state.events = state.events.filter(e => e.workspaceId !== workspace.id);
-      if (state.sessionReferences&&!state.sessions.some(s=>s.referenceFamilyId===sessionId)) delete state.sessionReferences[sessionId];
+      tx.removeWhere('sessions', s => s.id === sessionId);
+      tx.removeWhere('workspaces', w => w.id === workspace.id);
+      tx.removeWhere('snapshots', s => snapshots.has(s.id));
+      tx.removeWhere('inheritanceEdges', e => e.childSessionId === sessionId || e.parentSessionId === sessionId);
+      tx.removeWhere('tasks', t => tasks.has(t.id));
+      tx.removeWhere('chatTurnBookmarks', mark => tasks.has(mark.id));
+      tx.removeWhere('messages', m => m.workspaceId === workspace.id);
+      tx.removeWhere('steps', s => tasks.has(s.taskId));
+      tx.removeWhere('toolCalls', c => tasks.has(c.taskId));
+      tx.removeWhere('changes', c => c.workspaceId === workspace.id && c.status !== 'committed' && c.status !== 'reverted');
+      tx.removeWhere('contextManifests', m => tasks.has(m.taskId));
+      tx.removeWhere('presentationParts', p => tasks.has(p.taskId));
+      if (discarded.size) tx.removeWhere('artifacts', a => discarded.has(a.id));
+      tx.removeWhere('events', e => e.workspaceId === workspace.id);
+      if (state.sessionReferences && Object.hasOwn(state.sessionReferences, sessionId) && !state.sessions.some(s => s.referenceFamilyId === sessionId)) {
+        tx.touchMeta('sessionReferences');
+        delete state.sessionReferences[sessionId];
+      }
       this.repo.markColdMutation();
       this.repo.event('system', 'temporary.closed', { sessionId });
     });
@@ -987,15 +1044,14 @@ export class SessionService {
   }
 
   bookmarkTurn(payload: { sessionId: string; taskId: string; starred: boolean }) {
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const session = sessionOf(state, text(payload.sessionId, '会话 ID', 1000));
       const taskId = text(payload.taskId, '任务 ID', 1000);
       requireValue(typeof payload.starred === 'boolean', '标注状态必须为布尔值');
       requireValue(state.tasks.some(task => task.id === taskId && task.sessionId === session.id)
         || historyTurns(state, session.id).some(turn => turn.taskId === taskId), '当前会话中不存在这一轮对话', 'NOT_FOUND');
-      const marks = state.chatTurnBookmarks ??= [];
-      if (payload.starred && !marks.some(mark => mark.id === taskId)) marks.push({ id: taskId, createdAt: now() });
-      if (!payload.starred) state.chatTurnBookmarks = marks.filter(mark => mark.id !== taskId);
+      if (payload.starred && !tx.rows.get('chatTurnBookmarks', taskId)) tx.add('chatTurnBookmarks', { id: taskId, createdAt: now() });
+      if (!payload.starred) tx.removeWhere('chatTurnBookmarks', mark => mark.id === taskId);
       this.repo.event(session.workspaceId, 'chat.turn_bookmarked', { taskId, starred: payload.starred });
       return { taskId, starred: payload.starred };
     });
@@ -1004,8 +1060,9 @@ export class SessionService {
   update(payload: UpdateSessionInput): Session {
     requireValue(payload && typeof payload === 'object', '会话更新参数无效');
     requireValue(!('mode' in payload) && !('orderedTasks' in payload) && !('parents' in payload) && !('contextPolicy' in payload) && !('canvasId' in payload) && !('workspaceId' in payload), '会话模式、上下文和继承关系不能通过此入口修改', 'IMMUTABLE_SESSION');
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const session = sessionOf(state, text(payload.sessionId, '会话 ID', 1000));
+      if (payload.title !== undefined || payload.lifecycle !== undefined) tx.touch('sessions', session);
       if (payload.title !== undefined) { const title = text(payload.title, '会话标题', 1000).trim(); requireValue(title && Array.from(title).length <= SESSION_TITLE_LIMIT, `会话名称须为 1–${SESSION_TITLE_LIMIT} 个字符`); session.title = title; session.titleSource = 'manual'; }
       if (payload.lifecycle !== undefined) {
         requireValue(['active', 'archived', 'deleted'].includes(payload.lifecycle), '会话状态无效');
@@ -1024,14 +1081,17 @@ export class SessionService {
 
   replaceRequirements(payload: { sessionId: string; text: string; expectedVersion: string }) {
     const value = text(payload.text, '固定要求');
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const session = sessionOf(state, text(payload.sessionId, '会话 ID', 1000));
       requireValue(session.lifecycle === 'active' && session.mode !== 'temporary', '当前会话的固定要求不可编辑');
       const workspace = workspaceOf(state, session), notes = [...workspace.pinnedNotes];
       requireValue(payload.expectedVersion === JSON.stringify(notes.map(note => [note.id, note.version])),
         '固定要求已在其他窗口修改，请保留当前文字并重新打开笔记', 'VERSION_CONFLICT');
       // One transaction keeps the continuous editor atomic, including capacity rejection.
-      if (notes[0] && value.trim()) notes[0].sourceRefs = [...new Map(notes.flatMap(note => note.sourceRefs).map(source => [JSON.stringify(source), source])).values()];
+      if (notes[0] && value.trim()) {
+        tx.touch('workspaces', workspace);
+        notes[0].sourceRefs = [...new Map(notes.flatMap(note => note.sourceRefs).map(source => [JSON.stringify(source), source])).values()];
+      }
       for (const note of value.trim() ? notes.slice(1) : notes)
         this.noteDelete({ sessionId: session.id, kind: 'pinned', noteId: note.id, expectedVersion: note.version });
       if (value.trim()) this.noteSave({ sessionId: session.id, kind: 'pinned', text: value,
@@ -1044,7 +1104,7 @@ export class SessionService {
   noteSave(payload: SaveNoteInput): Note {
     requireValue(payload && (payload.kind === 'pinned' || payload.kind === 'work'), '笔记类型无效');
     const value = text(payload.text, '笔记正文').trim(); requireValue(value, '笔记正文不能为空');
-    return this.repo.transaction(state => {
+    return this.repo.transaction((state, tx) => {
       const session = sessionOf(state, text(payload.sessionId, '会话 ID', 1000));
       requireValue(session.lifecycle === 'active', '归档会话的笔记为只读，请先恢复会话', 'SESSION_ARCHIVED');
       const workspace = payload.kind === 'work' ? writableNotebook(state, session.id) : workspaceOf(state, session);
@@ -1082,6 +1142,7 @@ export class SessionService {
         requireValue(note.lifecycle==='multi_task', '当前任务用到的笔记请追加到任务进度', 'NOTE_LIFECYCLE');
 
       }
+      tx.touch('workspaces', workspace);
       if(existing&&payload.kind==='work')(workspace.noteVersions??=[]).push(copy(existing));
       if (existing) notes[notes.indexOf(existing)] = note; else notes.push(note);
       if (payload.kind === 'work') assertNotebookCapacity(state, workspace);
@@ -1094,7 +1155,7 @@ export class SessionService {
 
   noteDelete(payload: { sessionId: string; kind: 'pinned' | 'work'; noteId: string; expectedVersion: number }): void {
     requireValue(payload && (payload.kind === 'pinned' || payload.kind === 'work'), '笔记类型无效');
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       const session = sessionOf(state, text(payload.sessionId, '会话 ID', 1000));
       requireValue(session.lifecycle === 'active', '归档会话的笔记为只读，请先恢复会话', 'SESSION_ARCHIVED');
       const workspace = payload.kind === 'work' ? writableNotebook(state, session.id) : workspaceOf(state, session);
@@ -1108,6 +1169,7 @@ export class SessionService {
       const beforeNotes = structuredClone(notes);
       const index = notes.findIndex(note => note.id === payload.noteId); requireValue(index >= 0, '笔记不存在或不属于当前笔记区', 'NOT_FOUND');
       requireValue(payload.expectedVersion === notes[index].version, '笔记已被修改，请刷新后重试', 'VERSION_CONFLICT');
+      tx.touch('workspaces', workspace);
       notes.splice(index, 1); invalidateRequirementResponses(state, workspace);
       queueNotebookNotices(state,workspace,payload.kind,beforeNotes);
       this.repo.event(workspace.id, 'workspace.note_deleted', { noteId: payload.noteId, kind: payload.kind });
@@ -1146,11 +1208,18 @@ export class SessionService {
     });
   }
 
-  inheritancePreview(payload: CreateSessionInput & { orderedTasks: OrderedTaskSelection[] }): InheritancePreview {
+  inheritancePreview(payload: (CreateSessionInput & { orderedTasks: OrderedTaskSelection[] }) | { temporaryConfiguration: ConfigureTemporaryInput }): InheritancePreview {
     requireValue(payload && typeof payload === 'object', '继承预览参数无效');
     // The production assembler runs against a detached state. Preview cannot commit
     // reads, consume historical rounds, allocate durable aliases, or alter residency.
-    return copy(this.assembleNewSession(copy(this.repo.state), payload).preview);
+    const state = copy(this.repo.state);
+    if ('temporaryConfiguration' in payload) {
+      const config = payload.temporaryConfiguration;
+      const { session, preview } = this.assembleTemporaryConfiguration(state, config, false);
+      const outcome = inheritanceOutcome(state, session, hash([preview.contentHash, config, state.graphRevision, state.provider]));
+      return copy({ ...preview, ...outcome, contentHash: outcome.assemblyFingerprint });
+    }
+    return copy(this.assembleNewSession(state, payload, false).preview);
   }
 
 }

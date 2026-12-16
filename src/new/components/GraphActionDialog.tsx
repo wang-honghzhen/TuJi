@@ -12,7 +12,7 @@ import type { GraphActionRequest, GraphMutation, GraphMutationResult } from '../
 import { GraphChoiceField } from './GraphChoiceField';
 import { GraphNameLabel, GraphPathLabel } from './GraphPathLabel';
 
-const titles: Record<GraphActionRequest['type'], string> = { editDesign: '编辑设计信息', createNode: '创建节点', createEdge: '创建边', createSubgraph: '创建子图', group: '用所选创建子图', move: '移动到目录', deleteNode: '删除节点', deleteEdge: '删除边', deleteSubgraph: '删除子图', deleteDocument: '移出画布', replaceDocument: '替换为普通目录', registerDocument: '注册为图文档', importDocument: '引入图文档' };
+const titles: Record<GraphActionRequest['type'], string> = { editDesign: '编辑设计信息', createNode: '创建节点', createEdge: '创建边', createSubgraph: '创建子图', group: '用所选创建子图', move: '移动到目录', deleteNode: '删除节点', deleteEdge: '删除边', deleteSubgraph: '删除子图', deleteDocument: '移出画布', replaceDocument: '转为普通子图', registerDocument: '注册为图文档', importDocument: '引入图文档' };
 export function GraphActionDialog({ request, state, canvas, onSubmit, onClose }: { request: GraphActionRequest; state: GraphState; canvas: CanvasRecord;
   onSubmit: (command: GraphMutation) => GraphMutationResult | Promise<GraphMutationResult>; onClose: () => void }) {
   const paths = getStructurePaths(state, canvas); const ids = request.ids ?? [];
@@ -142,7 +142,7 @@ export function GraphActionDialog({ request, state, canvas, onSubmit, onClose }:
       {request.type === 'registerDocument' && <p className="leading-6 text-slate-300">将“<GraphNameLabel id={request.id!} name={canvasDirectory(canvas, request.id!)?.name ?? state.documents[request.id!]?.name ?? request.id!} />”注册为图文档，保留内容和位置，并加入右侧图文档列表。仅可注册画布局部且不含图文档的普通子图。{canvas.nodeReferenceIds?.some((id) => paths.some((row) => row.id === id && row.segments.some((segment) => segment.id === request.id))) && <span className="block mt-2 text-amber-200">此子图包含共享节点引用。注册会将这些节点的原始归属转移到新图文档，原目录不再拥有它们，已有画布节点引用保留。</span>}</p>}
       {request.type === 'deleteDocument' && <p className="leading-6 text-slate-300">将此图文档移出当前画布。原图文档及其他画布中的引用保留，可从右侧图文档列表重新引入。</p>}
       {request.type === 'replaceDocument' && <div className="space-y-3 leading-6 text-slate-300">
-        <p>将此图文档的完整内容和内部关系复制为独立普通目录，替换当前画布中的入口。原图文档和其他画布保留，后续修改互不影响。</p>
+        <p>在当前画布用独立普通子图副本替换图文档入口，保留源图文档，以及副本内部、连向本画布普通节点和其他图文档的关系。副本的私有连线只在当前画布显示。</p>
         <p>当前内容的会话短代指尽量延续；仍在画布其他位置显示的原对象保留代指，其副本另行编号。历史记录保留原版本，正在运行的会话会暂停，继续时重新核对内容。</p>
       </div>}
       {request.type === 'deleteSubgraph' && <div className="space-y-2">

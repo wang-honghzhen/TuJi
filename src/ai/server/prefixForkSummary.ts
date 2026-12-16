@@ -12,6 +12,7 @@ import { requestTokens, type ModelRequest, type ProviderConfig, type ToolDefinit
 import { isEligibleRollingSegment, taskSummaryUnits, type TaskSummaryInput } from './taskSummaryEngine';
 import { makeRange, summarySegments, type SummaryRangePlan } from './taskSummaryRanges';
 import { summaryUnitBindings } from './taskSummaryWindow';
+import { isWebTool } from './webTools';
 
 export interface PrefixForkContext {
   tools: ToolDefinition[];
@@ -69,10 +70,11 @@ export function planPrefixForkSummary(options: {
   const stage = before.stageDraft;
   if (stage.entries.length !== before.prefixEntryEnds.length) return;
   if (stage.toolsSignature !== digest(forkContext.tools) || stage.routeSignature !== promptRouteSignature(provider)) return;
+  if (forkContext.tools.filter(tool => isWebTool(tool.name)).length !== (state.webCapabilityAvailable === true ? 2 : 0)) return;
 
   // Match the exact visibility state that produced `before` (including any append-time preview receipts).
   let beforeState = inheritedReadScope(state, task);
-  if (stage.retentionDraft?.receiptIds.length) beforeState = previewReceipts(beforeState, stage.retentionDraft.receiptIds);
+  if (stage.retentionDraft?.receiptIds.length) beforeState = previewReceipts(beforeState, stage.retentionDraft.receiptIds, new Set(stage.retentionDraft.referenceReceiptIds));
   beforeState = previewWriteReceipts(beforeState, stage.retentionDraft?.writeReceiptIds ?? []);
   const rangeRecords = allEvidence(beforeState, task);
 
@@ -191,7 +193,7 @@ export function planPrefixForkSummary(options: {
     if (entry.noticeId && newNoticeIds.has(entry.noticeId)) return;
   }
 
-  // Use the exact image-aware message boundary captured by `attachmentPromptLayout`.
+  // Slice at an image-aware stable boundary, excluding the per-turn networking instruction.
   const layout = before.prefixEntryEnds[cutEntryIndex];
   const stableCount = before.contextMetrics?.stableMessageCount ?? before.messages.length;
   if (!layout || layout.entryId !== entries[cutEntryIndex].id || layout.pendingCalls !== 0

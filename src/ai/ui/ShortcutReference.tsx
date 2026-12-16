@@ -29,6 +29,8 @@ const sections: Array<{ title: string; rows: Array<[string, string, string]> }> 
     ['Esc', '取消选中并收起详情', '三维场景'],
   ] },
   { title: '画布对象', rows: [
+    ['Ctrl + Z', '撤销当前画布的手动修改', '最多 30 步，切换画布时自动固定历史'],
+    ['Ctrl + Y / Ctrl + Shift + Z', '重做当前画布的手动修改', '退出文字输入后使用'],
     ['Ctrl + F', '搜索当前画布中的对象', '二维或三维，退出文字输入后使用'],
     ['Alt + 单击', '固定对象详情，点击字段可编辑', '三个视图均可使用，也可选中节点或边，再点工具栏的「编辑」'],
     ['右键', '创建节点、边或子图', '二维画布空白处'],
@@ -42,14 +44,23 @@ const sections: Array<{ title: string; rows: Array<[string, string, string]> }> 
   ] },
 ];
 
+function ShortcutKeys({ text }: { text: string }) {
+  const parts = text.split(/(\s+[·/]\s+)/);
+  return <span className="ai-shortcut-keys">{parts.map((part, index) => (
+    /^\s+[·/]\s+$/.test(part)
+      ? <span key={index} className="ai-shortcut-sep" aria-hidden="true">{part.trim()}</span>
+      : <kbd key={index}>{part.trim()}</kbd>
+  ))}</span>;
+}
+
 export function ShortcutReference() {
   return <div className="ai-column" data-shortcut-reference>
     <div className="ai-settings-intro"><h3>常用快捷键</h3><p className="ai-muted">请先关闭设置、返回工作区，再在对应区域使用。画布键盘操作前，请退出文字输入。</p></div>
     {sections.map(section => <section className="ai-card ai-column" key={section.title}><h3>{section.title}</h3>
-      <div className="new-scroll" style={{ overflowX: 'auto' }}><table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, textAlign: 'left' }}>
-        <thead><tr>{['按键', '功能', '生效位置'].map(label => <th key={label} style={{ padding: '8px', color: '#aeb8cb' }}>{label}</th>)}</tr></thead>
-        <tbody>{section.rows.map(([key, action, scope]) => <tr key={key + scope} style={{ borderTop: '1px solid #ffffff12' }}>
-          <td style={{ padding: '10px 8px', minWidth: 140 }}><kbd>{key}</kbd></td><td style={{ padding: '10px 8px' }}>{action}</td><td className="ai-muted" style={{ padding: '10px 8px' }}>{scope}</td>
+      <div className="new-scroll" style={{ overflowX: 'auto' }}><table className="ai-shortcut-table">
+        <thead><tr>{['按键', '功能', '生效位置'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{section.rows.map(([key, action, scope]) => <tr key={key + scope}>
+          <td><ShortcutKeys text={key} /></td><td>{action}</td><td className="ai-muted">{scope}</td>
         </tr>)}</tbody>
       </table></div>
     </section>)}

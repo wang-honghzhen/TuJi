@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { getCanvasPaths } from '@/v3/paths';
-import type { DesignNodeData, GraphEdge, GraphState } from '@/v3/types';
+import { isDraftPreviewOnly } from '@/v3/canvasProjection';
+import { getCanvasMembership, getHierarchyIndex, isEdgeVisibleOnCanvas, owningDocumentId } from '@/v3/hierarchyIndex';
+import type { CanvasRecord, DesignNodeData, GraphEdge, GraphState } from '@/v3/types';
 import type {
   AppSnapshot,
   CanvasSeenEntry,
@@ -9,6 +11,7 @@ import type {
   Task,
   Workspace,
 } from '../domain';
+import { transactionFor } from './repositoryTransaction';
 
 export type CanvasSeen = Record<string, CanvasSeenEntry>;
 export interface CanvasObject {
@@ -21,9 +24,13 @@ export interface CanvasObject {
   children: string[];
   edges: string[];
   hash: string;
+  /** Mount-only changes fence writes but aren't edits to the original item. */
+  contentHash?: string;
   edgeHash?: string;
   design?: DesignNodeData;
+  figure?: import('@/shared/figures').NodeFigure;
   edge?: GraphEdge;
+  sharing?: { sharedCanvasCount: number; sharedDocumentRef?: string };
 }
 export const semanticHash = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const edgeFields = (e: GraphEdge) => [
@@ -36,6 +43,29 @@ const edgeFields = (e: GraphEdge) => [
   e.routeStyle ?? null,
 ];
 const cache = new WeakMap<GraphState, Map<string, Map<string, CanvasObject>>>();
+const mountCache = new WeakMap<GraphState, Map<string, {ids: string[]; sharedHash?: string}>>();
+
+/** A temporary preview of the same document isn't a separate destination.
+ * Editing from the preview itself still needs to disclose all other mounts. */
+export function countsForSharing(graph: GraphState, canvas: CanvasRecord, currentId: string) {
+  return canvas.canvasId === currentId || !isDraftPreviewOnly(graph,canvas);
+}
+
+/** Keep canvas identities private. A change of mounts, even at the same count,
+ * invalidates the old observation before an edit may propagate to new places. */
+function documentMounts(graph: GraphState, current: CanvasRecord) {
+  const preview = isDraftPreviewOnly(graph,current);
+  const cached = mountCache.get(graph);
+  if (!preview && cached) return cached;
+  const active = new Set(graph.canvases.filter(c=>countsForSharing(graph,c,current.canvasId)).map(c=>c.canvasId));
+  const result = new Map<string, {ids: string[]; sharedHash?: string}>();
+  for (const [id, rows] of getHierarchyIndex(graph).mounts) {
+    const ids = [...new Set(rows.map(row => row.canvasId).filter(id=>active.has(id)))].sort();
+    result.set(id, {ids,sharedHash:ids.length > 1 ? semanticHash([id, ids]) : undefined});
+  }
+  if (!preview) mountCache.set(graph, result);
+  return result;
+}
 
 export function canvasObjects(graph: GraphState, canvasId: string): Map<string, CanvasObject> {
   let canvases = cache.get(graph);
@@ -45,6 +75,8 @@ export function canvasObjects(graph: GraphState, canvasId: string): Map<string, 
   const objects = new Map<string, CanvasObject>();
   const canvas = graph.canvases.find((c) => c.canvasId === canvasId);
   if (!canvas) return objects;
+  const membership = getCanvasMembership(graph, canvas);
+  const mounts = documentMounts(graph,canvas);
   for (const row of getCanvasPaths(graph, canvas)) {
     if (row.kind === 'root') continue;
     const node = graph.nodes[row.id],
@@ -55,8 +87,11 @@ export function canvasObjects(graph: GraphState, canvasId: string): Map<string, 
     const children = dir?.childIds ?? (doc ? [...doc.childDocumentIds, ...doc.childNodeIds] : []);
     const design = node?.design;
     const data = design ? Object.entries(design).sort(([a], [b]) => a.localeCompare(b)) : null;
-    const hash = semanticHash(
-      node ? [name, content, data, row.parentId] : [row.kind, name, content, row.parentId, [...children].sort()]
+    const root = owningDocumentId(graph, row.id);
+    const mount = root && mounts.get(root);
+    const shared = mount && mount.sharedHash;
+    const bodyHash = semanticHash(
+      node ? [name, content, data, row.parentId, ...(node.figure ? [node.figure.key] : [])] : [row.kind, name, content, row.parentId, [...children].sort()]
     );
     objects.set(row.id, {
       id: row.id,
@@ -66,24 +101,32 @@ export function canvasObjects(graph: GraphState, canvasId: string): Map<string, 
       parentId: row.parentId,
       children,
       design,
+      ...(node?.figure ? { figure: node.figure } : {}),
       path: row.segments.slice(1).map((s) => s.name),
       edges: [],
-      hash,
+      hash: shared ? semanticHash([bodyHash, shared]) : bodyHash,
+      ...(shared && root && mount ? { contentHash: bodyHash, sharing: { sharedDocumentRef: root, sharedCanvasCount: mount.ids.length } } : {}),
     });
   }
   for (const edge of graph.edges) {
-    if (edge.removed) continue;
+    if (!isEdgeVisibleOnCanvas(graph, membership, edge)) continue;
     const a = objects.get(edge.sourceNodeId),
       b = objects.get(edge.targetNodeId);
-    if (!a && !b) continue;
     a?.edges.push(edge.edgeId);
     if (b !== a) b?.edges.push(edge.edgeId);
+    // A private endpoint restricts the edge to its own canvas. Two document
+    // endpoints make it visible on either set of mounts, including outside edges.
+    const left = owningDocumentId(graph, edge.sourceNodeId), right = owningDocumentId(graph, edge.targetNodeId);
+    const visibleOn = left && right ? left === right ? mounts.get(left)?.ids ?? []
+      : [...new Set([...(mounts.get(left)?.ids ?? []), ...(mounts.get(right)?.ids ?? [])])].sort() : [];
     objects.set(edge.edgeId, {
       id: edge.edgeId,
       kind: 'edge',
       name: edge.edgeContent,
       content: edge.edgeContent,
-      hash: semanticHash(edgeFields(edge)),
+      hash: semanticHash(visibleOn.length > 1 ? [edgeFields(edge), visibleOn] : edgeFields(edge)),
+      ...(visibleOn.length > 1 ? {contentHash:semanticHash(edgeFields(edge)), sharing: {sharedCanvasCount:visibleOn.length,
+        ...(left === right && left && objects.has(left) ? {sharedDocumentRef:left} : {})}} : {}),
       edge,
       path: [],
       children: [],
@@ -111,12 +154,14 @@ export function canvasCard(item: CanvasObject) {
   return {
     refId: item.id,
     kind: item.kind,
+    ...item.sharing,
     name,
     ...(name.length < item.name.length ? { nameTruncated: true } : {}),
   };
 }
 
 export interface Delivery {
+  figureRange?: { start: number; end: number; length: number };
   listSlice?: { field: 'children' | 'edges'; start: number; end: number; length: number };
   metaSlice?: { field: 'name' | 'design'; start: number; end: number; length: number };
   name?: boolean;
@@ -126,12 +171,25 @@ export interface Delivery {
   edges?: boolean;
   full?: boolean;
 }
-export function observe(seen: CanvasSeen, item: CanvasObject, seq: number, delivery: Delivery = {}) {
+export function observe(seen: CanvasSeen, item: CanvasObject, seq: number, delivery: Delivery = {}, taskId?: string) {
   const old = Object.hasOwn(seen, item.id) ? seen[item.id] : undefined;
   const row: CanvasSeenEntry =
     old?.hash === item.hash
       ? { ...old, lastSeq: seq }
       : { kind: item.kind, hash: item.hash, lastSeq: seq, fullBody: false };
+  if (delivery.figureRange && item.figure) {
+    // Once a turn has ended only the caption is in the default prompt.
+    if (row.figureTaskId !== taskId) {
+      row.figureTaskId = taskId;
+      delete row.figurePrefix;
+      delete row.figureRead;
+    }
+    const {start,end,length} = delivery.figureRange;
+    if (start <= (row.figurePrefix ?? 0)) {
+      row.figurePrefix = Math.max(row.figurePrefix ?? 0, end);
+      if (row.figurePrefix === length) { row.figureRead = item.figure.key; delete row.figurePrefix; }
+    }
+  }
   if (delivery.name) row.hasName = true;
   if (delivery.design) row.hasDesign = true;
   if (delivery.metaSlice) {
@@ -200,7 +258,7 @@ export function recordCanvasChanges(
   state: AppSnapshot,
   before: GraphState | null,
   actor: GraphChangeLogEntry['actor'],
-  task?: Task
+  task?: Task,
 ) {
   if (!before || !state.graph) return;
   const after = state.graph,
@@ -211,7 +269,7 @@ export function recordCanvasChanges(
     for (const id of new Set([...old.keys(), ...current.keys()])) {
       const a = old.get(id),
         b = current.get(id);
-      if (a?.hash === b?.hash) continue;
+      if ((a?.contentHash ?? a?.hash) === (b?.contentHash ?? b?.hash)) continue;
       const obj = (b ?? a)!;
       const op = !a ? 'create' : !b ? 'delete' : a.parentId !== b.parentId ? 'move' : 'update';
       const key = JSON.stringify([id, op, obj.parentId]),
@@ -232,6 +290,8 @@ export function recordCanvasChanges(
     }
   }
   if (!items.size) return;
+  const tx = transactionFor(state);
+  tx?.touchMeta('canvasChangelog');
   const log = (state.canvasChangelog ??= []);
   log.push({
     graphRevision: state.graphRevision,
@@ -241,7 +301,10 @@ export function recordCanvasChanges(
     sessionId: task?.sessionId,
     items: [...items.values()],
   });
-  if (log.length > 500) state.oldestChangelogRev = log.splice(0, log.length - 500).at(-1)!.graphRevision;
+  if (log.length > 500) {
+    tx?.touchMeta('oldestChangelogRev');
+    state.oldestChangelogRev = log.splice(0, log.length - 500).at(-1)!.graphRevision;
+  }
 }
 
 export function canvasNotice(
@@ -266,7 +329,7 @@ export function canvasNotice(
   for (const entry of log) {
     if (entry.graphRevision <= since || (entry.actor === 'ai' && entry.sessionId === task.sessionId)) continue;
     for (const item of entry.items) {
-      if (!item.canvasIds.includes(task.canvasId) && !Object.hasOwn(seen, item.id)) continue;
+      if (!item.canvasIds.includes(task.canvasId)) continue;
       const previous = changes.get(item.id);
       if (
         previous?.op === 'create' &&
@@ -300,17 +363,24 @@ export function canvasNotice(
   if (!rows.length) return compactLine;
   const shown = rows.slice(0, rows.length > 20 && !overflow ? 15 : 20);
   const lines = shown.map(([id, item]) => {
+    const present = live.has(id);
     const label = item.revert
       ? '用户回退'
-      : { create: '新增', update: '更新', move: '移动', delete: '删除/移出' }[item.op];
-    const parent = item.parentId && live.has(item.parentId) ? ' → ' + encode(item.parentId) : '';
-    const endpoints = item.endpoints ? '（' + item.endpoints.map(encode).join(' → ') + '）' : '';
+      : !present
+        ? '删除/移出'
+        : { create: '新增', update: '更新', move: '移动', delete: '删除/移出' }[item.op];
+    const name = present ? item.name : '';
+    const parent = present && item.parentId && live.has(item.parentId) ? ' → ' + encode(item.parentId) : '';
+    const endpoints =
+      present && item.endpoints && live.has(item.endpoints[0]) && live.has(item.endpoints[1])
+        ? '（' + item.endpoints.map(encode).join(' → ') + '）'
+        : '';
     return (
       '- ' +
       label +
       '：' +
       encode(id) +
-      (item.name ? '（' + item.name.slice(0, 80) + '）' : '') +
+      (name ? '（' + name.slice(0, 80) + '）' : '') +
       parent +
       endpoints +
       (seen[id] ? ' ※此前读过' : '') +

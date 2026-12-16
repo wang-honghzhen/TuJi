@@ -1,0 +1,98 @@
+{
+  "format": "qixue-document",
+  "version": 2,
+  "exportedAt": "2026-12-12T18:03:10.474Z",
+  "rootDocumentId": "binary-search-demo",
+  "layoutVersion": 3,
+  "documents": [
+    {
+      "documentId": "binary-search-demo",
+      "kind": "document",
+      "mode": "explore",
+      "name": "二分查找 · 为什么能丢掉一半？",
+      "childNodeIds": [
+        "interval",
+        "decision",
+        "growth"
+      ],
+      "childDocumentIds": [],
+      "placements": {
+        "interval": {
+          "x": 60,
+          "y": 70,
+          "source": "auto"
+        },
+        "decision": {
+          "x": 480,
+          "y": 70,
+          "source": "auto"
+        },
+        "growth": {
+          "x": 900,
+          "y": 70,
+          "source": "auto"
+        }
+      },
+      "rev": 1,
+      "metadata": {
+        "createdAt": "2026-12-12T18:03:10.335Z",
+        "updatedAt": "2026-12-12T18:03:10.335Z",
+        "version": "3.0",
+        "description": "从有序数组中寻找 13。沿着两条连线，先看区间，再看判断过程，最后看比较次数。"
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "figure": {
+        "kind": "html",
+        "description": "有序数组中，13 大于中点值 8，下一轮只查下标 4 到 6。",
+        "key": "9c61c8f7d574b711480948aa34efcefc368c9e849e198e1b9ee7255d74a8ad3d"
+      },
+      "nodeId": "interval",
+      "name": "找 13，先比较中点",
+      "content": ""
+    },
+    {
+      "figure": {
+        "kind": "mermaid",
+        "description": "在非空区间里比较一次，找到目标或缩小区间。",
+        "key": "dd72c5172543977111d994f118820e29e6756481fe8bf09170e598463be10001"
+      },
+      "nodeId": "decision",
+      "name": "每轮如何移动边界？",
+      "content": "在**升序数组**中维护闭区间 $[l,r]$。如果目标存在且尚未找到，它一定在这个区间里。\n\n~~~python\ndef find(a, target):\n    l, r = 0, len(a) - 1\n    while l <= r:\n        m = (l + r) // 2\n        if a[m] == target:\n            return m\n        if a[m] < target:\n            l = m + 1\n        else:\n            r = m - 1\n    return -1\n~~~\n\n示例的第二轮检查下标 5，正好找到 13。"
+    },
+    {
+      "figure": {
+        "kind": "svg",
+        "description": "数组从 7 个元素增至 127 个，最坏情况只需多查看 4 个中点。",
+        "key": "1a0b55b3af7d92619a19614f08732a11ab57785ebbc39661f1dcc792b19fd954"
+      },
+      "nodeId": "growth",
+      "name": "最坏要比较多少次？",
+      "content": "数组长度为 $n$，每轮至多保留原区间的一半。按访问过的中点数计算，最坏情况为\n\n$$\nC(n)=\\lceil\\log_2(n+1)\\rceil\n$$\n\n| 元素个数 | 最多访问中点数 |\n| ---: | ---: |\n| 7 | 3 |\n| 15 | 4 |\n| 31 | 5 |\n| 127 | 7 |\n\n时间复杂度为 $O(\\log n)$。"
+    }
+  ],
+  "edges": [
+    {
+      "edgeId": "moves",
+      "sourceNodeId": "interval",
+      "targetNodeId": "decision",
+      "edgeContent": "根据中点比较结果缩小搜索区间",
+      "directed": true
+    },
+    {
+      "edgeId": "bounds",
+      "sourceNodeId": "decision",
+      "targetNodeId": "growth",
+      "edgeContent": "每轮排除至少一半候选元素，因此只需 $O(\\log n)$ 轮。",
+      "directed": true
+    }
+  ],
+  "figureSources": {
+    "9c61c8f7d574b711480948aa34efcefc368c9e849e198e1b9ee7255d74a8ad3d": "<div data-width=\"672\" data-height=\"232\" style=\"padding:22px 25px;font-size:20px\">\n  <div style=\"font-weight:600\">目标值 13　·　第一轮</div>\n  <div style=\"display:flex;gap:8px;margin-top:14px;text-align:center\">\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">0</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#495973\">2</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">1</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#495973\">4</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">2</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#495973\">5</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">3</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#99562d\">8</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">4</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#0e737f\">10</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">5</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#0e737f\">13</div></div>\n    <div style=\"flex:1\"><div style=\"font-size:16px;opacity:.75\">6</div><div style=\"border-radius:10px;line-height:56px;color:#f0f8ff;background:#0e737f\">19</div></div>\n  </div>\n  <div style=\"margin-top:15px;text-align:right;color:var(--accent)\">保留右侧三个元素　↑</div>\n</div>",
+    "dd72c5172543977111d994f118820e29e6756481fe8bf09170e598463be10001": "flowchart TD\n A[取中点 m] --> B{比较目标与中点值}\n B -->|小于| C[右界改为 m 减 1]\n B -->|相等| D[返回下标 m]\n B -->|大于| E[左界改为 m 加 1]",
+    "1a0b55b3af7d92619a19614f08732a11ab57785ebbc39661f1dcc792b19fd954": "<svg viewBox=\"0 0 660 308\" font-size=\"16\">\n <text x=\"22\" y=\"29\" font-size=\"19\">最多访问的中点数</text>\n <path d=\"M52 46 V254 H629\" stroke=\"currentColor\" opacity=\".4\" fill=\"none\"/>\n <g text-anchor=\"middle\">\n  <g transform=\"translate(95 254)\"><rect x=\"-21\" y=\"-25\" width=\"42\" height=\"25\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-34\">1</text><text y=\"24\">1</text></g>\n  <g transform=\"translate(174 254)\"><rect x=\"-21\" y=\"-50\" width=\"42\" height=\"50\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-59\">2</text><text y=\"24\">3</text></g>\n  <g transform=\"translate(253 254)\"><rect x=\"-21\" y=\"-75\" width=\"42\" height=\"75\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-84\">3</text><text y=\"24\">7</text></g>\n  <g transform=\"translate(332 254)\"><rect x=\"-21\" y=\"-100\" width=\"42\" height=\"100\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-109\">4</text><text y=\"24\">15</text></g>\n  <g transform=\"translate(411 254)\"><rect x=\"-21\" y=\"-125\" width=\"42\" height=\"125\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-134\">5</text><text y=\"24\">31</text></g>\n  <g transform=\"translate(490 254)\"><rect x=\"-21\" y=\"-150\" width=\"42\" height=\"150\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-159\">6</text><text y=\"24\">63</text></g>\n  <g transform=\"translate(569 254)\"><rect x=\"-21\" y=\"-175\" width=\"42\" height=\"175\" rx=\"5\" fill=\"var(--accent)\" opacity=\".8\"/><text y=\"-184\">7</text><text y=\"24\">127</text></g>\n </g>\n <text x=\"601\" y=\"278\">n</text>\n</svg>"
+  }
+}

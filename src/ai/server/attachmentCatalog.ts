@@ -5,6 +5,7 @@ import { attachmentLimits } from '../attachments';
 import { messageAttachments, sourceVisible, inputCapacity } from '../memory';
 import { residentSessionTaskIds } from '../sessionContext';
 import { estimateTokens } from '../tokens';
+import { effectiveModelProvider } from './apiConfiguration';
 import { requestTokens } from './providers';
 import { toolDefinitions } from './tools';
 import { isMinimalSession } from '../temporaryModes';
@@ -309,7 +310,7 @@ export function assertProtectionCapacity(state: AppSnapshot, task: Task, protect
   const mandatory = stage?.entries.filter(e => !['history', 'references', 'progress'].includes(e.category)) ?? [];
   let tools=toolDefinitions({write:true,graph:true});
   if(stage?.lastRequest?.serialized)try{tools=JSON.parse(stage.lastRequest.serialized).tools??tools;}catch{/* Use the conservative complete registry. */}
-  const required = requestTokens({...state.provider,...task.modelSelection},{messages:mandatory.flatMap(e=>e.wireMessages??e.messages),tools}) + 512;
+  const required = requestTokens(effectiveModelProvider(state.provider,task.modelSelection),{messages:mandatory.flatMap(e=>e.wireMessages??e.messages),tools}) + 512;
   const limit = attachmentLimits(state), reserve = Math.min(limit.maxReadTokens, inputCapacity(state) * .17);
   requireValue(required + estimateTokens(JSON.stringify(rows)) + reserve <= inputCapacity(state),
     '受保护清单与必要上下文超过模型输入容量；已有保护保持，请缩小清单读取范围或提高容量后重试', 'ATTACHMENT_PROTECTION_CAPACITY');

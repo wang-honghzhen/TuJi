@@ -2,7 +2,7 @@ import type { AppSnapshot, Task, ToolCallRecord } from '../domain';
 import type { FrozenRead } from '../contextState';
 import { AUTO_CONTEXT } from '../contextState';
 import { estimateTokens } from '../tokens';
-import { id, now } from './repository';
+import { id, now, transactionFor } from './repository';
 import { directReadBudgets, readCapacityReceipt } from './directReadBudget';
 import { resultPages } from './resultPaging';
 import { readCoverage, pageCoverage, READ_FORMAT_VERSION } from './readCoverage';
@@ -58,6 +58,7 @@ export function freezeWebRead(state: AppSnapshot, task: Task, call: ToolCallReco
     sources: [], createdAt: now(), expiresAt: Date.now() + GRAPH_READ_LIMITS.ttlMs };
   checkFrozenStorage(workspace.frozenReads ?? [], [read]);
   const result = frame(pages[0], 1, pages.length);
+  transactionFor(state)?.touch('workspaces', workspace);
   (workspace.frozenReads ??= []).push(read);
   rememberReadPage(call, pointerId, 1); call.resultSources = [];
   rememberPageOrigin(call,read,1);

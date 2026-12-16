@@ -110,6 +110,35 @@ export function getCanvasMembership(state: GraphState, canvas: CanvasRecord): Ca
 
 export type CanvasEdgeScope = 'internal' | 'cross' | 'outside';
 
+/** The canonical document, if any, that owns this record or node. */
+export function owningDocumentId(state: GraphState, id: string): string | undefined {
+  const hierarchy = getHierarchyIndex(state);
+  const recordId = state.documents[id] ? id : hierarchy.nodeParents.get(id);
+  if (!recordId) return undefined;
+  const rootId = hierarchy.treeRoots.get(recordId) ?? recordId;
+  return state.documents[rootId]?.kind === 'document' ? rootId : undefined;
+}
+
+export function isDocumentOwnedEntity(state: GraphState, id: string): boolean {
+  return owningDocumentId(state, id) !== undefined;
+}
+
+/** Outside edges can expose canonical document endpoints on any canvas that contains the other endpoint. */
+export function isEdgeVisibleOnCanvas(state: GraphState, membership: CanvasMembership,
+  edge: Pick<GraphEdge, 'sourceNodeId' | 'targetNodeId' | 'removed'>): boolean {
+  if (edge.removed) return false;
+  const hasSource = membership.members.has(edge.sourceNodeId);
+  const hasTarget = membership.members.has(edge.targetNodeId);
+  if (hasSource && hasTarget) return true;
+  if (!hasSource && !hasTarget) return false;
+  return isDocumentOwnedEntity(state, hasSource ? edge.targetNodeId : edge.sourceNodeId);
+}
+
+export function visibleCanvasEdges(state: GraphState, canvas: CanvasRecord): GraphEdge[] {
+  const membership = getCanvasMembership(state, canvas);
+  return state.edges.filter(edge => isEdgeVisibleOnCanvas(state, membership, edge));
+}
+
 /** Use actual endpoints and their mounted parents, including the canvas root. */
 export function canvasEdgeScope(state: GraphState, membership: CanvasMembership,
   edge: Pick<GraphEdge, 'sourceNodeId' | 'targetNodeId'>): CanvasEdgeScope {

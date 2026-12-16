@@ -1,5 +1,6 @@
 import type { AppSnapshot, ToolCallRecord } from '../domain';
 import { allReviewChanges, allReviewDecisions, rollbackReview } from '../changeReview';
+import { allRetainedCalls, originResultId } from './readVisibility';
 
 // Authored note text is task material: only a task summary may shorten it.
 export const RECEIPTABLE_WRITES = new Set(['graph_edit','graph_propose_changes','graph_apply_changes','workspace_delete_work_notes']);
@@ -27,6 +28,7 @@ export function writeReceiptEntry(state: AppSnapshot, call: ToolCallRecord) {
       operationId:value.operationId??call.operationId,changeSetId:value.changeSetId,noteId:value.noteId,version:value.version,
       ...(proposalReason?{reason:proposalReason}:{}),
       affectedRefs:value.affectedRefs,temporaryRefs:value.temporaryRefs,code:value.code,executed:value.executed,
+      replacements:value.replacements,affectedCanvasCount:value.affectedCanvasCount,
       applied:value.applied,repeated:value.repeated,replayed:value.replayed,nextAction:value.nextAction,
       // Failure details carry execution evidence and recovery entries, not omitted body text.
       details:value.details,
@@ -37,14 +39,15 @@ export function writeReceiptEntry(state: AppSnapshot, call: ToolCallRecord) {
     return {receipt,taskId:call.taskId,stepId:call.stepId,revision,decisionIds};
   }catch{return;}
 }
-export function eligibleWriteReceipt(state:AppSnapshot,call:ToolCallRecord,protectedCalls:Set<string>):boolean {
-  return RECEIPTABLE_WRITES.has(call.name)&&['completed','rejected'].includes(call.status)&&call.presentedAt!==undefined
-    &&!protectedCalls.has(call.originResultId??call.id)&&!!writeReceiptEntry(state,call);
+export function eligibleWriteReceipt(state:AppSnapshot,call:ToolCallRecord,protectedCalls:Set<string>,referenceTaskIds?:ReadonlySet<string>):boolean {
+  return RECEIPTABLE_WRITES.has(call.name)&&['completed','rejected'].includes(call.status)
+    &&(referenceTaskIds?.has(call.taskId)||call.presentedAt!==undefined&&!protectedCalls.has(originResultId(call)))
+    &&!!writeReceiptEntry(state,call);
 }
 export function previewWriteReceipts(state:AppSnapshot,ids:string[]):AppSnapshot {
   if(!ids.length)return state;
   const ledger=structuredClone(state.contextRetention??{version:1,revision:0,receipts:{}});
-  const calls=new Map([...state.snapshots.flatMap(s=>s.toolCalls??[]),...state.toolCalls].map(c=>[c.originResultId??c.id,c]));
+  const calls=new Map(allRetainedCalls(state).map(c=>[originResultId(c),c]));
   for(const id of ids){const call=calls.get(id),entry=call&&writeReceiptEntry(state,call);if(entry)(ledger.writeReceipts??={})[id]=entry;}
   return {...state,contextRetention:ledger};
 }

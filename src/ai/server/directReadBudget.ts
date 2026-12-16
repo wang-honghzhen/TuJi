@@ -3,6 +3,7 @@ import { AUTO_CONTEXT } from '../contextState';
 import { inputCapacity } from '../memory';
 import { estimateTokens } from '../tokens';
 import { readCoverage, readKind } from './readCoverage';
+import { effectiveModelProvider } from './apiConfiguration';
 import { requestTokens, imageTokens } from './providers';
 import { isDataRead } from './toolContextKinds';
 
@@ -26,7 +27,7 @@ export function directReadBudgets(state:AppSnapshot,task:Task,call:ToolCallRecor
   if(submitted?.serialized)try{
     const request=JSON.parse(submitted.serialized);
     const reads=new Set(state.toolCalls.filter(c=>isDataRead(c.name)).map(c=>c.providerCallId));
-    const rawBase=requestTokens({...state.provider,...task.modelSelection},{...request,messages:request.messages.map((m:import('../domain').ProtocolMessage)=>
+    const rawBase=requestTokens(effectiveModelProvider(state.provider,task.modelSelection),{...request,messages:request.messages.map((m:import('../domain').ProtocolMessage)=>
       m.role==='tool'&&reads.has(m.toolCallId??'')?{...m,content:'{"bodyOmitted":true}'}:m)});
     // The calibrated upper bound for the entire submitted input also bounds its base.
     // Do not infer a proportional token discount for a removed subset.

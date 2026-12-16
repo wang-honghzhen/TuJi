@@ -5,10 +5,11 @@ import type { ChangeSet, ChatMessage, Interaction, Task, ToolCallRecord } from '
 import { AiError, AiModal, useAction } from './common';
 import { webUrl } from '../webAccess';
 import { reviewedCallResult, reviewFooter } from '../changeReview';
-import { toolDescription, type ToolDescriptionState } from '../toolDescriptions';
+import { figureRejection, toolDescription, type ToolDescriptionState } from '../toolDescriptions';
 import type { ConversationArtifacts } from './useConversationResources';
 import { AiAttachmentChip } from './AiAttachmentChip';
 import { AiSourcePreviewModal, type SourcePreviewTarget } from './AiSourcePreviewModal';
+import { ReadingContent } from '@/rich/Content';
 import { AiTargetRefs } from './AiTargetRefs';
 
 /** Pretty-printed patch bodies are only built while a patch is actually open: rendering every
@@ -115,7 +116,8 @@ export function AiMessageView({ message, canvasId, sessionId, artifactsById, onN
       return artifact && sessionId ? <AiAttachmentChip key={key} artifact={artifact} version={typeof ref.version === 'number' ? ref.version : undefined}
         versionKey={ref.versionKey} sessionId={sessionId} loadThumbnail={false} /> : <span key={key} className="ai-chip">附件不可用</span>;
     })}</div>}
-    {(message.text||!attachments.length)&&<div className="ai-pre">{message.text || (message.status === 'streaming' ? '…' : message.targetRefs.length ? '已定位相关画布内容。' : '（空记录）')}</div>}
+    {(message.text||!attachments.length)&&<div className="ai-pre">{message.text ? <ReadingContent text={message.text} chat streaming={message.status==='streaming'} canvasId={message.role==='assistant'?canvasId:undefined}/> : (message.status === 'streaming' ? '…' : message.targetRefs.length ? '已定位相关画布内容。' : '（空记录）')}</div>}
+    {message.canvasReadNotice && <small role="status">{message.canvasReadNotice}</small>}
     {message.role!=='user'&&message.targetRefs.length > 0 && <button className="ai-message-locate" onClick={navigate}><ArrowUpRight size={13} />定位 {message.targetRefs.length} 项对象</button>}
     {message.sourceRefs.length > 0 && <details style={{ marginTop: 6 }}><summary className="ai-muted">来源（{message.sourceRefs.length}）</summary><div className="ai-column">{message.sourceRefs.map((source, index) => {
       const label = `${source.kind} · ${source.id} · v${source.version}${source.page ? ` · 第 ${source.page} 页` : ''}${source.start !== undefined ? ` · 字符 ${source.start}–${source.end ?? ''}` : ''}`;
@@ -156,9 +158,11 @@ export function AiToolView({ call, context }: { call: ToolCallRecord; context: T
   const change = context?.changes.find(change => change.id === changeId || call.name==='graph_edit' && change.operationId === call.operationId);
   let resultStatus: string | undefined;
   let webMessage: string | undefined;
+  let figureMessage: string | undefined;
   const links = new Map<string, string>();
   let capacity: { code?: string; displayedCount?: number; remainingCount?: number; instruction?: string } | undefined;
   try { const result = JSON.parse(call.result ?? '{}'); resultStatus = result.status;
+    figureMessage = figureRejection(call,result)?.detail;
     if (['web_search','web_fetch'].includes(call.name) || ['web_search','web_fetch'].includes(result.coverage?.kind)) {
       webMessage = typeof result.message === 'string' ? result.message : result.bodyOmitted ? '正文已按上下文保留规则移除。' : undefined;
       const addLink = (row: { url?: unknown; title?: unknown }) => {
@@ -176,6 +180,7 @@ export function AiToolView({ call, context }: { call: ToolCallRecord; context: T
   return <details className="ai-tool-entry" data-ai-tool-call-id={call.id} data-ai-tool-name={call.name}>
     <summary><Wrench size={13} /><span className="ai-tool-title"><span>{toolLabels[call.name] ?? call.name}</span><span className="ai-tool-description">{toolDescription(call,context)}</span></span><span className="ai-tool-status" data-status={call.status}>{({ prepared: '执行中', waiting: '等待答复', completed: success ? '已完成' : resultStatus === 'partial' ? '部分完成' : '未成功', rejected: '未执行' })[call.status]}</span></summary>
     <div className="ai-tool-detail"><p className="ai-muted">{call.status === 'completed' ? success ? '成功执行' : resultStatus === 'partial' ? '部分执行成功' : resultStatus === 'blocked' ? '未执行' : '执行未成功' : call.status === 'waiting' ? '等待答复' : call.status === 'rejected' ? '执行未成功' : '等待执行结果'}</p>{capacity && <p className="ai-muted">{capacity.displayedCount !== undefined ? `已装入 ${capacity.displayedCount} 个，未装入 ${capacity.remainingCount ?? 0} 个。` : ''}{capacity.instruction}</p>}{webMessage && <p className="ai-muted">{webMessage}</p>}
+      {figureMessage && <p className="ai-muted" style={{overflowWrap:'anywhere'}}>{figureMessage}</p>}
       {links.size > 0 && <div className="ai-column" data-ai-web-sources>{[...links].map(([url,title]) => <a key={url} href={url} target="_blank" rel="noopener noreferrer" style={{overflowWrap:'anywhere'}}>{title}</a>)}</div>}
       {change && <AiChangeDetails change={change} />}</div>
   </details>;

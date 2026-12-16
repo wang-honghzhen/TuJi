@@ -101,7 +101,7 @@ export function NewCanvasDirectoryPanel({ canvas, state, onNavigate, onAction, o
       { key: 'deleteSubgraph', label: '删除子图…', danger: true, run: () => request('deleteSubgraph', { id }) });
     if (row?.kind === 'document') items.push(
       { key: 'detachDocument', label: '移出画布', run: () => request('deleteDocument', { id }) },
-      { key: 'replaceDocument', label: '将图文档替换成普通目录', run: () => request('replaceDocument', { id }) });
+      { key: 'replaceDocument', label: '转为普通子图', run: () => request('replaceDocument', { id }) });
     setMenu({ position: { x: event.clientX, y: event.clientY }, items });
   };
   return <div className="h-full min-h-0 flex flex-col" data-canvas-directory onContextMenu={(event) => openMenu(event)}>

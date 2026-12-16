@@ -1,9 +1,8 @@
-import type { AppSnapshot, Note, SourceRef, Task, Workspace } from '../domain';
+import type { AppSnapshot, Note, Task, Workspace } from '../domain';
 import { queueNotebookNotices } from './taskNotices';
 import { notebookUsage, notebookWorkspace } from '../notebook';
 import { requireValue } from './errors';
-import { hash, id, now } from './repository';
-import { resolveNoteReference } from '../noteReferences';
+import { id, now, transactionFor } from './repository';
 import type { ColdSourceStore } from './coldStore';
 
 const NOTEBOOK_SOFT_WATERMARK = 0.8;
@@ -20,70 +19,6 @@ export function writableNotebook(state: AppSnapshot, sessionId: string): Workspa
 export function assertNotebookCapacity(state: AppSnapshot, workspace: Workspace) {
   const usage = notebookUsage(state, workspace);
   requireValue(usage.used <= usage.limit, `AI 笔记超过 ${usage.limit} token 上限，请归档、编辑或删除笔记`, 'WORK_NOTES_LIMIT');
-}
-
-/** Delivery provenance must survive deleting the temporary log and its selection snapshots. */
-export function preserveDeliverySources(state: AppSnapshot, task: Task, notebook: Workspace, sources: SourceRef[]): SourceRef[] {
-  const temporary = state.workspaces.find(w => w.id === task.workspaceId)!;
-  const visiting = new Set<string>();
-  const preserve = (ref: SourceRef): SourceRef => {
-    const key = hash([notebook.id, ref]), archiveId = 'note:delivery-source:' + key;
-    const archivedRef: SourceRef = {
-      kind: 'note', id: archiveId, version: 1,
-      ...(ref.tracking ? { tracking: ref.tracking } : ['message', 'snapshot'].includes(ref.kind) ? { tracking: 'historical' } : {}),
-    };
-    if (notebook.noteVersions?.some(n => n.id === archiveId)) return archivedRef;
-    const message = ref.kind === 'message' ? state.messages.find(m => m.workspaceId === temporary.id && m.id === ref.id && m.version === ref.version) : undefined;
-    const snapshot = ref.kind === 'snapshot' ? state.snapshots.find(s => temporary.snapshotIds.includes(s.id) && s.id === ref.id && s.contentHash === ref.version) : undefined;
-    const resolved = ref.kind === 'note' ? resolveNoteReference(state, task.sessionId, ref) : undefined;
-    requireValue(resolved?.status !== 'ambiguous', '笔记来源的分支版本存在歧义，请重新绑定', 'SOURCE_VERSION_AMBIGUOUS');
-    const note = resolved?.note?.lifecycle === 'current_task' ? resolved.note : undefined;
-    if (!message && !snapshot && !note) return ref;
-    requireValue(!visiting.has(key), '交付来源存在循环依赖', 'INVALID_SOURCE'); visiting.add(key);
-    const original = message ?? note;
-    const dependencies = [...(original?.sourceRefs ?? snapshot?.sourceRefs ?? []), ...(message?.attachments ?? [])].map(preserve);
-    const archive: Note = {
-      id: archiveId, version: 1, type: 'finding', lifecycle: 'multi_task', sourceRefs: dependencies,
-      text: message ? JSON.stringify({ role: message.role, text: message.text, attachments: message.attachments })
-        : note?.text ?? JSON.stringify({ messages: snapshot!.messages, notes: snapshot!.notes, operations: snapshot!.operations }),
-      createdAt: message?.createdAt ?? note?.createdAt ?? snapshot?.createdAt ?? now(), updatedAt: now(),
-      originTaskId: message?.taskId ?? note?.originTaskId ?? task.id, author: message?.role === 'user' ? 'user' : 'ai',
-    };
-    (notebook.noteVersions ??= []).push(archive); visiting.delete(key);
-    return archivedRef;
-  };
-  return sources.map(preserve);
-}
-
-/**
- * Retain temporary artifact provenance via durable `note_delivery` holds without promoting
- * the private temporary file into the shared canvas library (full-file sharing requires
- * explicit `source.promoteTemporary`).
- */
-export function retainDeliveryArtifacts(state: AppSnapshot, task: Task, notebook: Workspace, sources: SourceRef[], cold?: ColdSourceStore) {
-  const visited = new Set<string>();
-  const visit = (source: SourceRef) => {
-    const key = JSON.stringify(source); if (visited.has(key)) return; visited.add(key);
-    if (source.kind === 'artifact') {
-      const artifact = state.artifacts.find(a => a.id === source.id && a.workspaceId === task.workspaceId && a.status !== 'deleted');
-      const versionKey = source.versionKey
-        ?? (artifact ? (artifact.versionKey ?? `${artifact.id}@v${artifact.version}#g${artifact.parseGeneration ?? 0}`) : undefined);
-      const coldVersion = versionKey && cold && typeof cold.getSourceVersion === 'function' ? cold.getSourceVersion(versionKey) : undefined;
-      const sourceHash = coldVersion?.sourceHash ?? artifact?.hash;
-      if (artifact || coldVersion) {
-        const artId = artifact?.id ?? coldVersion!.sourceId;
-        if (!notebook.artifactIds.includes(artId)) notebook.artifactIds.push(artId);
-        if (cold && versionKey) {
-          try {
-            if (sourceHash) cold.addHold('note_delivery', notebook.id, 'object', sourceHash);
-            cold.addHold('note_delivery', notebook.id, 'version', versionKey);
-          } catch { /* Best-effort cold hold. */ }
-        }
-      }
-    }
-    if (source.kind === 'note') notebook.noteVersions?.find(n => n.id === source.id && n.version === source.version)?.sourceRefs.forEach(visit);
-  };
-  sources.forEach(visit);
 }
 
 /** Tool failures become receipts inside the outer transaction, so note mutations need their own rollback. */
@@ -113,7 +48,7 @@ function indexArchivedNote(state: AppSnapshot, workspace: Workspace, note: Note,
 /** Caller owns the repository transaction, including tool receipt and capacity rejection. */
 export function writeAiNote(state: AppSnapshot, task: Task, input: {
   noteId?: string; expectedVersion?: number; text: string; type: Note['type'];
-  lifecycle: Note['lifecycle']; sourceRefs: Note['sourceRefs']; receiptId: string;
+  lifecycle: Note['lifecycle']; receiptId: string;
   archiveNoteIds?: string[]; expectedArchiveVersions?: Record<string, number>;
 }, cold?: ColdSourceStore) {
   const session = state.sessions.find(s => s.id === task.sessionId)!;
@@ -153,14 +88,13 @@ export function writeAiNote(state: AppSnapshot, task: Task, input: {
     requireValue(previous && previous.version === input.expectedVersion, '工作笔记版本已变化', 'VERSION_CONFLICT',
       { noteId: input.noteId, currentVersion: previous?.version ?? null, executed: false, nextAction: 'review_latest_note_before_retry' });
   }
-  const sourceRefs = session.mode === 'temporary' ? preserveDeliverySources(state, task, workspace, input.sourceRefs) : input.sourceRefs;
   const note: Note = {
     id: previous?.id ?? id('note:'),
     text: input.text,
     type: previous?.type ?? input.type,
     version: (previous?.version ?? 0) + 1,
     status: 'active',
-    sourceRefs,
+    sourceRefs: [],
     createdAt: previous?.createdAt ?? now(),
     updatedAt: now(),
     originTaskId: previous?.originTaskId ?? task.id,
@@ -184,8 +118,8 @@ export function writeAiNote(state: AppSnapshot, task: Task, input: {
 
   const receipt = { noteId: note.id, version: note.version, storage: 'original' as const };
   (workspace.noteWriteReceipts ??= {})[input.receiptId] = receipt;
-  if (session.mode === 'temporary') retainDeliveryArtifacts(state, task, workspace, sourceRefs, cold);
   const beforeNotes = live.workNotes;
+  transactionFor(state)?.touch('workspaces', live);
   Object.assign(live, workspace);
   for (const archived of archivedNotes) indexArchivedNote(state, live, archived, cold);
   queueNotebookNotices(state, live, 'work', beforeNotes, session.id);
@@ -227,6 +161,7 @@ export function archiveNotebookEntries(
     (candidate.archivedWorkNotes ??= []).push(entry);
     archived.push(entry);
   }
+  transactionFor(state)?.touch('workspaces', workspace);
   Object.assign(workspace, candidate);
   for (const entry of archived) indexArchivedNote(state, workspace, entry, cold);
   queueNotebookNotices(state, workspace, 'work', beforeNotes, aiSessionId);
@@ -244,6 +179,7 @@ export function restoreArchivedNotebookEntry(state: AppSnapshot, workspace: Work
   candidate.archivedWorkNotes!.splice(idx, 1);
   candidate.workNotes.push(restored);
   assertNotebookCapacity(state, candidate);
+  transactionFor(state)?.touch('workspaces', workspace);
   Object.assign(workspace, candidate);
   if (cold) cold.deleteHistoryFtsRecord(workspace.sessionId, 'archived_note', noteId);
   queueNotebookNotices(state, workspace, 'work', beforeNotes);
@@ -259,13 +195,15 @@ export function editNotebookContent(state: AppSnapshot, workspace: Workspace, in
   const candidate = structuredClone(workspace), replacement = { ...note, text: input.text, version: note.version + 1, updatedAt: now() };
   candidate.workNotes[candidate.workNotes.findIndex(value => value.id === note.id)] = replacement;
   assertNotebookCapacity(state, candidate);
+  transactionFor(state)?.touch('workspaces', workspace);
   (workspace.noteVersions ??= []).push(structuredClone(note)); Object.assign(note, replacement);
 }
 
-export function deleteNotebookEntry(_state: AppSnapshot, workspace: Workspace, key: string, expectedVersion: number) {
+export function deleteNotebookEntry(state: AppSnapshot, workspace: Workspace, key: string, expectedVersion: number) {
   const note = workspace.workNotes.find(value => value.id === key);
   requireValue(note, '笔记不存在', 'NOT_FOUND');
   requireValue(note.version === expectedVersion, '笔记版本已变化', 'VERSION_CONFLICT');
+  transactionFor(state)?.touch('workspaces', workspace);
   (workspace.noteVersions ??= []).push(structuredClone(note));
   workspace.workNotes = workspace.workNotes.filter(value => value.id !== key);
 }

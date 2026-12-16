@@ -23,6 +23,7 @@ export function UtilityPanel({ canvasId }: { canvasId?: string }) {
   const desktopSessions = snapshot?.sessions.filter(s => isDesktopTemporary(s) && s.lifecycle === 'active') ?? [];
   const sessions = [...(ui.background ? [] : canvasSessions), ...globalSessions, ...desktopSessions];
   const selected = sessions.find(s => s.id === ui.activeTab);
+  const selectedCanvas = snapshot?.graph?.canvases.find(c => c.canvasId === selected?.canvasId);
   const noteTabs = ui.noteTabs ?? [];
   const notebookSelected = ui.activeTab === 'notebook' || ui.activeTab === 'note-directory' || noteTabs.some(tab => tab.id === ui.activeTab);
   const visible = ui.ready && ui.host === role;
@@ -185,7 +186,7 @@ export function UtilityPanel({ canvasId }: { canvasId?: string }) {
         </div>
       </header>
       <div className="utility-content" role="tabpanel">
-        {selected && snapshot ? <GraphAppearanceProvider state={snapshot.graph} light={snapshot.personalizationSettings?.canvasBackgroundId === 'white-grid'}>
+        {selected && snapshot ? <GraphAppearanceProvider state={snapshot.graph} canvas={selectedCanvas ?? null} light={snapshot.personalizationSettings?.canvasBackgroundId === 'white-grid'}>
           <TemporaryChat key={selected.id} session={selected} />
         </GraphAppearanceProvider> : <UserNotebook key={ui.activeTab} tabId={ui.activeTab} />}
       </div>

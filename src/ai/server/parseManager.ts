@@ -30,6 +30,7 @@ export class ParseManager {
   private readonly queue: ParseJobRecord[] = [];
   private readonly maxConcurrent: number;
   private disposed = false;
+  private pumping = false;
 
   constructor(
     private readonly repo: Repository,
@@ -79,10 +80,11 @@ export class ParseManager {
   }
 
   enqueue(job: ParseJobRecord): void {
-    if (this.disposed) return;
-    if (this.active.has(job.jobId) || this.queue.some(q => q.jobId === job.jobId)) return;
-    this.queue.push(job);
-    this.pump();
+    this.repo.afterCommit(() => {
+      if (this.disposed || this.active.has(job.jobId) || this.queue.some(q => q.jobId === job.jobId)) return;
+      this.queue.push(job);
+      this.pump();
+    });
   }
 
   hasActiveJobForHash(sourceHash: string): boolean {
@@ -105,8 +107,8 @@ export class ParseManager {
   }
 
   migrateJobWorkspace(sourceId: string, workspaceId: string): void {
-    this.migrateInMemoryJobWorkspace(sourceId, workspaceId);
-    this.repo.cold.migrateParseJobWorkspace(sourceId, workspaceId);
+    this.repo.transaction(() => this.repo.cold.migrateParseJobWorkspace(sourceId, workspaceId));
+    this.repo.afterCommit(() => this.migrateInMemoryJobWorkspace(sourceId, workspaceId));
   }
 
   cancelJob(jobId: string, ownerWorkspaceId?: string): boolean {
@@ -118,8 +120,10 @@ export class ParseManager {
       }
       // Commit durable cancellation BEFORE removing from the in-memory queue so DB failure cannot orphan the row.
       this.publishFailure(queued, '用户已取消解析，可重试', true);
-      const liveIdx = this.queue.findIndex(q => q.jobId === jobId);
-      if (liveIdx >= 0) this.queue.splice(liveIdx, 1);
+      this.repo.afterCommit(() => {
+        const liveIdx = this.queue.findIndex(q => q.jobId === jobId);
+        if (liveIdx >= 0) this.queue.splice(liveIdx, 1);
+      });
       return true;
     }
     const running = this.active.get(jobId);
@@ -127,30 +131,29 @@ export class ParseManager {
     if (ownerWorkspaceId !== undefined && running.job.workspaceId !== ownerWorkspaceId) {
       throw new DomainError('资料任务不属于当前工作区', 'OUT_OF_SCOPE', 403);
     }
-    running.controller.abort();
-    running.worker?.postMessage({ type: 'cancel', jobId });
+    this.repo.afterCommit(() => {
+      running.controller.abort();
+      running.worker?.postMessage({ type: 'cancel', jobId });
+    });
     return true;
   }
 
-  async cancelWorkspaceJobs(workspaceId: string): Promise<string[]> {
-    const cancelledHashes: string[] = [];
-    for (let i = this.queue.length - 1; i >= 0; i--) {
-      if (this.queue[i].workspaceId === workspaceId) {
-        const [removed] = this.queue.splice(i, 1);
-        cancelledHashes.push(removed.sourceHash);
-        this.repo.transaction(() => {
-          this.repo.cold.updateParseJobStatus(removed.jobId, 'cancelled', '会话已关闭');
-        });
-      }
-    }
+  cancelWorkspaceJobs(workspaceId: string) {
+    const queued = new Set(this.queue.filter(job => job.workspaceId === workspaceId));
     const matching = [...this.active.values()].filter(entry => entry.job.workspaceId === workspaceId);
-    for (const entry of matching) {
-      cancelledHashes.push(entry.job.sourceHash);
-      entry.controller.abort();
-      entry.worker?.postMessage({ type: 'cancel', jobId: entry.job.jobId });
-    }
-    await Promise.allSettled(matching.map(m => m.promise));
-    return [...new Set(cancelledHashes)];
+    const jobs = [...queued, ...matching.map(entry => entry.job)];
+    this.repo.transaction(() => {
+      for (const job of jobs) this.repo.cold.updateParseJobStatus(job.jobId, 'cancelled', '会话已关闭');
+    });
+    this.repo.afterCommit(() => {
+      for (let i = this.queue.length - 1; i >= 0; i--) if (queued.has(this.queue[i])) this.queue.splice(i, 1);
+      for (const entry of matching) {
+        entry.job.status = 'cancelled';
+        entry.controller.abort();
+        entry.worker?.postMessage({ type: 'cancel', jobId: entry.job.jobId });
+      }
+    });
+    return { hashes: [...new Set(jobs.map(job => job.sourceHash))], settled: Promise.allSettled(matching.map(entry => entry.promise)) };
   }
 
   /** Wait until all currently queued & active parse jobs settle (helpful for tests & graceful drain). */
@@ -187,11 +190,23 @@ export class ParseManager {
   }
 
   private pump(): void {
-    if (this.disposed) return;
-    while (this.active.size < this.maxConcurrent && this.queue.length > 0) {
-      const job = this.queue.shift()!;
-      this.startJob(job);
-    }
+    if (this.disposed || this.pumping) return;
+    this.pumping = true;
+    try {
+      while (!this.disposed && this.active.size < this.maxConcurrent && this.queue.length > 0) {
+        const job = this.queue[0];
+        try { this.markRunning(job); }
+        catch (error) {
+          if (process.env.QIXUE_TRACE) console.error('[trace] parse job could not start', error);
+          return;
+        }
+        const index = this.queue.indexOf(job);
+        if (index >= 0) {
+          this.queue.splice(index, 1);
+          this.startJob(job);
+        }
+      }
+    } finally { this.pumping = false; }
   }
 
   private startJob(job: ParseJobRecord): void {
@@ -211,12 +226,12 @@ export class ParseManager {
     this.active.set(job.jobId, entry);
   }
 
-  private async runJob(job: ParseJobRecord, entry: ActiveJob): Promise<void> {
-    if (this.disposed || entry.controller.signal.aborted) return;
-    this.repo.transaction(state => {
+  private markRunning(job: ParseJobRecord) {
+    this.repo.transaction((state, tx) => {
       this.repo.cold.updateParseJobStatus(job.jobId, 'running');
       const art = state.artifacts.find(a => a.id === job.sourceId && a.version === job.version);
       if (art && art.status === 'stored') {
+        tx.touch('artifacts', art);
         art.status = 'parsing';
         art.ingestPhase = 'parsing';
       }
@@ -229,7 +244,10 @@ export class ParseManager {
         jobId: job.jobId, sourceId: job.sourceId, status: 'parsing', completedPages: 0, totalPages: 1,
       });
     });
+  }
 
+  private async runJob(job: ParseJobRecord, entry: ActiveJob): Promise<void> {
+    if (this.disposed || entry.controller.signal.aborted) return;
     const limits = attachmentLimits(this.repo.state);
     const ocrConfig = this.ocr ?? {
       dataPath: process.env.QIXUE_OCR_DATA_DIR ?? path.join(this.artifactDirectory, '..', 'ocr'),
@@ -251,14 +269,14 @@ export class ParseManager {
         : await this.runInProcess(job, entry, limits, ocrConfig, onProgress);
 
       if (this.disposed || entry.controller.signal.aborted) {
-        if (!this.disposed) {
+        if (!this.disposed && job.status !== 'cancelled') {
           this.publishFailure(job, '用户已取消解析，可重试', true);
         }
         return;
       }
       this.publishSuccess(job, result);
     } catch (error) {
-      if (this.disposed) return;
+      if (this.disposed || job.status === 'cancelled') return;
       const message = error instanceof Error ? error.message : '资料解析失败。';
       this.publishFailure(job, message, entry.controller.signal.aborted);
     }
@@ -338,7 +356,7 @@ export class ParseManager {
   }
 
   private publishSuccess(job: ParseJobRecord, parsed: RichParseResult): void {
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       const source = this.repo.cold.listCanvasSources(job.canvasId, true).find(s => s.id === job.sourceId);
       if (!source || source.lifecycle === 'deleted' || source.currentParseGeneration !== job.parseGeneration) {
         this.repo.cold.updateParseJobStatus(job.jobId, 'cancelled', '资料已被删除或更新');
@@ -408,6 +426,7 @@ export class ParseManager {
       // Keep the lightweight hot Artifact projection in sync (chunks live exclusively in cold SQLite).
       const existing: Artifact | undefined = state.artifacts.find(a => a.id === job.sourceId && a.version === job.version);
       if (existing && existing.status !== 'deleted') {
+        tx.touch('artifacts', existing);
         existing.mimeType = art.mimeType;
         existing.status = art.status;
         existing.ingestPhase = art.ingestPhase;
@@ -441,7 +460,7 @@ export class ParseManager {
   }
 
   private publishFailure(job: ParseJobRecord, message: string, cancelled: boolean): void {
-    this.repo.transaction(state => {
+    this.repo.transaction((state, tx) => {
       this.repo.cold.updateParseJobStatus(job.jobId, cancelled ? 'cancelled' : 'failed', message);
       const versionKey = makeVersionKey(job.sourceId, job.version, job.parseGeneration);
       const existingVersion = this.repo.cold.getSourceVersion(versionKey);
@@ -455,6 +474,7 @@ export class ParseManager {
       }
       const art = state.artifacts.find(a => a.id === job.sourceId && a.version === job.version);
       if (art && art.status !== 'deleted' && (!art.parseGeneration || art.parseGeneration === job.parseGeneration)) {
+        tx.touch('artifacts', art);
         art.status = 'failed';
         art.ingestPhase = 'failed';
         art.error = message;

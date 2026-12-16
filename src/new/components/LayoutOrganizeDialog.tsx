@@ -4,6 +4,7 @@ import { getStructurePaths } from '@/v3/structure';
 import type { CanvasRecord, GraphState } from '@/v3/types';
 import type { LayoutStats } from '@/v3/relationshipLayout';
 import { GraphChoiceField } from './GraphChoiceField';
+import { trackCanvasMutation } from '../canvasEditFlush';
 
 interface Preview { proposalId: string; graphRevision: number; graph: GraphState; stats: LayoutStats; affectedCanvasIds?: string[] }
 // The organizer owns these errors; discarded/canceled previews must not pollute the composer.
@@ -69,7 +70,8 @@ export function LayoutOrganizeDialog({ state, canvas, graphRevision, initialRegi
   const apply = async () => {
     if (!preview) return; setBusy(true); setError('');
     try {
-      await useAiStore.getState().command('graph.layout.apply', { proposalId: preview.proposalId, operationId: operationId.current }, localErrors);
+      await trackCanvasMutation(canvas.canvasId,
+        useAiStore.getState().command('graph.layout.apply', { proposalId: preview.proposalId, operationId: operationId.current }, localErrors));
       onClose();
     } catch (cause) { setError(cause instanceof Error ? cause.message : '保存失败'); }
     finally { if (mounted.current) setBusy(false); }

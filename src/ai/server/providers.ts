@@ -1,6 +1,6 @@
 import { estimateTokens } from '../tokens';
 import { CONTEXT_PRESETS, contextCapacity, type ContextPresetTokens } from '../contextCapacity';
-import { officialDeepSeek, officialOpenAI } from '../webAccess';
+import { officialOpenAI } from '../webAccess';
 /** Stateless model transports. Credentials are accepted only for the current call.
  * Protocol references: https://developers.openai.com/api/docs/guides/function-calling
  * https://developers.openai.com/api/docs/guides/streaming-responses
@@ -132,7 +132,6 @@ export function validateProviderConfig(config: ProviderConfig): void {
     || (config.visionModels !== undefined && (!Array.isArray(config.visionModels) || config.visionModels.length>100 || config.visionModels.some(m=>typeof m!=='string'||!m.trim())))
     || (config.webSearchEnabled !== undefined && typeof config.webSearchEnabled !== 'boolean')
     || (config.webSearchProvider !== undefined && config.webSearchProvider !== 'deepseek')
-    || (config.webSearchEnabled === true && !config.webSearchProvider && !officialDeepSeek(config))
     || (config.apiFamily !== undefined && config.apiFamily !== 'deepseek')
     || (config.thinkingEffort !== undefined && !['none', 'low', 'high', 'max'].includes(config.thinkingEffort))
     || (config.toolCallProtocol !== undefined && !['responses', 'chat-completions'].includes(config.toolCallProtocol))

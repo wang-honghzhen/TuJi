@@ -3,16 +3,21 @@ import type { AppSnapshot, ToolCallRecord } from '../domain';
 import type { ReadPageRef, RetentionState } from '../contextState';
 import { isDataRead } from './toolContextKinds';
 import { reviewedCallResult } from '../changeReview';
+import { scopedReferenceCalls } from './inheritedReadScope';
 
 export const RETENTION_POLICY_VERSION = 1;
 export const retentionHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const originResultId = (call: ToolCallRecord) => call.originResultId ?? call.id;
 export function allRetainedCalls(state: AppSnapshot): ToolCallRecord[] {
-  return [...new Map([...state.snapshots.flatMap(s => s.toolCalls ?? []), ...state.toolCalls].map(c => [originResultId(c), c])).values()];
+  return [...new Map([...state.snapshots.flatMap(s => s.toolCalls ?? []), ...state.toolCalls, ...scopedReferenceCalls(state)]
+    .map(c => [originResultId(c), c])).values()];
+}
+function matchingReceipt(state: AppSnapshot, call: ToolCallRecord | string) {
+  const receipt = state.contextRetention?.receipts[typeof call === 'string' ? call : originResultId(call)];
+  if (receipt && (typeof call === 'string' || receipt.scope !== 'call_only' || receipt.taskId === call.taskId)) return receipt;
 }
 export function isReceipted(state: AppSnapshot, call: ToolCallRecord | string): boolean {
-  return !!state.contextRetention?.receipts[typeof call === 'string' ? call : originResultId(call)]
-    || typeof call !== 'string' && resultFullyReceipted(call,p=>frozenPageRevoked(state,p.pointerId,p.page));
+  return Boolean(matchingReceipt(state,call)) || typeof call !== 'string' && resultFullyReceipted(call,p=>frozenPageRevoked(state,p.pointerId,p.page));
 }
 const record = (text: string | undefined): Record<string, unknown> => {
   try { const value = JSON.parse(text ?? '{}'); return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
@@ -56,7 +61,7 @@ function retiredAttachmentSummary(state: AppSnapshot, call: ToolCallRecord): str
 }
 export function visibleCallResult(state: AppSnapshot, call: ToolCallRecord): string | undefined {
   if (isWriteReceipted(state, call)) return state.contextRetention!.writeReceipts![originResultId(call)].receipt;
-  if(isReceipted(state,call))return state.contextRetention?.receipts[originResultId(call)]?.receipt??permanentReadReceipt(call);
+  if(isReceipted(state,call))return matchingReceipt(state,call)?.receipt??permanentReadReceipt(call);
   const retired=retiredAttachmentSummary(state,call);if(retired)return retired;
   const result=reviewedCallResult(state,call);if(!isDataRead(call.name))return result;
   const value=record(result);let changed=false;
@@ -71,7 +76,7 @@ export function visibleCallResult(state: AppSnapshot, call: ToolCallRecord): str
   project(value);return changed?JSON.stringify(value):result;
 }
 export function isWriteReceipted(state: AppSnapshot, call: ToolCallRecord): boolean {
-  return call.name !== 'workspace_update_work_notes' && !!state.contextRetention?.writeReceipts?.[originResultId(call)];
+  return call.name !== 'workspace_update_work_notes' && state.contextRetention?.writeReceipts?.[originResultId(call)]?.taskId === call.taskId;
 }
 /** Receipt projection never mutates executable arguments in the immutable call archive. */
 export function visibleCallArguments(state: AppSnapshot, call: ToolCallRecord): string {
@@ -112,14 +117,18 @@ export function rememberReadPage(call:ToolCallRecord,pointerId:string,page:numbe
   call.readPageRefs=[...new Map([...(call.readPageRefs??[]),{pointerId,page}].map(p=>[JSON.stringify(p),p])).values()];
   if(hashes)call.resultReadHashes={...call.resultReadHashes,...hashes};
 }
-export function readReceiptEntry(call:ToolCallRecord):RetentionState['receipts'][string] {
+export function readReceiptEntry(call:ToolCallRecord, { callOnly = false } = {}):RetentionState['receipts'][string] {
+  const entry = {receipt:permanentReadReceipt(call),taskId:call.taskId,stepId:call.stepId};
+  if(callOnly)return {...entry,scope:'call_only'};
   const pages=resultPages(call);
-  return {receipt:permanentReadReceipt(call),taskId:call.taskId,stepId:call.stepId,...(pages.length?{...pages[0],pages}:{} )};
+  return {...entry,...(pages.length?{...pages[0],pages}:{} )};
 }
 /** Pure same-page copies share retention; mixed returns project only the covered children. */
-export function receiptFamily(state: AppSnapshot, ids: Iterable<string>): Set<string> {
-  const result=new Set(ids),calls=allRetainedCalls(state).filter(c=>isDataRead(c.name));
-  const known=new Set([...calls.map(originResultId),...Object.keys(state.contextRetention?.receipts??{})]);
+export function receiptFamily(state: AppSnapshot, ids: Iterable<string>, callOnlyIds?: ReadonlySet<string>): Set<string> {
+  const referenceIds = new Set(scopedReferenceCalls(state).filter(call => isDataRead(call.name)).map(originResultId));
+  const callOnly = (id: string) => referenceIds.has(id) || callOnlyIds?.has(id) || state.contextRetention?.receipts[id]?.scope === 'call_only';
+  const result=new Set(ids),calls=allRetainedCalls(state).filter(c=>isDataRead(c.name)&&!callOnly(originResultId(c)));
+  const known=new Set([...calls.map(originResultId),...Object.keys(state.contextRetention?.receipts??{}).filter(id=>!callOnly(id))]);
   const pageKey=(p:ReadPageRef)=>JSON.stringify([p.pointerId,p.page]);
   const families=calls.filter(c=>!Array.isArray(record(c.result).results)).map(c=>[originResultId(c),...(c.readOriginIds??[]).filter(id=>known.has(id))]);
   let changed=true;
@@ -127,24 +136,30 @@ export function receiptFamily(state: AppSnapshot, ids: Iterable<string>): Set<st
     if(family.some(id=>result.has(id)))for(const id of family)if(!result.has(id)){result.add(id);changed=true;}}
     const pages=new Set<string>();
     for(const c of calls)if(result.has(originResultId(c)))for(const p of resultPages(c))pages.add(pageKey(p));
-    for(const [id,r] of Object.entries(state.contextRetention?.receipts??{}))if(result.has(id))for(const p of r.pages??(r.pointerId&&r.page?[{pointerId:r.pointerId,page:r.page}]:[]))pages.add(pageKey(p));
+    for(const [id,r] of Object.entries(state.contextRetention?.receipts??{}))if(result.has(id)&&!callOnly(id))for(const p of r.pages??(r.pointerId&&r.page?[{pointerId:r.pointerId,page:r.page}]:[]))pages.add(pageKey(p));
     for(const c of calls)if(!result.has(originResultId(c))&&resultFullyReceipted(c,p=>pages.has(pageKey(p)))){result.add(originResultId(c));changed=true;}
   }
   return result;
 }
 /** A draft overlays visibility only on the private state passed by the builder. */
-export function previewReceipts(state: AppSnapshot, ids: Iterable<string>): AppSnapshot {
+export function previewReceipts(state: AppSnapshot, ids: Iterable<string>, callOnlyIds?: ReadonlySet<string>): AppSnapshot {
   const receipts = { ...state.contextRetention?.receipts };
   const calls = new Map(allRetainedCalls(state).map(c => [originResultId(c), c]));
-  for (const id of receiptFamily(state,ids)) { const call = calls.get(id); if (call && isDataRead(call.name) && !receipts[id])
-    receipts[id] = readReceiptEntry(call); }
+  for (const id of receiptFamily(state,ids,callOnlyIds)) {
+    const call = calls.get(id), callOnly = callOnlyIds?.has(id);
+    if (call && isDataRead(call.name) && (!receipts[id] || callOnly && (receipts[id].scope !== 'call_only' || receipts[id].taskId !== call.taskId)))
+      receipts[id] = readReceiptEntry(call, { callOnly });
+  }
   return { ...state, contextRetention: { version: RETENTION_POLICY_VERSION, revision: state.contextRetention?.revision ?? 0,
     ...state.contextRetention, receipts } };
 }
 export function frozenReadRevoked(state: AppSnapshot, read: { callId: string; originResultIds?: string[] }): boolean {
-  return [read.callId, ...(read.originResultIds ?? [])].some(id => isReceipted(state, id));
+  return [read.callId, ...(read.originResultIds ?? [])].some(id => {
+    const entry = state.contextRetention?.receipts[id];
+    return entry && entry.scope !== 'call_only';
+  });
 }
 export function frozenPageRevoked(state: AppSnapshot, pointerId: string, page: number): boolean {
-  return Object.values(state.contextRetention?.receipts??{}).some(r=>r.pointerId===pointerId&&r.page===page
-    ||r.pages?.some(p=>p.pointerId===pointerId&&p.page===page));
+  return Object.values(state.contextRetention?.receipts??{}).some(r=>r.scope!=='call_only'&&(r.pointerId===pointerId&&r.page===page
+    ||r.pages?.some(p=>p.pointerId===pointerId&&p.page===page)));
 }

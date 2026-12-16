@@ -9,13 +9,26 @@ import type { AppSnapshot, ContextManifest, WorkspaceEvent } from '../domain';
 import { DEFAULT_PROVIDER } from '../domain';
 import { DEFAULT_CONTEXT_PRESET } from '../contextCapacity';
 import { capturePresentation } from './presentationLog';
-import { installContextStorage } from './storageV3';
-import { migrateStorageToV4 } from './storageMigrations';
+import { runDefaultSchemaMigrations } from './migrationRunner';
+import { CURRENT_SCHEMA_VERSION } from './storageMigrations';
 import { ColdSourceStore } from './coldStore';
 import type { CanvasSource } from '../sources';
+import { DEFAULT_WEB_BASE_URL, usableCredential, webCapabilityAvailable, webConnectionHasCredential } from '../webAccess';
+import {
+  activeRepositoryTransactions, collections, liveRepositoryStates, metadata, presentationCollections, RepositoryRows, RepositoryTransaction, restoreObject,
+  type Collection, type Metadata,
+} from './repositoryTransaction';
 
-const collections = ['sessions', 'workspaces', 'inheritanceEdges', 'snapshots', 'tasks', 'messages', 'steps',
-  'changes', 'reviewChanges', 'toolCalls', 'artifacts', 'contextManifests', 'events', 'presentationParts', 'userNotePages', 'userNoteDirectories', 'chatTurnBookmarks'] as const;
+export type { RepositoryTransaction } from './repositoryTransaction';
+export { transactionFor } from './repositoryTransaction';
+const metadataBody = (state: AppSnapshot, key: Metadata) => JSON.stringify(state[key] ?? (key === 'soundSettings' ? DEFAULT_SOUND_SETTINGS : null));
+
+function synchronous<T>(value: T): T {
+  if (value && (typeof value === 'object' || typeof value === 'function') && typeof (value as unknown as PromiseLike<unknown>).then === 'function') {
+    throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
+  }
+  return value;
+}
 export const now = () => new Date().toISOString();
 export const id = (prefix = '') => prefix + randomUUID();
 export const hash = (value: unknown) => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
@@ -49,7 +62,7 @@ export function emptyState(): AppSnapshot {
 export interface RepositoryUpdate {
   lastSeq: number;
   publicRevision: number;
-  records: Array<{ collection: typeof collections[number]; id: string; record?: unknown }>;
+  records: Array<{ collection: Collection; id: string; record?: unknown }>;
   meta: Record<string, unknown>;
   canvasSources?: CanvasSource[];
   resyncRequired?: boolean;
@@ -104,9 +117,10 @@ export class Repository {
   state: AppSnapshot;
   publicRevision = 0;
   private listeners = new Set<(update: RepositoryUpdate) => void>();
-  private inTransaction = false;
-  private coldMutated = false;
-  private stored = new Map<string, string>();
+  private active?: RepositoryTransaction;
+  private readonly rows = new RepositoryRows();
+  private readonly audit: boolean;
+  private readonly stored = new Map<string, string>();
   credential = '';
   /** Private host-only connection; excluded from state, exports, and event payloads. */
   summaryConnection?: { provider: import('../domain').ProviderConfig; credential?: string };
@@ -116,7 +130,8 @@ export class Repository {
   private closed = false;
   /** Where this state lives, so a caller can copy it for an offline look at durable data. */
   readonly location: string;
-  constructor(path: string, options: { artifactDirectory?: string } = {}) {
+  constructor(path: string, options: { artifactDirectory?: string; audit?: boolean } = {}) {
+    this.audit = options.audit ?? process.env.TUJI_TX_AUDIT === '1';
     this.artifactDirectory = options.artifactDirectory;
     this.location = path;
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -126,6 +141,7 @@ export class Repository {
     // SQLite's lock, so a second desktop/browser service cannot lose updates.
     try {
       this.db.exec('BEGIN IMMEDIATE');
+      this.db.exec('CREATE TABLE IF NOT EXISTS node_figures(digest TEXT PRIMARY KEY, source TEXT NOT NULL)');
       const row = this.db.prepare("SELECT body FROM metadata WHERE key='runtime_owner'").get();
       if (row) {
         const owner = JSON.parse(String(row.body)) as { pid: number };
@@ -137,18 +153,20 @@ export class Repository {
       this.db.exec('COMMIT');
     } catch (cause) { try { this.db.exec('ROLLBACK'); } catch { /* Claim may not have begun. */ } this.db.close(); throw cause; }
     try {
-      installContextStorage(this.db, path, options.artifactDirectory);
-      migrateStorageToV4(this.db, path, options.artifactDirectory);
+      runDefaultSchemaMigrations(this.db, path, options.artifactDirectory);
       this.cold = new ColdSourceStore(this.db);
     } catch (cause) {
       this.db.prepare("DELETE FROM metadata WHERE key='runtime_owner' AND json_extract(body,'$.token')=?").run(this.ownerToken);this.db.close();throw cause;
     }
     this.state = emptyState();
     for (const row of this.db.prepare('SELECT key,body FROM metadata').all()) {
-      const key = String(row.key); this.stored.set(`meta:${key}`, String(row.body));
-      if (['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'canvasChangelog', 'oldestChangelogRev', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'].includes(key)) (this.state as unknown as Record<string, unknown>)[key] = JSON.parse(String(row.body));
+      const key = String(row.key) as Metadata;
+      if (!metadata.includes(key)) continue;
+      const body = String(row.body);
+      this.stored.set(`meta:${key}`, body);
+      Object.assign(this.state, { [key]: JSON.parse(body) });
     }
-    this.state.schemaVersion = 4;
+    this.state.schemaVersion = CURRENT_SCHEMA_VERSION;
     this.state.personalizationSettings = normalizePersonalizationSettings(this.state.personalizationSettings);
     // Existing configured profiles retain their setup; a former empty default receives DeepSeek defaults.
     if (!this.stored.has('meta:setupCompleted')) {
@@ -156,21 +174,69 @@ export class Repository {
       if (!this.state.provider.model) this.state.provider = { ...DEFAULT_PROVIDER };
     }
     for (const row of this.db.prepare('SELECT kind,id,body FROM records ORDER BY rowid').all()) {
-      const kind = String(row.kind) as typeof collections[number];
+      const kind = String(row.kind) as Collection;
       if (!collections.includes(kind)) continue;
-      (this.state[kind] as unknown[]).push(JSON.parse(String(row.body)));
+      const record = JSON.parse(String(row.body));
+      this.state[kind]!.push(record as never);
+      this.rows.append(kind, record);
       this.stored.set(`${kind}:${String(row.id)}`, String(row.body));
     }
     if(!this.stored.has('meta:canvasVersionProtocol')&&(this.state.tasks.length||this.state.messages.length||this.state.snapshots.length||this.state.workspaces.some(w=>w.contextStage||w.summaries?.length)))delete this.state.canvasVersionProtocol;
     // Only profiles saved before presets existed migrate. Later user choices survive restart.
-    if (this.state.provider.contextPresetTokens === undefined) {
-      try { this.transaction(state => { state.provider.contextPresetTokens = DEFAULT_CONTEXT_PRESET; }); }
-      catch (cause) { try { this.close(); } catch { /* Preserve the migration failure. */ } throw cause; }
+    if (this.state.provider.contextPresetTokens === undefined) this.state.provider.contextPresetTokens = DEFAULT_CONTEXT_PRESET;
+    // Materialize normalized legacy defaults once, before establishing the audit baseline.
+    try {
+      const defaults = metadata.map(key => [key, metadataBody(this.state, key)] as const)
+        .filter(([key, body]) => this.stored.get(`meta:${key}`) !== body);
+      if (defaults.length) {
+        this.db.exec('BEGIN IMMEDIATE');
+        const putMeta = this.db.prepare('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
+        for (const [key, body] of defaults) { putMeta.run(key, body); this.stored.set(`meta:${key}`, body); }
+        this.db.exec('COMMIT');
+      }
+    } catch (cause) {
+      try { this.db.exec('ROLLBACK'); } catch { /* Initialization may have failed before BEGIN. */ }
+      try { this.close(); } catch { /* Preserve the initialization failure. */ }
+      throw cause;
     }
+    // Root replacement and cursor assignments remain usable with the one-argument callback.
+    this.trackRoot('graph');
+    this.trackRoot('graphRevision');
+    this.trackRoot('lastSeq');
+    // Include the live capability in detached context previews without persisting host credentials.
+    Object.defineProperty(this.state, 'webCapabilityAvailable', {
+      enumerable: true,
+      get: () => webCapabilityAvailable(this.state.provider, usableCredential(this.credential), webConnectionHasCredential(this.webConnection)),
+    });
+    liveRepositoryStates.add(this.state);
   }
+  private trackRoot<K extends 'graph' | 'graphRevision' | 'lastSeq'>(key: K) {
+    let value = this.state[key];
+    Object.defineProperty(this.state, key, {
+      enumerable: true,
+      get: () => value,
+      set: (next: AppSnapshot[K]) => {
+        if (next === value) return;
+        const before = value;
+        this.active?.trackMeta(key, () => () => { value = before; });
+        value = next;
+      },
+    });
+  }
+
+  get tx() {
+    if (!this.active) throw new Error('Repository writes require a transaction');
+    return this.active;
+  }
+
+  afterCommit(effect: () => void) {
+    if (this.active) this.active.afterCommit(effect);
+    else effect();
+  }
+
   subscribe(listener: (update: RepositoryUpdate) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   markColdMutation() {
-    if (this.inTransaction) { this.coldMutated = true; return; }
+    if (this.active) { this.active.markColdMutation(); return; }
     this.publicRevision++;
     const update: RepositoryUpdate = {
       lastSeq: this.state.lastSeq,
@@ -181,83 +247,160 @@ export class Repository {
     };
     for (const listener of this.listeners) { try { listener(update); } catch { /* UI reconnects from durable seq. */ } }
   }
-  transaction<T>(action: (state: AppSnapshot) => T): T {
-    if (this.inTransaction) {
-      const nested = action(this.state);
-      if (nested && (typeof nested === 'object' || typeof nested === 'function') && typeof (nested as unknown as PromiseLike<unknown>).then === 'function') {
-        throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
-      }
-      return nested;
-    }
-    const before = structuredClone(this.state);
-    const priorStored = new Map(this.stored);
-    const written = new Map<string, { collection: typeof collections[number]; id: string; record?: unknown }>();
-    const meta = new Map<string, unknown>();
-    this.inTransaction = true;
-    this.coldMutated = false;
-    let committed = false;
-    let result!: T;
-    let coldChanged = false;
-    try {
-      this.db.exec('BEGIN IMMEDIATE');
-      result = action(this.state);
-      if (result && (typeof result === 'object' || typeof result === 'function') && typeof (result as unknown as PromiseLike<unknown>).then === 'function') {
-        throw new Error('Repository.transaction 不支持异步回调，请先完成异步 I/O 再提交事务。');
-      }
-      if(before.graphRevision!==this.state.graphRevision) {
-        const events=this.state.events.filter(e=>e.globalSeq>before.lastSeq);
-        const committed=events.find(e=>e.type==='changes.committed');
-        const actor=events.some(e=>e.type==='graph.document_replaced')?'system':
-          events.some(e=>e.type.includes('revert')||e.payload.action==='revert')?'review_revert':
-          committed?'ai':events.some(e=>e.type==='graph.user_committed')?'user':'system';
-        const layoutOnly=events.some(e=>e.type==='layout.committed'||e.type==='graph.user_committed'&&['moveBlock','toggleCollapse'].includes(String(e.payload.commandType)));
-        if(!layoutOnly)recordCanvasChanges(this.state,before.graph,actor,this.state.tasks.find(t=>t.id===committed?.taskId));
-      }
-      capturePresentation(before,this.state);
-      const putMeta = this.db.prepare('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
-      for (const key of ['schemaVersion', 'canvasVersionProtocol', 'graph', 'graphRevision', 'canvasChangelog', 'oldestChangelogRev', 'canvasGraphReferences', 'canvasReviewStates', 'presentationAutoFocus', 'sessionReferences', 'contextRetention', 'provider', 'attachmentLimits', 'soundSettings', 'personalizationSettings', 'setupCompleted', 'lastSeq', 'desktopTemporarySequence'] as const) {
-        const body = JSON.stringify(this.state[key] ?? (key === 'soundSettings' ? DEFAULT_SOUND_SETTINGS : null));
-        if (body !== this.stored.get(`meta:${key}`)) { putMeta.run(key, body); this.stored.set(`meta:${key}`, body); meta.set(key, this.state[key]); }
-      }
-      const put = this.db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body');
-      const remove = this.db.prepare('DELETE FROM records WHERE kind=? AND id=?');
-      // Group once instead of copying and scanning the entire cache for every collection.
-      const storedKeysByKind = new Map<string, string[]>();
-      for (const key of this.stored.keys()) {
-        const kind = key.slice(0, key.indexOf(':'));
-        if (kind === 'meta') continue;
-        const keys = storedKeysByKind.get(kind);
-        if (keys) keys.push(key); else storedKeysByKind.set(kind, [key]);
-      }
-      for (const kind of collections) {
-        const present = new Set<string>();
-        for (const record of this.state[kind] ?? []) {
-          const key = `${kind}:${record.id}`; present.add(key);
-          const body = JSON.stringify(record);
-          if (body !== this.stored.get(key)) { put.run(kind, record.id, body); this.stored.set(key, body); written.set(key, { collection: kind, id: record.id, record }); }
-        }
-        for (const key of storedKeysByKind.get(kind) ?? []) if (!present.has(key)) {
-          const id = key.slice(kind.length + 1);
-          remove.run(kind, id); this.stored.delete(key); written.set(key, { collection: kind, id });
-        }
-      }
-      this.db.exec('COMMIT');
-      committed = true;
-      coldChanged = this.coldMutated;
-      this.coldMutated = false;
-      this.inTransaction = false;
-    } catch (cause) {
-      if (!committed) {
-        try { this.db.exec('ROLLBACK'); } catch { /* BEGIN may have failed. */ }
-        this.state = before;
-        this.stored = priorStored; this.coldMutated = false; this.inTransaction = false;
+  /** Synchronous actions register updates with tx. One-argument actions can use repo.tx. */
+  transaction<T>(action: (state: AppSnapshot, tx: RepositoryTransaction) => T): T {
+    const active = this.active;
+    if (active) {
+      this.db.exec('SAVEPOINT repository_nested');
+      active.begin();
+      try {
+        const result = synchronous(action(this.state, active));
+        this.db.exec('RELEASE repository_nested');
+        active.release();
+        return result;
+      } catch (cause) {
+        try { this.db.exec('ROLLBACK TO repository_nested; RELEASE repository_nested'); }
+        finally { active.rollback(); }
         throw cause;
       }
     }
-    // Post-commit publication runs strictly outside the rollback boundary so any projection or
-    // cold-store read error can NEVER undo durable SQLite COMMIT or revert in-memory state.
+    if (this.audit) this.auditState('entry');
+    const beforeGraph = this.state.graph, beforeSeq = this.state.lastSeq;
+    const tx = new RepositoryTransaction(this.state, this.rows);
+    const written: RepositoryUpdate['records'] = [];
+    const meta = new Map<string, unknown>();
+    const storedUndo = new Map<string, string | undefined>();
+    const updateStored = (key: string, prior: string | undefined, body?: string) => {
+      storedUndo.set(key, prior);
+      if (body === undefined) this.stored.delete(key); else this.stored.set(key, body);
+    };
+    let result!: T;
+    this.db.exec('BEGIN IMMEDIATE');
+    this.active = tx;
+    activeRepositoryTransactions.set(this.state, tx);
     try {
-      const publicRecords = [...written.values()]
+      result = synchronous(action(this.state, tx));
+      if (!this.db.isTransaction) throw new Error('SQLite transaction ended before repository commit');
+      if (beforeGraph !== this.state.graph) {
+        const events = [...tx.records.get('events')?.keys() ?? []]
+          .flatMap(id => {
+            const event = this.rows.get('events', id);
+            return event && event.globalSeq > beforeSeq ? [event] : [];
+          });
+        const committed=events.find(e=>e.type==='changes.committed');
+        const actor=events.some(e=>e.type==='graph.document_replaced')?'system':
+          events.some(e=>e.type.includes('revert')||e.payload.action==='revert')?'review_revert':
+          committed?'ai':events.some(e=>e.type==='graph.user_committed'||e.type==='graph.user_history_applied')?'user':'system';
+        const layoutOnly=events.some(e=>e.type==='layout.committed'||e.type==='graph.user_committed'&&['moveBlock','toggleCollapse'].includes(String(e.payload.commandType)));
+        if (!layoutOnly) recordCanvasChanges(this.state, beforeGraph, actor, committed?.taskId ? this.rows.get('tasks', committed.taskId) : undefined);
+      }
+      tx.syncScopes();
+      if (presentationCollections.some(kind => tx.records.has(kind))) capturePresentation(this.state, tx);
+      if (tx.meta.size) {
+        const putMeta = this.db.prepare('INSERT INTO metadata(key,body) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body');
+        for (const key of tx.meta) {
+          if (key === 'graph' && beforeGraph === this.state.graph) continue;
+          const body = metadataBody(this.state, key), cacheKey = `meta:${key}`, prior = this.stored.get(cacheKey);
+          if (body === prior) continue;
+          putMeta.run(key, body);
+          updateStored(cacheKey, prior, body);
+          meta.set(key, this.state[key]);
+        }
+      }
+      if (tx.records.size) {
+        const put = this.db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body');
+        const remove = this.db.prepare('DELETE FROM records WHERE kind=? AND id=?');
+        for (const [kind, changes] of tx.records) {
+          // A remove followed by an insert can move a row to the end of its collection.
+          const rows = [...changes].map(([id, before]) => ({ id, before, slot: this.rows.slot(kind, id) }));
+          rows.sort((a, b) => (a.slot?.order ?? 0) - (b.slot?.order ?? 0));
+          for (const { id, before, slot } of rows) {
+            const record = slot?.row;
+            if (record && record.id !== id) throw new Error(`Cannot change repository record ID ${kind}:${id}`);
+            const key = `${kind}:${id}`, prior = this.stored.get(key);
+            const body = record === undefined ? undefined : JSON.stringify(record);
+            const reinserted = slot && before && before.slot !== slot;
+            if (body === prior && !reinserted) continue;
+            if (body === undefined || reinserted) remove.run(kind, id);
+            if (body !== undefined) put.run(kind, id, body);
+            updateStored(key, prior, body);
+            if (reinserted) written.push({ collection: kind, id });
+            written.push({ collection: kind, id, record });
+          }
+        }
+      }
+      // Check the flushed shadow before COMMIT, while a failed audit can still roll SQLite back.
+      if (this.audit) this.auditState('commit');
+      this.db.exec('COMMIT');
+    } catch (cause) {
+      try { this.db.exec('ROLLBACK'); } catch { /* SQLite may already have rolled back. */ }
+      tx.rollback();
+      for (const [key, prior] of storedUndo) {
+        if (prior === undefined) this.stored.delete(key); else this.stored.set(key, prior);
+      }
+      this.active = undefined;
+      if (this.audit) this.restoreAuditBaseline();
+      throw cause;
+    } finally {
+      activeRepositoryTransactions.delete(this.state);
+      this.active = undefined;
+    }
+    const { afterCommit, beforePublish, coldMutated } = tx.finish();
+    if (this.audit) this.auditState('committed');
+    for (const effect of beforePublish) effect();
+    this.publish(written, meta, coldMutated);
+    for (const effect of afterCommit) effect();
+    return result;
+  }
+
+  private auditState(phase: 'entry' | 'commit' | 'committed') {
+    const mismatch = (key: string): never => { throw new Error(`Repository transaction audit (${phase}): ${key}`); };
+    for (const key of metadata) if (metadataBody(this.state, key) !== this.stored.get(`meta:${key}`)) mismatch(`meta:${key}`);
+    let count = 0;
+    for (const kind of collections) {
+      const rows = this.state[kind] ?? [];
+      if (rows.length !== this.rows.count(kind)) mismatch(kind);
+      let order = 0;
+      for (const row of rows) {
+        const key = `${kind}:${row.id}`, slot = this.rows.slot(kind, row.id);
+        if (!slot || slot.row !== row || slot.order <= order || JSON.stringify(row) !== this.stored.get(key)) mismatch(key);
+        order = slot!.order;
+        count++;
+      }
+    }
+    let storedCount = 0;
+    for (const key of this.stored.keys()) if (!key.startsWith('meta:')) storedCount++;
+    if (count !== storedCount) mismatch('stored record count');
+  }
+
+  /** Debug recovery for writes that bypassed the journal inside the failed action. */
+  private restoreAuditBaseline() {
+    const matches = (serialize: () => string, body: string) => {
+      try { return serialize() === body; } catch { return false; }
+    };
+    for (const key of metadata) {
+      const body = this.stored.get(`meta:${key}`)!;
+      if (!matches(() => metadataBody(this.state, key), body)) Object.assign(this.state, { [key]: JSON.parse(body) });
+    }
+    for (const kind of collections) {
+      const slots = this.rows.ordered(kind);
+      const rows = this.state[kind] ?? [];
+      if (rows.length !== slots.length || slots.some((slot, index) => rows[index] !== slot.row)) {
+        Object.assign(this.state, { [kind]: slots.map(slot => slot.row) });
+      }
+      for (const { id, row } of slots) {
+        const body = this.stored.get(`${kind}:${id}`)!;
+        if (!matches(() => JSON.stringify(row), body)) {
+          restoreObject(row, JSON.parse(body));
+          if (kind === 'events') this.rows.invalidateEventHead((row as WorkspaceEvent).workspaceId);
+        }
+      }
+    }
+  }
+
+  private publish(written: RepositoryUpdate['records'], meta: Map<string, unknown>, coldChanged: boolean) {
+    try {
+      const publicRecords = written
         .filter(r => r.collection !== 'contextManifests')
         .map(r => ({
           collection: r.collection,
@@ -265,7 +408,11 @@ export class Repository {
           ...(r.record === undefined ? {} : { record: publicRecord(r.collection, r.record) }),
         }));
       const detachedMeta = structuredClone(Object.fromEntries([...meta].filter(([k])=>k!=='canvasChangelog'&&k!=='oldestChangelogRev')));
-      if (publicRecords.length || meta.size || coldChanged) this.publicRevision++;
+      if (written.some(({ collection, record }) => collection === 'events' && (record as WorkspaceEvent | undefined)?.type === 'settings.updated')) {
+        Object.assign(detachedMeta, this.connectionSnapshot());
+      }
+      if (!publicRecords.length && !meta.size && !coldChanged) return;
+      this.publicRevision++;
       const update: RepositoryUpdate = {
         lastSeq: this.state.lastSeq,
         publicRevision: this.publicRevision,
@@ -279,13 +426,22 @@ export class Repository {
       const fallback: RepositoryUpdate = { lastSeq: this.state.lastSeq, publicRevision: this.publicRevision, records: [], meta: {}, resyncRequired: true };
       for (const listener of this.listeners) { try { listener(fallback); } catch { /* ignore */ } }
     }
-    return result;
   }
   event(workspaceId: string, type: string, payload: Record<string, unknown> = {}, taskId?: string, stepId?: string): WorkspaceEvent {
-    if (!this.inTransaction) throw new Error('Events must be appended inside the state transaction');
-    const seq = 1 + this.state.events.reduce((n, e) => e.workspaceId === workspaceId ? Math.max(n, e.seq) : n, 0);
-    const event = { id: id('event:'), seq, globalSeq: ++this.state.lastSeq, workspaceId, taskId, stepId, type, payload, createdAt: now() };
-    this.state.events.push(event); return event;
+    const tx = this.active;
+    if (!tx) throw new Error('Events must be appended inside the state transaction');
+    const seq = 1 + this.rows.eventHead(workspaceId);
+    const body = structuredClone(payload);
+    const event = { id: id('event:'), seq, globalSeq: ++this.state.lastSeq, workspaceId, taskId, stepId, type, payload: body, createdAt: now() };
+    return tx.add('events', event);
+  }
+  private connectionSnapshot() {
+    return {
+      credentialConfigured: usableCredential(this.credential),
+      webCapabilityAvailable: this.state.webCapabilityAvailable === true,
+      webCredentialConfigured: webConnectionHasCredential(this.webConnection),
+      webSearchBaseUrl: this.webConnection?.baseUrl ?? DEFAULT_WEB_BASE_URL,
+    };
   }
   publicSnapshot(includeArtifactBodies = false): AppSnapshot {
     // Project heavy server-only fields out BEFORE cloning so startup never clones
@@ -304,7 +460,7 @@ export class Repository {
       snapshots: includeArtifactBodies
         ? structuredClone(snapshots)
         : snapshots.map(s => publicRecord('snapshots', s) as import('../domain').MemorySnapshot),
-      credentialConfigured: Boolean(this.credential),
+      ...this.connectionSnapshot(),
     } as AppSnapshot;
     return state;
   }

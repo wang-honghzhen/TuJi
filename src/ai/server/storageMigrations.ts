@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentGraphReferences, Artifact, ChatMessage, MemorySnapshot, Note, Session, Task, ToolCallRecord, Workspace, WorkspaceEvent } from '../domain';
@@ -1030,23 +1030,28 @@ export function migrateStorageToV4(
     const directory = path.join(path.dirname(location), 'backups', `schema-v4-${Date.now()}-${randomUUID().slice(0, 8)}`);
     mkdirSync(directory, { recursive: true });
     backupPath = path.join(directory, 'previous.sqlite');
-    db.prepare('VACUUM INTO ?').run(backupPath);
-    const { DatabaseSync: DbCtor } = db.constructor as unknown as { DatabaseSync?: typeof DatabaseSync } & { new(p: string, o?: { readOnly?: boolean }): DatabaseSync };
-    const verify = new (DbCtor ?? (db.constructor as new (p: string, o?: { readOnly?: boolean }) => DatabaseSync))(backupPath, { readOnly: true });
     try {
-      if (verify.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || fullFingerprint(verify) !== beforeFingerprint) {
-        throw new Error('v4 增量迁移前备份校验失败，已保留原数据库。');
+      db.prepare('VACUUM INTO ?').run(backupPath);
+      const { DatabaseSync: DbCtor } = db.constructor as unknown as { DatabaseSync?: typeof DatabaseSync } & { new(p: string, o?: { readOnly?: boolean }): DatabaseSync };
+      const verify = new (DbCtor ?? (db.constructor as new (p: string, o?: { readOnly?: boolean }) => DatabaseSync))(backupPath, { readOnly: true });
+      try {
+        if (verify.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || fullFingerprint(verify) !== beforeFingerprint) {
+          throw new Error('v4 增量迁移前备份校验失败，已保留原数据库。');
+        }
+      } finally {
+        verify.close();
       }
-    } finally {
-      verify.close();
+      writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
+        format: 'tuji-incremental-migration-backup-v4',
+        createdAt: new Date().toISOString(),
+        database: 'previous.sqlite',
+        fingerprint: beforeFingerprint,
+        artifactDirectory: path.resolve(artifactDirectory),
+      }, null, 2));
+    } catch (cause) {
+      try { rmSync(directory, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw cause;
     }
-    writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
-      format: 'tuji-incremental-migration-backup-v4',
-      createdAt: new Date().toISOString(),
-      database: 'previous.sqlite',
-      fingerprint: beforeFingerprint,
-      artifactDirectory: path.resolve(artifactDirectory),
-    }, null, 2));
   }
 
   db.exec('BEGIN IMMEDIATE');

@@ -3,6 +3,7 @@ import type { PromptEntry } from '../contextState';
 import { attachmentLimits } from '../attachments';
 import { inputCapacity } from '../memory';
 import { estimateTokens } from '../tokens';
+import { effectiveModelProvider } from './apiConfiguration';
 import { requestTokens } from './providers';
 import { translateGraphPayload } from './graphReferences';
 import { digest } from './directGraph';
@@ -14,7 +15,7 @@ const entry = (id:string, data:unknown):PromptEntry => ({id,category:'references
 /** Count the attachment region with the same encoding used in model requests. */
 export function attachmentTreeTokens(state:AppSnapshot,task:Task,entries:PromptEntry[],encode:(id:string)=>string=id=>id):number {
   const messages=entries.flatMap(e=>e.messages.map(m=>({...m,content:JSON.stringify(translateGraphPayload(JSON.parse(m.content),encode))})));
-  const provider={...state.provider,...task.modelSelection};
+  const provider=effectiveModelProvider(state.provider,task.modelSelection);
   return requestTokens(provider,{messages,tools:[]})-requestTokens(provider,{messages:[],tools:[]});
 }
 export function attachmentEntries(state:AppSnapshot,task:Task,retainedTaskIds?:Iterable<string>,encode:(id:string)=>string=id=>id,cold?:ColdSourceStore) {

@@ -34,6 +34,7 @@ export function TemporaryChat({ session }: { session: Session }) {
         </select>} />
     <AiError text={action.error} />
     {choosing && <AiHistoryPicker canvasId={session.canvasId} initialSourceId={current?.id} singleSource allowAdd={!locked && !!current}
+      temporaryPreview={{ sessionId: session.id, revision: session.temporaryContext?.revision ?? 1 }}
       busy={action.busy} error={action.error} initial={sourceId === current?.id ? (workspace?.sessionContext?.taskOrder ?? []).map(taskId => ({ sessionId: sourceId!, taskId })) : []}
       onClose={() => setChoosing(false)} onApply={selection => void action.run(async () => { await configure('custom', selection.map(t => t.taskId)); setChoosing(false); })} />}
   </>;

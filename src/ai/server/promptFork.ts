@@ -1,27 +1,32 @@
 import type { AppSnapshot, MemorySnapshot, Session, Workspace } from '../domain';
 import type { ToolDefinition } from './providers';
-import type { ContextStage, Coverage } from '../contextState';
+import { AUTO_CONTEXT, type ContextStage, type Coverage } from '../contextState';
 import { allEvidence, artifactEvidence, currentEntries, fullCoverage, snapshotEvidence, summaryArchive } from './historyRepresentations';
 import { effectiveArtifacts } from '../memory';
 import { canvasGraphReferences, emptyGraphReferences, graphReferenceCodec, seedAddressableReferences, sessionGraphReferences } from './graphReferences';
 import { projectPromptEntries, PROMPT_PROJECTION_VERSION } from './promptProjection';
+import { effectiveModelProvider } from './apiConfiguration';
 import { promptRouteSignature } from './promptPrefix';
 import { toolDefinitions } from './tools';
-import { webAccessEnabled } from '../webAccess';
-import { hash } from './repository';
-import { inheritedReadScope } from './inheritedReadScope';
+import { hash, transactionFor } from './repository';
+import { inheritedReadScope, isReferenceNotice, referenceNoticeOmissions } from './inheritedReadScope';
 import { RULES_ID } from './automaticContext';
 import { residentSessionTaskIds } from '../sessionContext';
 
 /** Public protocol material only; opaque provider continuation stays in Runtime. */
 export interface PromptFork {
   version: 1; sourceSessionId: string; fingerprint: string; createdAt: string;
+  sourceLastRequestAt?: string;
   stage: ContextStage; tools: ToolDefinition[]; requiredCoverage: Coverage[];
   requiredArtifacts: Array<{id:string;version:number;hash:string}>;
   requiredSummaries: Array<{id:string;version:string}>;
   requiredCalls: string[];
   taskIds: string[];
   reused?: boolean; fallbackReason?: string;
+}
+export const PROMPT_FORK_CACHE_EXPIRED_REASON = '来源会话缓存已过期，将按参考历史重新装配';
+export function isPromptForkCacheExpired(fork: PromptFork, nowMs = Date.now()): boolean {
+  return nowMs - Date.parse(fork.sourceLastRequestAt ?? fork.createdAt) > AUTO_CONTEXT.promptForkCacheTtlMs;
 }
 const covers = (available: Coverage[], target: Coverage) => {
   let end = target.start;
@@ -51,7 +56,7 @@ export function stageReferencedSummaryIds(stage?: ContextStage): string[] {
 }
 export function sourceTools(state: AppSnapshot, session: Session): ToolDefinition[] {
   return state.provider.supportsTools ? toolDefinitions({ write:true,graph:true,design:state.graph?.canvases.find(c=>c.canvasId===session.canvasId)?.mode==='design',
-    temporary:false,notes:true,web:webAccessEnabled(state.provider),attachments:true }) : [];
+    temporary:false,notes:true,web:state.webCapabilityAvailable === true,attachments:true }) : [];
 }
 /** Must run in a transaction or a detached preview; may reserve aliases for the sealed final turn. */
 export function capturePromptFork(state: AppSnapshot, source: Session, cold?: import('./coldStore').ColdSourceStore): PromptFork | undefined {
@@ -62,12 +67,15 @@ export function capturePromptFork(state: AppSnapshot, source: Session, cold?: im
   if(workspace.contextStage.projectionVersion!==PROMPT_PROJECTION_VERSION||!workspace.contextStage.eventIds.includes(RULES_ID)
     ||state.messages.some(m=>m.taskId===latest.id&&m.status==='streaming')
     ||state.toolCalls.some(c=>c.taskId===latest.id&&!['completed','rejected'].includes(c.status)))return;
+  const root = state;
   state=inheritedReadScope(state,latest);
   const stage = structuredClone(workspace.contextStage), records = allEvidence(state,latest);
-  const refs = sessionGraphReferences(state,source.id,true)!;
+  const refs = sessionGraphReferences(root,source.id,true)!;
+  transactionFor(root)?.touchMeta('sessionReferences');
   seedAddressableReferences(refs, records.map(r=>({ id:r.id,prefix:r.id===state.messages.find(m=>m.id===r.id)?.id?'m' as const:state.toolCalls.some(c=>c.id===r.id)?'t' as const:'s' as const })));
   seedAddressableReferences(refs, state.toolCalls.filter(c=>c.taskId===latest.id).flatMap(c=>[{prefix:'o' as const,id:c.operationId},{prefix:'o' as const,id:c.stepId}]));
-  const codec=graphReferenceCodec(state.graph!,canvasGraphReferences(state,source.canvasId,true)??emptyGraphReferences(),refs);
+  const codec=graphReferenceCodec(state.graph!,canvasGraphReferences(root,source.canvasId,true)??emptyGraphReferences(),refs, [],
+    { state: root, canvasId: source.canvasId, sessionId: source.id });
   for(const entry of currentEntries(state,latest)) if(!entry.coverage.every(c=>covers(stage.entries.flatMap(e=>e.coverage),c))){
     if(!stage.eventIds.includes(entry.id)){stage.entries.push(entry);stage.eventIds.push(entry.id);}
   }
@@ -98,14 +106,19 @@ export function capturePromptFork(state: AppSnapshot, source: Session, cold?: im
   const available=[...records,...artifactEvidence(artifacts,cold)].map(fullCoverage);
   if(!requiredCoverage.every(c=>covers(available,c)))return;
   const tools=sourceTools(state,source);
-  if(stage.toolsSignature!==hash(tools)||stage.routeSignature!==promptRouteSignature({...state.provider,...latest.modelSelection}))return;
+  if(stage.toolsSignature!==hash(tools)||stage.routeSignature!==promptRouteSignature(effectiveModelProvider(state.provider,latest.modelSelection)))return;
   const fingerprint=hash([stage.entries,requiredCoverage,requiredArtifacts,requiredSummaries,requiredCalls,stage.routeSignature,tools]);
-  return {version:1,sourceSessionId:source.id,fingerprint,createdAt:new Date().toISOString(),stage,tools,requiredCoverage,requiredArtifacts,requiredSummaries,requiredCalls,
+  const sourceLastRequestAt=state.steps.filter(step=>step.taskId===latest.id&&step.purpose==='agent').at(-1)?.createdAt
+    ??latest.finishedAt??latest.updatedAt;
+  return {version:1,sourceSessionId:source.id,fingerprint,createdAt:new Date().toISOString(),sourceLastRequestAt,stage,tools,requiredCoverage,requiredArtifacts,requiredSummaries,requiredCalls,
     taskIds:residentSessionTaskIds(state,source.id)};
 }
 export function forkEligibility(fork:PromptFork|undefined, memory:MemorySnapshot, state?:Pick<AppSnapshot,'changes'>, selectedTaskIds=memory.sourceTaskIds, cold?:import('./coldStore').ColdSourceStore) {
   if(!fork)return false;
   if (JSON.stringify(selectedTaskIds) !== JSON.stringify(fork.taskIds)) return false;
+  const selected = new Set(selectedTaskIds);
+  if (fork.stage.entries.some(entry => isReferenceNotice(entry)
+    && !referenceNoticeOmissions(entry)?.taskIds.every(id => selected.has(id)))) return false;
   const evidence=snapshotEvidence(memory.messages,memory.toolCalls??[],memory.progressEvents??[],memory.notes,'',state,memory.taskNotices??[]);
   const available=[...evidence,...artifactEvidence(memory.artifacts??[],cold)].map(fullCoverage);
   return fork.requiredCoverage.every(span=>covers(available,span))
@@ -129,8 +142,11 @@ export function installPromptFork(state:AppSnapshot,workspace:Workspace,source:S
     || (original.archivedWorkNotes?.length ?? 0) > 0
     || original.pinnedNotes.length > 0
   );
-  workspace.inheritanceStatus={sourceSessionId:source.id,eligible:!notesDiverge&&destinationRouteMatches&&forkEligibility(fork,memory,state,selected,cold),reused:false,
-    ...(fork?{fingerprint:fork.fingerprint}:{}),reason:notesDiverge?'已选择不继承来源会话笔记，将重新装配上下文':!fork?'来源没有兼容的已提交提示词快照':!destinationRouteMatches?'新会话默认模型路由与来源任务不同':!forkEligibility(fork,memory,state,selected,cold)?force?'来源快照依赖不完整，按可用历史装配':'所选任务顺序或内容不等于来源当前上下文':undefined};
+  const custom = state.sessions.find(s=>s.id===workspace.sessionId)?.temporaryContext?.mode==='custom';
+  const expired = !!fork&&isPromptForkCacheExpired(fork);
+  const eligible = !custom&&!notesDiverge&&!expired&&destinationRouteMatches&&forkEligibility(fork,memory,state,selected,cold);
+  workspace.inheritanceStatus={sourceSessionId:source.id,eligible,reused:false,
+    ...(fork?{fingerprint:fork.fingerprint}:{}),reason:custom?'自定义临时会话按所选历史装配':notesDiverge?'已选择不继承来源会话笔记，将重新装配上下文':!fork?'来源没有兼容的已提交提示词快照':expired?PROMPT_FORK_CACHE_EXPIRED_REASON:!destinationRouteMatches?'新会话默认模型路由与来源任务不同':!eligible?force?'来源快照依赖不完整，按可用历史装配':'所选任务顺序或内容不等于来源当前上下文':undefined};
   if(!workspace.inheritanceStatus.eligible||!fork)return false;
   workspace.canvasSeen=structuredClone(original.canvasSeen??{});
   workspace.lastSeenGraphRev=original.lastSeenGraphRev??state.graphRevision;

@@ -1,8 +1,8 @@
 import type { AppSnapshot, ChangeSet, ChatMessage, PresentationPart, ToolCallRecord } from './domain';
 import { reviewFooter } from './changeReview';
-import { hiddenPresentationCall } from './modelVisibility';
+import { hiddenPresentationCall, successfulPartBreak } from './modelVisibility';
 
-/** Whitespace formats one reply; execution boundaries and br own public segmentation. */
+/** Whitespace formats one reply. The presentation log owns navigation boundaries. */
 export function presentationSpans(text:string,complete:boolean):Array<{start:number;end:number;sealed:boolean}>{
   return text.trim()?[{start:0,end:text.length,sealed:complete}]:[];
 }
@@ -13,7 +13,8 @@ function actionText(call:ToolCallRecord,changes:ChangeSet[]=[]):string {
   if(result.executed===false||result.status==='blocked')return '本次操作未执行';
   if(call.status==='waiting')return '等待确认后继续';
   if(call.status!=='completed')return '正在处理';
-  if(call.name==='graph_apply_changes') {
+  if(call.name==='graph_edit' && result.status==='unchanged')return '没有内容发生变化';
+  if(call.name==='graph_apply_changes'||call.name==='graph_edit') {
     const change=changes.find(c=>c.id===result.changeSetId),foot=change?reviewFooter(change):result.userReview as {state?:string;items?:Array<{state:string}>}|undefined;
     const items=change?.review?.callId?change.review.units:(foot as {items?:Array<{state:string}>}|undefined)?.items;
     const review=foot?.state&&foot.state!=='mixed'?`（${foot.state==='reverted'?'已回退':foot.state==='approved'?'已保留':change?.review?.policy==='group'?'整组待决定':'待决定'}）`
@@ -45,7 +46,8 @@ export function presentationRows(state:(Pick<AppSnapshot,'messages'|'toolCalls'>
     if(body.trim()||message?.role==='user'&&(message.attachments?.length||message.targetRefs.length)){rows.push({id:event.id,user:event.kind==='user',body,status:false,message:message?{...message,text:body}:undefined});continue;}
     if(event.kind!=='tools'&&event.kind!=='focus')continue;
     const calls=(event.calls?.length?event.calls:event.callId?state?.toolCalls.filter(c=>c.id===event.callId)??[]:[])
-      .filter(c=>!['task_finish','ui_present'].includes(c.name)&&!hiddenPresentationCall(c));
+      .filter(c=>!['task_finish','ui_present'].includes(c.name)&&!hiddenPresentationCall(c)
+        && !(c.name==='br' && state?.toolCalls.some(liveCall=>liveCall.id===c.id && successfulPartBreak(liveCall))));
     if(!calls.length)continue;
     const prior=rows.at(-1);
     if(prior?.calls)prior.calls.push(...calls);

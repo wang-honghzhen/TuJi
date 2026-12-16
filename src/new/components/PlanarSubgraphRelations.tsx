@@ -4,7 +4,7 @@ import type { RenderBlock, RenderEdge } from '@/v3/layout';
 import { RectangleIndex } from '@/v3/rectangleIndex';
 import type { ConnectionSide, Point, Rect } from '@/v3/types';
 import type { SubgraphRelation } from '../canvasGranularity';
-import { prepareRelationCurve, relationLabel, relationLabelBounds } from '../planarRelationLabel';
+import { prepareRelationCurve, relationCurveInViewport, relationLabel, relationLabelBounds, relationMiddleLabel } from '../planarRelationLabel';
 import { useGraphAppearance } from '../graphAppearance';
 import type { EndpointPaths } from '../neighborhoodPaths';
 import { EdgePathLabels } from './EdgePathLabels';
@@ -25,7 +25,8 @@ interface Props {
   activeInk: string;
   visibleArea: Rect;
   occlusions: readonly Rect[];
-  panning?: boolean;
+  motionMargin?: number;
+  motionActive?: boolean;
   hoveredId: string | null;
   related: ReadonlySet<string>;
   onHover: (id: string | null) => void;
@@ -93,7 +94,7 @@ export function buildPlanarRelationRoutes(
   return { rootRect, paths };
 }
 
-export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, relations, endpointPaths, renderedEdges, selectedId, neighborhoodFocus, zoom, light, activeInk, visibleArea, occlusions, panning, hoveredId, related, onHover, onExpand, onOpen, onShiftFocus, onToggle }: Props) {
+export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ blocks, rootId, rootName, bounds, relations, endpointPaths, renderedEdges, selectedId, neighborhoodFocus, zoom, light, activeInk, visibleArea, occlusions, motionMargin = 0, motionActive = false, hoveredId, related, onHover, onExpand, onOpen, onShiftFocus, onToggle }: Props) {
   const gradientPrefix = useId().replace(/:/g, '');
   const appearance = useGraphAppearance();
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -102,15 +103,22 @@ export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ b
     [blocks, rootId, rootName, bounds, relations],
   );
   const nodes = useMemo(() => new RectangleIndex(blocks.filter(b => b.kind === 'node').map(b => b.rect)), [blocks]);
-  const lastLabelsRef = useRef<{ paths: typeof paths; zoom: number; labels: Array<{ width: number; position: ReturnType<typeof relationLabel> }> } | null>(null);
+  const visiblePaths = useMemo(() => paths.filter(({ relation, curve }) => {
+    const width = Math.max(18, String(relation.relationCount).length * 7 + 8);
+    return relationCurveInViewport(curve, visibleArea, motionMargin + (Math.hypot(width, 16) / 2 + 7) / zoom);
+  }), [paths, visibleArea, zoom, motionMargin]);
+  const lastPositionsRef = useRef<{ paths: typeof paths; positions: Map<string, ReturnType<typeof relationLabel>> } | null>(null);
   const labels = useMemo(() => {
-    // During continuous 2D panning, world-space relation counts already track smoothly
-    // with the CSS transform; skip expensive per-pixel Bezier obstacle queries until settle.
-    if (panning && lastLabelsRef.current && lastLabelsRef.current.paths === paths && lastLabelsRef.current.zoom === zoom) {
-      return lastLabelsRef.current.labels;
+    if (motionActive) {
+      const saved = lastPositionsRef.current?.paths === paths ? lastPositionsRef.current.positions : undefined;
+      return visiblePaths.map(({ relation, curve }) => {
+        const width = Math.max(18, String(relation.relationCount).length * 7 + 8);
+        return { width, position: saved?.has(relation.id) ? saved.get(relation.id) : relationMiddleLabel(curve) };
+      });
     }
     const counts = new RectangleIndex();
-    const computed = paths.map(({ relation, curve }) => {
+    const nextPositions = new Map<string, ReturnType<typeof relationLabel>>();
+    const computed = visiblePaths.map(({ relation, curve }) => {
       const width = Math.max(18, String(relation.relationCount).length * 7 + 8);
       const w = width / zoom, h = 16 / zoom;
       let position = relationLabel(curve, visibleArea, occlusions, w, h);
@@ -128,11 +136,12 @@ export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ b
         }
         if (position) counts.add(relationLabelBounds(position, w, h));
       }
+      nextPositions.set(relation.id, position);
       return { width, position };
     });
-    lastLabelsRef.current = { paths, zoom, labels: computed };
+    lastPositionsRef.current = { paths, positions: nextPositions };
     return computed;
-  }, [paths, nodes, visibleArea, occlusions, zoom, panning]);
+  }, [visiblePaths, paths, nodes, visibleArea, occlusions, zoom, motionActive]);
   const rootInk = appearance(rootId, 'root', light).accent;
   const accent = light ? '#97500e' : '#f3c473';
   const includesRoot = relations.some(r => r.sourceSubgraphId === rootId || r.targetSubgraphId === rootId);
@@ -140,7 +149,7 @@ export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ b
   const rootHighlighted = hoveredPair && (hoveredPair.sourceSubgraphId === rootId || hoveredPair.targetSubgraphId === rootId);
   // All count buttons paint above all curve hit bands at crossings.
   const counts: ReactElement[] = [];
-  const lines = paths.map(({ relation:r, route, from, to, title }, index) => {
+  const lines = visiblePaths.map(({ relation:r, route, from, to, title }, index) => {
     const { width, position } = labels[index];
     const source = appearance(r.sourceSubgraphId, undefined, light).accent;
     const target = appearance(r.targetSubgraphId, undefined, light).accent;
@@ -195,7 +204,7 @@ export const PlanarSubgraphRelations = memo(function PlanarSubgraphRelations({ b
       {gradient && <defs><linearGradient id={paintId} gradientUnits="userSpaceOnUse" x1={from.x} y1={from.y} x2={to.x} y2={to.y}>
         <stop offset="0%" stopColor={source}/><stop offset="100%" stopColor={target}/>
       </linearGradient></defs>}
-      <path d={route.path} fill="none" stroke="transparent" strokeWidth={14/zoom} pointerEvents="stroke"/>
+      <path d={route.path} fill="none" stroke="transparent" style={{ strokeWidth: 'var(--planar-hit-width)' }} pointerEvents="stroke"/>
       <path className="planar-relation-line" d={route.path} fill="none" stroke={gradient ? `url(#${paintId})` : source} pointerEvents="none"
         vectorEffect="non-scaling-stroke" />
       {[from, to].map((point, i) => <circle key={i} className="planar-relation-endpoint" color={i === 0 ? source : target} aria-hidden="true" pointerEvents="none"

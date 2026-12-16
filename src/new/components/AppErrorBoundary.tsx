@@ -17,7 +17,10 @@ export function recordUiError(error: unknown, componentStack?: string): void {
 export class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null; retrying: boolean }> {
   state: { error: Error | null; retrying: boolean } = { error: null, retrying: false };
   static getDerivedStateFromError(error: Error) { return { error }; }
-  componentDidCatch(error: Error, info: ErrorInfo) { recordUiError(error, info.componentStack ?? undefined); }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    recordUiError(error, info.componentStack ?? undefined);
+    window.tujiWindow?.notifyReady?.();
+  }
   private retry = async () => {
     this.setState({ retrying: true });
     // The failed tree has disconnected its stream; synchronize before remounting it.

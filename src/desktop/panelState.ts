@@ -11,13 +11,16 @@ const initial: PanelState = { ready: !window.tujiDesktop, host: 'none', backgrou
   orb: { flipX: false, flipY: false, dock: '' } };
 try {
   if (!window.tujiDesktop) {
-    const saved = JSON.parse(localStorage.getItem('tuji:notebook-view') ?? '{}');
-    if (Array.isArray(saved.noteTabs)) initial.noteTabs = saved.noteTabs;
-    if (Array.isArray(saved.dockedAiCanvases)) initial.dockedAiCanvases = saved.dockedAiCanvases.filter((id: unknown) => typeof id === 'string');
-    if (typeof saved.noteDirectoryId === 'string') initial.noteDirectoryId = saved.noteDirectoryId;
-    if (typeof saved.notePageId === 'string') initial.notePageId = saved.notePageId;
-    if (typeof saved.activeTab === 'string') initial.activeTab = saved.activeTab;
-    if (saved.reading && typeof saved.reading === 'object') initial.reading = saved.reading;
+    const parsed: unknown = JSON.parse(localStorage.getItem('tuji:notebook-view') ?? '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const saved = parsed as Record<string, unknown>;
+      if (Array.isArray(saved.noteTabs)) initial.noteTabs = saved.noteTabs;
+      if (Array.isArray(saved.dockedAiCanvases)) initial.dockedAiCanvases = saved.dockedAiCanvases.filter((id: unknown): id is string => typeof id === 'string');
+      if (typeof saved.noteDirectoryId === 'string') initial.noteDirectoryId = saved.noteDirectoryId;
+      if (typeof saved.notePageId === 'string') initial.notePageId = saved.notePageId;
+      if (typeof saved.activeTab === 'string') initial.activeTab = saved.activeTab;
+      if (saved.reading && typeof saved.reading === 'object' && !Array.isArray(saved.reading)) initial.reading = saved.reading as PanelState['reading'];
+    }
   }
 } catch { /* An invalid view cache must not prevent the notebook from opening. */ }
 export const usePanelState = create<PanelState>(() => initial);

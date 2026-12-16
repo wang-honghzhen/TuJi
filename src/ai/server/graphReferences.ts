@@ -3,6 +3,7 @@ import type { GraphState } from '@/v3/types';
 import { graphIdentities } from '@/v3/ids';
 import { requireValue } from './errors';
 import { canvasMemberIds } from '../canvasScope';
+import { transactionFor } from './repositoryTransaction';
 
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 /** Canvas identities keep one table per canvas; every other kind lives in a per-session table. */
@@ -95,20 +96,25 @@ export function canvasGraphReferences(state: AppSnapshot, canvasId: string, crea
   if (Object.hasOwn(tables, canvasId)) return tables[canvasId];
   if (!create) return undefined;
   requireValue(state.graph?.canvases.some(canvas => canvas.canvasId === canvasId), '短引用缺少所属画布', 'NOT_FOUND');
+  transactionFor(state)?.touchMeta('canvasGraphReferences');
   const value = emptyGraphReferences();
   Object.defineProperty(tables, canvasId, { value, enumerable: true, configurable: true, writable: true });
   return value;
 }
 
 /** A single-source lineage shares allocation for normal sessions; temporary sessions ALWAYS stay isolated. */
-export function sessionGraphReferences(state: AppSnapshot, sessionId: string, create = false): AgentGraphReferences | undefined {
-  state.sessionReferences ??= {};
-  const tables = state.sessionReferences;
+const referenceFamily = (state: AppSnapshot, sessionId: string) => {
   const session = state.sessions.find(s => s.id === sessionId);
-  const family = session?.mode === 'temporary' ? sessionId : (session?.referenceFamilyId ?? sessionId);
-  if (Object.hasOwn(tables, family)) return tables[family];
+  return session?.mode === 'temporary' ? sessionId : session?.referenceFamilyId ?? sessionId;
+};
+
+export function sessionGraphReferences(state: AppSnapshot, sessionId: string, create = false): AgentGraphReferences | undefined {
+  const family = referenceFamily(state, sessionId), current = state.sessionReferences;
+  if (current && Object.hasOwn(current, family)) return current[family];
   if (!create) return undefined;
-  requireValue(Boolean(session), '短引用缺少所属会话', 'NOT_FOUND');
+  requireValue(state.sessions.some(s => s.id === sessionId), '短引用缺少所属会话', 'NOT_FOUND');
+  transactionFor(state)?.touchMeta('sessionReferences');
+  const tables = state.sessionReferences ??= {};
   const value = emptyGraphReferences();
   Object.defineProperty(tables, family, { value, enumerable: true, configurable: true, writable: true });
   return value;
@@ -123,6 +129,7 @@ export function rebindCanvasReferences(state: AppSnapshot, canvasId: string, map
     // If an original is still visible elsewhere here, the two objects must get distinct handles.
     if (!fresh || fresh===oldId || !preferCopy&&members.has(oldId) || !members.has(fresh)) continue;
     requireValue(!Object.values(table.aliases).includes(fresh), '副本短引用已经分配，请重新操作', 'REFERENCE_CONFLICT');
+    transactionFor(state)?.touchMeta('canvasGraphReferences');
     previous[oldId] = alias; table.aliases[alias] = fresh;
   }
   if (Object.keys(previous).length) (table.history ??= []).push({ at: new Date().toISOString(), throughSequence: state.lastSeq, aliases: previous });
@@ -181,6 +188,8 @@ export function graphReferenceCodec(
 ) {
   const tables = [canvas, session, ...extraTables];
   const collisionTables = [...tables];
+  const trackedCanvas = stateContext && canvas === canvasGraphReferences(stateContext.state, stateContext.canvasId);
+  const trackedSession = stateContext && session === sessionGraphReferences(stateContext.state, stateContext.sessionId);
   if (stateContext) {
     const seenTables = new Set<AgentGraphReferences>(collisionTables);
     for (const s of stateContext.state.sessions) {
@@ -226,6 +235,8 @@ export function graphReferenceCodec(
     const isCanvasScoped = isCanvasPrefix(prefix) && !isTemporaryArtifact;
     const table = isCanvasScoped ? canvas : session;
     const checkTables = isCanvasScoped ? collisionTables : tables;
+    if (trackedCanvas && table === canvas) transactionFor(stateContext!.state)?.touchMeta('canvasGraphReferences');
+    if (trackedSession && table === session) transactionFor(stateContext!.state)?.touchMeta('sessionReferences');
     let alias: string;
     do {
       requireValue(Number.isSafeInteger(table.next[prefix]) && table.next[prefix] < Number.MAX_SAFE_INTEGER, '短引用编号已耗尽');
@@ -249,8 +260,53 @@ export function graphReferenceCodec(
   return { encode, decode, known, isAddressable, canvas, session };
 }
 
+/** An asynchronous read can allocate display aliases while measuring a result. */
+export function prepareGraphReferences(state: AppSnapshot, canvasId: string, sessionId: string) {
+  requireValue(state.graph, '画布不可用', 'NOT_READY');
+  const family = referenceFamily(state, sessionId);
+  const canvas = structuredClone(canvasGraphReferences(state, canvasId) ?? emptyGraphReferences());
+  const session = structuredClone(sessionGraphReferences(state, sessionId) ?? emptyGraphReferences());
+  const originalCanvas = { ...canvas.aliases }, originalSession = { ...session.aliases };
+  const codec = graphReferenceCodec(state.graph, canvas, session, [], { state, canvasId, sessionId });
+  const merge = (live: AppSnapshot) => {
+    const conflict = '读取期间短引用已变化，请重新读取';
+    requireValue(referenceFamily(live, sessionId) === family, conflict, 'REFERENCE_CONFLICT');
+    const liveCanvas = canvasGraphReferences(live, canvasId), liveSession = sessionGraphReferences(live, sessionId);
+    const plans = [
+      { draft: canvas, original: originalCanvas, table: liveCanvas, key: 'canvasGraphReferences' as const },
+      { draft: session, original: originalSession, table: liveSession, key: 'sessionReferences' as const },
+    ];
+    for (const { original, table } of plans) {
+      requireValue(Object.entries(original).every(([alias, raw]) => table?.aliases[alias] === raw), conflict, 'REFERENCE_CONFLICT');
+    }
+    const additions = plans.map(plan => ({ ...plan, entries: Object.entries(plan.draft.aliases).filter(([alias]) => !Object.hasOwn(plan.original, alias)) }));
+    if (additions.every(plan => !plan.entries.length)) return;
+    const existing = new Set(graphIdentities(live.graph!));
+    const tx = transactionFor(live);
+    for (const { draft, table, key, entries } of additions) {
+      if (!entries.length) continue;
+      const isCanvas = key === 'canvasGraphReferences';
+      const peers = isCanvas
+        ? [...new Set(live.sessions.filter(s => s.canvasId === canvasId).map(s => sessionGraphReferences(live, s.id)))]
+        : [liveCanvas];
+      const reverse = new Map(Object.entries(table?.aliases ?? {}).map(([alias, raw]) => [raw, alias]));
+      for (const [alias, raw] of entries) {
+        requireValue((table?.aliases[alias] === undefined || table.aliases[alias] === raw)
+          && (!reverse.has(raw) || reverse.get(raw) === alias)
+          && peers.every(peer => !peer || peer === table || !Object.hasOwn(peer.aliases, alias))
+          && (!existing.has(alias) || alias === raw), conflict, 'REFERENCE_CONFLICT');
+      }
+      tx?.touchMeta(key);
+      const target = isCanvas ? canvasGraphReferences(live, canvasId, true)! : sessionGraphReferences(live, sessionId, true)!;
+      for (const [alias, raw] of entries) target.aliases[alias] = raw;
+      for (const prefix of PREFIXES) target.next[prefix] = Math.max(target.next[prefix], draft.next[prefix]);
+    }
+  };
+  return { codec, merge };
+}
+
 type Translate = (id: string, hint?: string, missing?: boolean) => string;
-const scalarRefs = new Set(['newSubgraphRef','under','fromSubgraph','toSubgraph','targetId','subgraphRef', 'rootRefId', 'membershipFor', 'refId', 'edgeId', 'nodeId', 'parentId', 'sourceNodeId', 'targetNodeId',
+const scalarRefs = new Set(['sharedDocumentRef','newSubgraphRef','under','fromSubgraph','toSubgraph','targetId','subgraphRef', 'rootRefId', 'membershipFor', 'refId', 'edgeId', 'nodeId', 'parentId', 'sourceNodeId', 'targetNodeId',
   // Ids the model hands back to a function: attachments, summaries, work notes, receipts, change sets.
   'taskMessageId', 'messageId', 'chunkId', 'artifactId', 'sourceId', 'summaryId', 'noteId', 'pointerId', 'treeId', 'scopeId', 'blockId', 'changeSetId', 'operationId',
   'sourceRefId', 'targetRefId', 'sessionId', 'sourceSessionId', 'taskRef', 'currentTask', 'recordId', 'callId', 'originResultId', 'archiveEntry', 'archiveRef', 'taskId', 'originTaskId', 'stepId', 'toolCallId', 'scope']);

@@ -41,8 +41,8 @@ function normalizeBlocks(repo: Repository, value: unknown): UserNoteBlock[] {
 }
 
 export function userNotebookCommand(repo: Repository, action: string, payload: Record<string, unknown>) {
-  return repo.transaction(state => {
-    const pages = state.userNotePages ??= [], directories = state.userNoteDirectories ??= [];
+  return repo.transaction((state, tx) => {
+    const pages = state.userNotePages ?? [], directories = state.userNoteDirectories ?? [];
     const findDirectory = (directoryId: string) => {
       const directory = directories.find(value => value.id === directoryId);
       requireValue(directory, '目录已被删除或不存在', 'NOT_FOUND'); return directory;
@@ -53,17 +53,20 @@ export function userNotebookCommand(repo: Repository, action: string, payload: R
       requireValue(!directories.some(directory => directory.parentId === target), '此目录包含子目录，不能放入笔记页', 'DIRECTORY_HAS_CHILDREN');
       return target;
     };
-    const touchDirectory = (directoryId?: string) => { if (directoryId) { const directory = directories.find(d => d.id === directoryId); if (directory) directory.updatedAt = now(); } };
+    const touchDirectory = (directoryId?: string) => {
+      const directory = directoryId && tx.rows.get('userNoteDirectories', directoryId);
+      if (directory) tx.touch('userNoteDirectories', directory).updatedAt = now();
+    };
     const directoryOrder = (directoryId: string) => userNoteDirectoryPages(pages, directoryId, directories).map(page => page.id);
     const setOrder = (directoryId: string | undefined, order: string[]) => {
       if (!directoryId) return;
-      const directory = findDirectory(directoryId); directory.pageIds = order; directory.updatedAt = now();
+      const directory = tx.touch('userNoteDirectories', findDirectory(directoryId)); directory.pageIds = order; directory.updatedAt = now();
     };
     const create = (directoryId?: string) => {
       const order = directoryId ? directoryOrder(directoryId) : [];
       const stamp = now();
       const page: UserNotePage = { id: id('user-page:'), text: '', version: 1, createdAt: stamp, updatedAt: stamp, ...(directoryId ? { directoryId } : {}) };
-      pages.push(page); setOrder(directoryId, [...order, page.id]); return page;
+      tx.add('userNotePages', page); setOrder(directoryId, [...order, page.id]); return page;
     };
     if (action === 'userNote.directory.create') {
       const name = text(payload.name, '目录名称', 200).trim();
@@ -73,7 +76,7 @@ export function userNotebookCommand(repo: Repository, action: string, payload: R
       requireValue(!parentId || !pages.some(page => page.directoryId === parentId), '此目录包含笔记页，不能创建子目录', 'DIRECTORY_HAS_PAGES');
       requireValue(!directories.some(directory => directory.parentId === parentId && directory.name === name), '同一目录下已有这个名称', 'DIRECTORY_NAME_EXISTS');
       const stamp = now(), directory: UserNoteDirectory = { id: id('note-dir:'), name, ...(parentId ? { parentId } : {}), createdAt: stamp, updatedAt: stamp };
-      directories.push(directory); touchDirectory(parentId);
+      tx.add('userNoteDirectories', directory); touchDirectory(parentId);
       repo.event('user-notebook', 'user_note.directory_created', { directoryId: directory.id }); return structuredClone(directory);
     }
     if (action === 'userNote.directory.delete') {
@@ -82,12 +85,15 @@ export function userNotebookCommand(repo: Repository, action: string, payload: R
       const deleted = new Set([directory.id]), queue = [directory.id];
       while (queue.length) { const parent = queue.shift()!; for (const child of directories) if (child.parentId === parent && !deleted.has(child.id)) { deleted.add(child.id); queue.push(child.id); } }
       const deletedPageIds: string[] = [];
-      for (let i = pages.length - 1; i >= 0; i--) {
-        const page = pages[i]; if (!page.directoryId || !deleted.has(page.directoryId)) continue;
-        if (payload.deletePages) { deletedPageIds.push(page.id); pages.splice(i, 1); }
-        else { delete page.directoryId; page.version++; page.updatedAt = now(); }
+      const affected = pages.filter(page => page.directoryId && deleted.has(page.directoryId));
+      if (payload.deletePages) {
+        deletedPageIds.push(...affected.map(page => page.id).reverse());
+        tx.removeWhere('userNotePages', page => Boolean(page.directoryId && deleted.has(page.directoryId)));
+      } else for (const page of affected) {
+        tx.touch('userNotePages', page);
+        delete page.directoryId; page.version++; page.updatedAt = now();
       }
-      state.userNoteDirectories = directories.filter(value => !deleted.has(value.id));
+      tx.removeWhere('userNoteDirectories', directory => deleted.has(directory.id));
       touchDirectory(directory.parentId);
       repo.event('user-notebook', 'user_note.directory_deleted', { directoryIds: [...deleted], deletedPageIds, deletePages: payload.deletePages });
       return { deletedDirectoryIds: [...deleted], deletedPageIds };
@@ -138,12 +144,14 @@ export function userNotebookCommand(repo: Repository, action: string, payload: R
       if (destination === page.directoryId) return structuredClone(page);
       const destinationOrder = destination ? directoryOrder(destination) : [];
       setOrder(page.directoryId, page.directoryId ? directoryOrder(page.directoryId).filter(id => id !== page.id) : []);
+      tx.touch('userNotePages', page);
       if (destination) page.directoryId = destination; else delete page.directoryId;
       setOrder(destination, [...destinationOrder, page.id]);
       page.version++; page.updatedAt = now();
       repo.event('user-notebook', 'user_note.assigned', { pageId: page.id, directoryId: destination }); return structuredClone(page);
     }
     if (action === 'userNote.save') {
+      tx.touch('userNotePages', page);
       if (payload.blocks !== undefined) { page.blocks = normalizeBlocks(repo, payload.blocks); page.text = userNoteText(page.blocks); }
       else {
         requireValue(!page.blocks?.some(block => block.type === 'images' && block.images.length), '图文笔记需要完整保存，请重新打开此页', 'RICH_CONTENT_REQUIRED');
@@ -154,9 +162,11 @@ export function userNotebookCommand(repo: Repository, action: string, payload: R
       return structuredClone(page);
     }
     setOrder(page.directoryId, page.directoryId ? directoryOrder(page.directoryId).filter(id => id !== page.id) : []);
-    const index = pages.indexOf(page); pages.splice(index, 1);
-    if (!pages.length) create();
+    const index = pages.indexOf(page);
+    tx.removeWhere('userNotePages', row => row.id === page.id);
+    if (!state.userNotePages?.length) create();
     repo.event('user-notebook', 'user_note.deleted', { pageId: page.id });
-    return { nextPageId: pages[Math.min(index, pages.length - 1)].id };
+    const remaining = state.userNotePages!;
+    return { nextPageId: remaining[Math.min(index, remaining.length - 1)].id };
   });
 }

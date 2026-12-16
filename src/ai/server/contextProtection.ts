@@ -3,6 +3,7 @@ import { residentHistoryTurns } from '../history';
 import { AUTO_CONTEXT } from '../contextState';
 import { allRetainedCalls, isReceipted, originResultId } from './readVisibility';
 import { isDataRead } from './toolContextKinds';
+import { referenceInheritedTaskIds } from './inheritedReadScope';
 
 export function completedContextGroups(state: AppSnapshot, task: Task, taskIds?: Set<string>) {
   const workspace = state.workspaces.find(w => w.id === task.workspaceId)!;
@@ -44,6 +45,7 @@ export function contextProtection(state: AppSnapshot, task: Task, taskIds?: Set<
   const protectedSteps=new Set(recentSteps),protectedCalls=new Set<string>(),hardProtectedCalls=new Set<string>();
   const hardReasons:Record<string,string[]>={};
   const workspace = state.workspaces.find(w => w.id === task.workspaceId)!;
+  const referenceTaskIds = referenceInheritedTaskIds(state, workspace);
   const completedHistoricalTasks = new Set([
     ...state.tasks.filter(t => t.id !== task.id && t.status === 'completed').map(t => t.id),
     ...state.snapshots.filter(s => workspace.snapshotIds.includes(s.id) && !s.revoked)
@@ -53,6 +55,7 @@ export function contextProtection(state: AppSnapshot, task: Task, taskIds?: Set<
   const incompleteSteps=new Set(state.steps.filter(step=>resident.has(step.taskId)&&step.status!=='completed').map(step=>step.id));
   for(const call of calls){
     const settled = call.result !== undefined && ['completed', 'rejected'].includes(call.status);
+    if(settled&&referenceTaskIds.has(call.taskId))continue;
     // Settled terminal/non-data-read calls (e.g. task_finish) and unexecuted data-read calls
     // rejected behind task_finish (`executed: false`, no returned body) on completed historical
     // tasks never wait for a subsequent model turn to stamp presentedAt; keep any data-read
@@ -62,6 +65,7 @@ export function contextProtection(state: AppSnapshot, task: Task, taskIds?: Set<
     if(!settled || needsDelivery)incompleteSteps.add(call.stepId);
   }
   for(const call of calls){
+    if(referenceTaskIds.has(call.taskId)&&call.result!==undefined&&['completed','rejected'].includes(call.status))continue;
     // A model step is indivisible, including delivery: a settled sibling cannot
     // be compacted while another result in the same group is still pending.
     const unsettled=incompleteSteps.has(call.stepId);
@@ -72,7 +76,8 @@ export function contextProtection(state: AppSnapshot, task: Task, taskIds?: Set<
   }
   return {groups,recentSteps,protectedSteps,protectedCalls,hardProtectedCalls,immovableCalls:new Set(hardProtectedCalls),hardReasons};
 }
-export function eligibleRead(call: ToolCallRecord, state: AppSnapshot, protectedCalls: Set<string>): boolean {
-  return isDataRead(call.name) && !isReceipted(state, call) && call.result !== undefined && call.presentedAt !== undefined
-    && ['completed', 'rejected'].includes(call.status) && !protectedCalls.has(originResultId(call));
+export function eligibleRead(call: ToolCallRecord, state: AppSnapshot, protectedCalls: Set<string>, referenceTaskIds?: ReadonlySet<string>): boolean {
+  return isDataRead(call.name) && call.result !== undefined && ['completed', 'rejected'].includes(call.status)
+    && (Boolean(referenceTaskIds?.has(call.taskId))
+      || !isReceipted(state, call) && call.presentedAt !== undefined && !protectedCalls.has(originResultId(call)));
 }

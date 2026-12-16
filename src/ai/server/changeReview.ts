@@ -4,8 +4,10 @@ import type { GraphState } from '@/v3/types';
 import { buildRenderModel } from '@/v3/layout';
 import { normalizeStructureSelection } from '@/v3/structure';
 import { getCanvasPaths } from '@/v3/paths';
+import { getCanvasMembership } from '@/v3/hierarchyIndex';
+import { canvasDirectory } from '@/v3/canvas';
 import { normalizedGraph, graphDiff, memberIds } from './graph';
-import { hash, id, now } from './repository';
+import { hash, id, now, transactionFor } from './repository';
 import { requireValue } from './errors';
 import { allReviewChanges, reviewEntries, reviewGroups, reviewUnitRefs } from '../changeReview';
 
@@ -42,7 +44,7 @@ export function reviewPatchDeltas(patches:GraphPatch[]): ReviewDelta[] {
         const old = (a ?? []) as string[], next = (b ?? []) as string[];
         for (const member of new Set([...old, ...next])) if (old.includes(member) !== next.includes(member))
           result.push({ ...base, member, before: old.includes(member), after: next.includes(member), beforeIndex: old.indexOf(member), ...(a===undefined?{beforeAbsent:true}:{}) });
-      } else if (object(a) && object(b)) {
+      } else if (object(a) && object(b) && !(patch.collection === 'nodes' && path[0] === 'figure')) {
         for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) walk(a[key], b[key], [...path, key]);
       } else result.push({ ...base, before: a, after: b });
     };
@@ -104,6 +106,7 @@ export function captureReviewUnits(before: GraphState, after: GraphState, canvas
     })])], provides, removes, deltas, ghosts, dependencies: [], state: 'pending' };
   const fields: Record<string, string> = { name: '名称', content: '正文', edgeContent: '关系说明', directed: '关系方向', relationKind: '依赖类型', sourceNodeId: '起点', targetNodeId: '终点' };
   if (kind === 'updateNodeText' || kind === 'updateSubgraphText' || kind === 'updateDocumentText') base.label += ` · ${fields[String(command.field)] ?? '内容'}`;
+  if (kind === 'setNodeFigure') base.label = (command.figure ? '设置配图 · ' : '移除配图 · ') + name;
   if (kind === 'patchNodeContent') base.label += ' · 正文';
   if (kind === 'registerDocument') base.label = `转为图文档 ${name}`;
   if (kind === 'convertDocumentToLocalSubgraph') base.label = `转为普通子图 ${name}`;
@@ -141,6 +144,10 @@ export function captureReviewUnits(before: GraphState, after: GraphState, canvas
   return [base];
 }
 
+function touchChange(state: AppSnapshot, change: ChangeSet, tx = transactionFor(state)) {
+  if (tx) tx.touch(tx.rows.get('changes', change.id) === change ? 'changes' : 'reviewChanges', change);
+}
+
 function registerGroup(state: AppSnapshot, change: ChangeSet): void {
   if (change.review?.policy !== 'group') return;
   const review = change.review, window = state.canvasReviewStates![review.canvasId];
@@ -166,15 +173,22 @@ function registerGroup(state: AppSnapshot, change: ChangeSet): void {
   group.changeSetIds = allReviewChanges(state).filter(c => members.has(c.id)).sort((a,b) => a.review!.sequence! - b.review!.sequence!).map(c => c.id);
   group.revision++;
   window.groups = [...groups.filter(g => !merged.includes(g)), group];
-  for (const c of allReviewChanges(state)) if (members.has(c.id)) c.review!.groupId = group.id;
+  for (const c of allReviewChanges(state)) if (members.has(c.id) && c.review!.groupId !== group.id) {
+    touchChange(state, c);
+    c.review!.groupId = group.id;
+  }
 }
 function synchronizeGroups(state: AppSnapshot): void {
   for (const group of reviewGroups(state)) {
     const units = allReviewChanges(state).filter(c => group.changeSetIds.includes(c.id)).flatMap(c => c.review!.units);
     requireValue(units.length && units.every(u => u.state === units[0].state), '审阅组不能部分决定', 'GROUP_REVIEW_REQUIRED');
-    if (group.state !== units[0].state) { group.state = units[0].state; group.revision++; }
-    group.source = units.find(u => u.source === 'user')?.source ?? units[0].source;
-    group.decidedAt = units[0].decidedAt;
+    const source = units.find(u => u.source === 'user')?.source ?? units[0].source;
+    if (group.state !== units[0].state || group.source !== source || group.decidedAt !== units[0].decidedAt) {
+      transactionFor(state)?.touchMeta('canvasReviewStates');
+      if (group.state !== units[0].state) { group.state = units[0].state; group.revision++; }
+      group.source = source;
+      group.decidedAt = units[0].decidedAt;
+    }
   }
 }
 function recordDecision(state: AppSnapshot, canvasId: string, action: ReviewAction, units: ReviewUnit[], affectedCanvasIds: string[] = []): void {
@@ -190,7 +204,10 @@ function recordDecision(state: AppSnapshot, canvasId: string, action: ReviewActi
       changeSetId: c.id, taskId: c.taskId, unitIds: selected.map(u => u.id),
       source: selected.find(u => u.source === 'user')?.source ?? selected[0].source ?? 'user' as const }; }) };
   (window.decisions ??= []).push(decision);
-  for (const c of changes) (c.review!.decisionIds ??= []).push(decision.id);
+  for (const c of changes) {
+    touchChange(state, c);
+    (c.review!.decisionIds ??= []).push(decision.id);
+  }
 }
 
 /** Other canvases refresh only when their context actually used the shared data. */
@@ -226,6 +243,9 @@ export function settleReviewLayout(units: ReviewUnit[], graph: GraphState): void
 /** Called inside the same transaction as the successful graph write. */
 export function registerReview(state: AppSnapshot, task: Task, change: ChangeSet, call: ToolCallRecord): void {
   if (!change.review?.units.length || change.review.callId) return;
+  const tx = transactionFor(state);
+  tx?.touchMeta('canvasReviewStates');
+  touchChange(state, change);
   const review = change.review;
   const before = new Map([...reviewEntries(state).map(e => [e.unit.id, e.unit.state] as const), ...review.units.map(u => [u.id, u.state] as const)]);
   const windows = state.canvasReviewStates ??= {};
@@ -233,14 +253,19 @@ export function registerReview(state: AppSnapshot, task: Task, change: ChangeSet
   const sequence = state.graphRevision;
   const automatic: ReviewUnit[] = [];
   if (task.reviewFirstCommitSeq === undefined) {
+    tx?.touch('tasks', task);
     task.reviewFirstCommitSeq = sequence;
     window.taskIds.push(task.id);
     while (window.taskIds.length > 2) {
       const expired = window.taskIds.shift()!;
-      const oldTask = state.tasks.find(t => t.id === expired); if (oldTask) oldTask.reviewWindowClosed = true;
+      const oldTask = state.tasks.find(t => t.id === expired);
+      if (oldTask) { tx?.touch('tasks', oldTask); oldTask.reviewWindowClosed = true; }
       for (const old of allReviewChanges(state).filter(c => c.taskId === expired && c.review?.callId)) {
         let changed = false;
-        for (const unit of old.review!.units) if (unit.state === 'pending') { Object.assign(unit, { state: 'approved', source: 'window', decidedAt: now() }); automatic.push(unit); changed = true; }
+        for (const unit of old.review!.units) if (unit.state === 'pending') {
+          touchChange(state, old);
+          Object.assign(unit, { state: 'approved', source: 'window', decidedAt: now() }); automatic.push(unit); changed = true;
+        }
         if (changed) old.review!.revision++;
       }
     }
@@ -265,8 +290,10 @@ export function registerReview(state: AppSnapshot, task: Task, change: ChangeSet
       if (!predecessor || predecessor.state !== 'pending' || owner?.review?.canvasId !== task.canvasId) continue;
       const members = owner.review.policy === 'group' ? reviewEntries(state).filter(e => e.change.review?.groupId === owner.review!.groupId).map(e => e.unit) : [predecessor];
       for (const member of members) if (member.state === 'pending') {
+        const memberChange = allReviewChanges(state).find(c => c.review?.units.includes(member))!;
+        touchChange(state, memberChange);
         Object.assign(member, { state: 'approved', source: 'dependency', decidedAt: now() });
-        allReviewChanges(state).find(c => c.review?.units.includes(member))!.review!.revision++;
+        memberChange.review!.revision++;
         approvePrerequisites(member, visited);
       }
     }
@@ -278,16 +305,18 @@ export function registerReview(state: AppSnapshot, task: Task, change: ChangeSet
 }
 
 /** Protect human writes, including a change edited away and back (ABA). */
-export function protectReviewWrites(state: AppSnapshot, before: GraphState, after: GraphState): void {
+export function protectReviewWrites(state: AppSnapshot, before: GraphState, after: GraphState, tx = transactionFor(state)): void {
   const writes = reviewDeltas(before, after);
   const linked = after.edges.filter(e => !before.edges.some(old => old.edgeId === e.edgeId && same(old, e)))
     .flatMap(e => [e.sourceNodeId, e.targetNodeId]);
-  for (const { unit } of reviewEntries(state)) if (unit.state === 'pending' && (
+  const blocker = '相关内容已有用户后续编辑，回退会覆盖用户修改';
+  for (const { change, unit } of reviewEntries(state)) if (unit.state === 'pending' && !unit.blockers?.includes(blocker) && (
     unit.deltas.some(a => writes.some(b => overlap(a, b))) || unit.provides.some(ref => linked.includes(ref))
       || writes.some(d => !!identity(d) && unit.requires.includes(identity(d)!) && (d.before === undefined || d.after === undefined))
       || writes.some(d => d.layout && [...unit.provides, ...(unit.kind === 'move' ? unit.refs : [])].includes(d.path.at(-1) ?? '')
         && object(d.after) && d.after.source === 'manual' && (!object(d.before) || !same([d.before.lastManualAt, d.before.manualAnchor], [d.after.lastManualAt, d.after.manualAnchor]))))) {
-    unit.blockers = [...new Set([...(unit.blockers ?? []), '相关内容已有用户后续编辑，回退会覆盖用户修改'])];
+    touchChange(state, change, tx);
+    unit.blockers = [...(unit.blockers ?? []), blocker];
   }
 }
 
@@ -390,7 +419,10 @@ export function planReview(state: AppSnapshot, canvasId: string, selectedIds: st
           for (const reason of unit.blockers ?? []) conflict(unit.id, `“${unit.label}”：${reason}`);
           inverse(graph, unit);
         }
-        const missing = graph.edges.flatMap(e => !e.removed ? [e.sourceNodeId, e.targetNodeId].filter(ref => !graph!.nodes[ref]) : []);
+        const restored = graph;
+        const missing = restored.edges.filter(e => !e.removed).flatMap(e => [e.sourceNodeId, e.targetNodeId].filter(ref =>
+          !restored.nodes[ref] && (e.relationKind === 'dependency' || e.membershipFor
+            || !restored.documents[ref] && !restored.canvases.some(c => canvasDirectory(c, ref)))));
         for (const ref of new Set(missing)) {
           const removal = [...entries].reverse().find(e => e.unit.state !== 'reverted' && e.unit.removes.includes(ref));
           if (removal) changed = add(removal.unit.id, '恢复关系需要先恢复已删除的端点') || changed;
@@ -403,6 +435,12 @@ export function planReview(state: AppSnapshot, canvasId: string, selectedIds: st
             if (document) { document.rev = Math.max(document.rev, state.graph!.documents[patch.id]?.rev ?? 0) + 1; document.metadata.updatedAt = now(); }
           }
           graph = normalizedGraph(graph, state.graph!);
+          const canvasIds = new Set([canvasId, ...entries.filter(e => chosen.has(e.unit.id)).flatMap(e => e.change.affectedCanvasIds)]);
+          for (const canvas of graph.canvases) {
+            if (!canvasIds.has(canvas.canvasId)) continue;
+            const { members } = getCanvasMembership(graph, canvas);
+            for (const id of Object.keys(canvas.collapsed)) if (!members.has(id)) delete canvas.collapsed[id];
+          }
         }
       } catch (error) { conflict(restoring, error instanceof Error ? error.message : '图结构无法安全恢复'); }
     }
@@ -428,11 +466,13 @@ export function decideReview(state: AppSnapshot, preview: ReviewPreview, graph?:
     requireValue(reviewEntries(state).filter(e => e.change.review?.groupId === change.review!.groupId).every(e => ids.has(e.unit.id)), '审阅组不能部分决定', 'GROUP_REVIEW_REQUIRED');
   for (const { change, unit } of reviewEntries(state)) if (ids.has(unit.id)) {
     requireValue(unit.state === 'pending', '决定已变化，请重新预览', 'STALE_REVIEW');
+    touchChange(state, change);
     Object.assign(unit, { state: preview.action === 'approve' ? 'approved' : 'reverted', source: selected.has(unit.id) ? 'user' : 'dependency', decidedAt: now() });
     changed.add(change);
   }
   if (preview.action === 'revert') { requireValue(graph, '缺少可执行回退结果'); state.graph = graph; state.graphRevision++; }
   changed.forEach(c => c.review!.revision++);
+  transactionFor(state)?.touchMeta('canvasReviewStates');
   state.canvasReviewStates![preview.canvasId].revision++;
   synchronizeGroups(state);
   recordDecision(state, preview.canvasId, preview.action, reviewEntries(state).filter(e => ids.has(e.unit.id)).map(e => e.unit), preview.affectedCanvasIds);

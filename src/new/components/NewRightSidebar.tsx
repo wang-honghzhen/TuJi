@@ -18,10 +18,14 @@ interface NewRightSidebarProps {
   documents: DocumentMeta[];
   /** 当前正在画布上渲染的文档 id（可能多个） */
   activeDocumentIds: ReadonlySet<string>;
+  canvasMode: CanvasMode;
+  isDraftCanvas: boolean;
   /** 点击：在画布上加入 / 移出该文档 */
   onAddDocument: (documentId: string) => void;
+  onRemoveDocument?: (documentId: string) => void;
   onCreateDocument: () => void;
   onRenameDocument: (document: DocumentMeta) => void;
+  onDeleteDocument: (document: DocumentMeta) => void;
   directoryPanel: ReactNode;
   reviewPanel: ReactNode;
   canvasId: string;
@@ -45,9 +49,13 @@ interface NewRightSidebarProps {
 export function NewRightSidebar({
   documents,
   activeDocumentIds,
+  canvasMode,
+  isDraftCanvas,
   onAddDocument,
+  onRemoveDocument,
   onCreateDocument,
   onRenameDocument,
+  onDeleteDocument,
   directoryPanel,
   reviewPanel,
   canvasId,
@@ -84,7 +92,7 @@ export function NewRightSidebar({
     const result = await useAiStore.getState().command<{ name: string; mode: CanvasMode; downgradedNestedCount: number }>('document.import', { package: bundle });
     const current = useAiStore.getState().snapshot?.graph?.canvases.find(canvas => canvas.canvasId === canvasId);
     setNotice(`已将“${result.name}”作为独立副本导入图文档库${result.downgradedNestedCount > 0 ? `（其中 ${result.downgradedNestedCount} 个旧版嵌套图文档已转为普通子图）` : ''}。`
-      + (current && modeOf(current) !== result.mode ? `请切换到${MODE_LABELS[result.mode]}画布查看和使用。` : '可从列表加入画布。'));
+      + (current && !current.isDraft && modeOf(current) !== result.mode ? `可在${MODE_LABELS[result.mode]}画布引入，或在空白临时画布预览。` : '可从列表加入画布。'));
   });
 
   const byDate = useMemo(() => [...documents].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), [documents]);
@@ -163,14 +171,17 @@ export function NewRightSidebar({
           {ordered.map((doc, index) => {
             const isOnCanvas = index < pinnedCount;
             const isFirstUnpinned = pinnedCount > 0 && index === pinnedCount;
+            const otherMode = !isDraftCanvas && doc.mode !== canvasMode;
+            const instruction = isOnCanvas ? (isDraftCanvas ? '点击移出预览' : '已在画布中')
+              : isDraftCanvas ? '点击预览' : otherMode ? `引入需要${MODE_LABELS[doc.mode]}画布` : '点击加入画布';
 
             return (
               <div key={doc.documentId}>
                 {isFirstUnpinned && (
-                  <div className="flex items-center gap-2 px-1 pb-2 pt-1">
-                    <span className="h-px flex-1 bg-space-700" />
-                    <span className="text-[11px] text-slate-400">其余图文档</span>
-                    <span className="h-px flex-1 bg-space-700" />
+                  <div className="flex items-center gap-2 px-1 pb-2 pt-1.5">
+                    <span className="h-px flex-1 bg-white/[0.08]" />
+                    <span className="text-[10.5px] text-slate-500">其余图文档</span>
+                    <span className="h-px flex-1 bg-white/[0.08]" />
                   </div>
                 )}
 
@@ -179,7 +190,10 @@ export function NewRightSidebar({
                     data-library-document={doc.documentId}
                     type="button"
                     draggable
-                    onClick={() => { if (!isOnCanvas) onAddDocument(doc.documentId); }}
+                    onClick={() => {
+                      if (isOnCanvas && isDraftCanvas) onRemoveDocument?.(doc.documentId);
+                      else if (!isOnCanvas) onAddDocument(doc.documentId);
+                    }}
                     onContextMenu={event => { event.preventDefault(); event.stopPropagation(); setMenu({ x: event.clientX, y: event.clientY, document: doc }); }}
                     onDragStart={(event) => {
                       event.dataTransfer.effectAllowed = 'copy';
@@ -188,12 +202,12 @@ export function NewRightSidebar({
                         doc.documentId
                       );
                     }}
-                    title={isOnCanvas ? '已在画布中，右键可重命名或导出' : '点击加入画布，右键可重命名或导出'}
-                    className={`group w-full text-left px-2.5 py-2.5 rounded-xl border transition-all ${
+                    title={`${instruction}，右键可重命名、导出或删除`}
+                    className={`group w-full text-left px-2.5 py-2.5 rounded-xl border transition-colors duration-150 ${
                       isOnCanvas
-                        ? 'border-blue-500/40 bg-blue-500/10'
-                        : 'border-space-700 bg-space-850/25 hover:border-space-600 hover:bg-space-800/40'
-                    }`}
+                        ? 'border-[#f1cd86]/25 bg-[#f1cd86]/[0.065]'
+                        : 'border-transparent bg-white/[0.02] hover:border-white/[0.08] hover:bg-white/[0.05]'
+                    } ${otherMode ? 'opacity-70 hover:opacity-100' : ''}`}
                   >
                     <div className="flex items-start gap-2.5">
                       {/* 图标 */}
@@ -221,10 +235,11 @@ export function NewRightSidebar({
                           {doc.description}
                         </p>
 
-                        <div className="flex flex-wrap items-center gap-x-2.5 mt-1.5 text-[11px] text-slate-400 tabular-nums">
-                          <span>{doc.stats.nodeCount} 节点</span>
+                        <div className="flex flex-wrap items-center gap-x-2 mt-1.5 text-[10.5px] text-slate-400/85 tabular-nums">
+                          <span className="text-slate-400">{MODE_LABELS[doc.mode]}</span>
+                          <span>· {doc.stats.nodeCount} 节点</span>
                           <span>{doc.stats.edgeCount} 边</span>
-                          <span className="ml-auto">
+                          <span className="ml-auto text-slate-500">
                             {new Date(doc.updatedAt).toLocaleDateString('zh-CN')}
                           </span>
                         </div>
@@ -249,6 +264,7 @@ export function NewRightSidebar({
       {menu && <GraphContextMenu position={menu} trigger={menu.trigger} onClose={() => setMenu(undefined)} items={[
         { key: 'renameDocument', label: '重命名图文档', disabled: action.busy, run: () => onRenameDocument(menu.document) },
         { key: 'exportDocument', label: '导出图文档', disabled: action.busy, run: () => exportDocument(menu.document) },
+        { key: 'deleteLibraryDocument', label: '删除图文档…', danger: true, disabled: action.busy, run: () => onDeleteDocument(menu.document) },
       ]} />}
     </aside>
   );

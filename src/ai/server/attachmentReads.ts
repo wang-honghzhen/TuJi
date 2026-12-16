@@ -457,7 +457,7 @@ export function attachmentRead(
             artifactId: h.sourceId,
             sourceId: h.sourceId,
             version,
-            versionKey: h.versionKey,
+            ...(art?.versionKey ? { versionKey: art.versionKey } : {}),
             chunkId: h.chunkId,
             ordinal: h.ordinal,
             ...(h.sectionId ? { sectionId: h.sectionId } : {}),
@@ -579,6 +579,7 @@ export function attachmentRead(
           id: img.artifactId,
           version: img.version,
           ...(img.versionKey ? { versionKey: img.versionKey } : {}),
+          ...(files[0]?.parseGeneration !== undefined ? { parseGeneration: files[0].parseGeneration } : {}),
           ...(img.page !== undefined ? { page: img.page } : {}),
           tracking: 'historical' as const,
         }));
@@ -605,13 +606,16 @@ export function attachmentRead(
         // Only complete, unfragmented search hits grant body citation ranges; partial JSON fragments never prematurely grant `[start, end)`.
         return (data.items as Row[]).flatMap(hit => {
           if (hit?.resultFragment || typeof hit?.artifactId !== 'string' || hit.version === undefined) return [];
-          const hasRange = typeof hit.start === 'number' && typeof hit.end === 'number' && hit.end > hit.start;
+          if (typeof hit.start !== 'number' || typeof hit.end !== 'number' || hit.end <= hit.start) return [];
+          const file = files.find(f => f.id === hit.artifactId && f.version === hit.version && f.versionKey === hit.versionKey);
           return [{
             kind: 'artifact' as const,
             id: hit.artifactId,
             version: hit.version as number | string,
             ...(typeof hit.versionKey === 'string' ? { versionKey: hit.versionKey } : {}),
-            ...(hasRange ? { start: hit.start as number, end: hit.end as number } : {}),
+            ...(file?.parseGeneration !== undefined ? { parseGeneration: file.parseGeneration } : {}),
+            start: hit.start,
+            end: hit.end,
             ...(typeof hit.page === 'number' ? { page: hit.page } : {}),
             tracking: 'historical' as const,
           }];

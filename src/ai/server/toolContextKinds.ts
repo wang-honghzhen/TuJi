@@ -14,7 +14,19 @@ export const TOOL_CONTEXT_KINDS: Readonly<Record<string, ToolContextKind>> = Obj
   graph_outline: 'read_data', workspace_search_artifacts: 'read_data', workspace_read_artifact: 'read_data',
   workspace_search_history: 'read_data', context_read_pages: 'read_data', context_read_children: 'read_data',
   context_read_summary_tree: 'read_data', context_read_task:'read_data', context_read_steps:'read_data', context_restore_records:'read_data',
+  context_view: 'read_data',
   graph_read_subgraph_edges:'read_data', graph_read_between_subgraphs:'read_data',
 });
 export const toolContextKind = (name: string): ToolContextKind => TOOL_CONTEXT_KINDS[name] ?? 'other';
 export const isDataRead = (name: string): boolean => toolContextKind(name) === 'read_data';
+
+const ARCHIVE_READ_TOOLS = new Set([
+  'context_read_task', 'context_read_steps', 'context_restore_records',
+  'context_read_children', 'context_read_summary_tree', 'context_view',
+]);
+const archivePageKinds = new Set(['task_archive', 'history', 'summary_tree', 'summary_children']);
+
+export function isArchiveReadCall(call: Pick<import('../domain').ToolCallRecord, 'name' | 'readPageOrigins'>): boolean {
+  return ARCHIVE_READ_TOOLS.has(call.name) || call.name === 'context_read_pages' && Boolean(call.readPageOrigins?.length)
+    && call.readPageOrigins!.every(origin => archivePageKinds.has(origin.kind));
+}

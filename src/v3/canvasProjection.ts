@@ -2,6 +2,11 @@ import { canvasDirectories, canvasDirectoryEntries } from './canvas';
 import type { CanvasRecord, GraphState } from './types';
 
 export interface DocumentProjection { records: Set<string>; nodes: Set<string> }
+export function isDraftPreviewOnly(state: GraphState, canvas: CanvasRecord): boolean {
+  return Boolean(canvas.isDraft) && !Object.keys(canvas.directories).length && !canvas.nodeReferenceIds?.length
+    && canvas.childIds.every(id => state.documents[id]?.kind === 'document');
+}
+
 export function documentProjection(state: GraphState, id: string): DocumentProjection {
   const records = new Set<string>(); const nodes = new Set<string>(); const visiting = new Set<string>();
   const visit = (key: string) => {

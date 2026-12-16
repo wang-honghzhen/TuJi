@@ -1,13 +1,16 @@
 import { graphIdAllocator, graphIdentities } from '@/v3/ids';
 import { modeOf, remapDesign, designData } from '@/v3/design';
-import { REGION_LAYOUT_VERSION, validateRegionLayout } from '@/v3/regionLayout';
+import { normalizeRegionLayout, REGION_LAYOUT_VERSION, validateRegionLayout } from '@/v3/regionLayout';
 import { validateStructure } from '@/v3/storage';
 import type { GraphState, GraphRecord, GraphNodeRecord, GraphEdge, Placement, Point, Rect } from '@/v3/types';
-import { requireValue } from './errors';
+import { DomainError, requireValue } from './errors';
 
+import { prepareFigure, type PreparedFigure } from './figureStore';
+import type { NodeFigure } from '@/shared/figures';
+export const CURRENT_DOCUMENT_PACKAGE_VERSION = 2;
 export const MAX_DOCUMENT_PACKAGE_BYTES = 120 * 1024 * 1024;
 export interface DocumentPackage {
-  format: 'qixue-document'; version: 1; exportedAt: string; rootDocumentId: string; layoutVersion: number;
+  format: 'qixue-document'; version: 1 | 2; figureSources?: Record<string,string>; exportedAt: string; rootDocumentId: string; layoutVersion: number;
   documents: GraphRecord[]; nodes: GraphNodeRecord[]; edges: GraphEdge[];
 }
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -59,13 +62,22 @@ function document(value: unknown): GraphRecord {
     metadata: { createdAt: string(metadata.createdAt, '创建时间'), updatedAt: string(metadata.updatedAt, '修改时间'), version: string(metadata.version, '版本'),
       ...(metadata.description === undefined ? {} : { description: string(metadata.description, '描述') }) } };
 }
-function node(value: unknown): GraphNodeRecord {
+function node(value: unknown, sources: Record<string,unknown>, assets: Map<string,PreparedFigure>): GraphNodeRecord {
   const data = row(value, '节点');
   requireValue(data.provisional === undefined || typeof data.provisional === 'boolean', '节点状态无效');
   const design = data.design === undefined ? undefined : designData(data.design);
   if (design?.memberIds) design.memberIds = ids(design.memberIds);
   if (design?.subjectIds) design.subjectIds = ids(design.subjectIds);
-  return { nodeId: identity(data.nodeId), name: string(data.name, '节点名'), content: string(data.content, '节点正文'),
+  let figure: NodeFigure | undefined;
+  if (data.figure !== undefined) {
+    const meta = row(data.figure,'节点配图'), key = identity(meta.key);
+    requireValue(Object.hasOwn(sources,key), '缺少节点图源');
+    const asset = prepareFigure({kind:meta.kind,description:meta.description,source:sources[key]},'stored');
+    requireValue(asset.figure.key === key, '节点图源校验失败');
+    figure = asset.figure;
+    assets.set(key,asset);
+  }
+  return { ...(figure ? {figure} : {}),nodeId: identity(data.nodeId), name: string(data.name, '节点名'), content: string(data.content, '节点正文'),
     ...(data.provisional === undefined ? {} : { provisional: data.provisional }), ...(design ? { design } : {}) };
 }
 function edge(value: unknown): GraphEdge {
@@ -78,18 +90,35 @@ function edge(value: unknown): GraphEdge {
     ...(data.relationKind === 'dependency' ? { relationKind: data.relationKind } : {}),
     ...(data.routeStyle === undefined ? {} : { routeStyle: data.routeStyle }), ...(data.membershipFor === undefined ? {} : { membershipFor: identity(data.membershipFor) }) };
 }
-function packageGraph(value: unknown): { bundle: DocumentPackage; graph: GraphState; downgradedNestedCount: number } {
+function packageGraph(value: unknown, assets = new Map<string,PreparedFigure>()): { bundle: DocumentPackage; graph: GraphState; downgradedNestedCount: number } {
   const data = row(value, '图文档文件');
-  requireValue(data.format === 'qixue-document' && data.version === 1, '只支持图文档文件；旧版整库或画布备份不能导入', 'INVALID_DOCUMENT_PACKAGE');
-  requireValue(Object.keys(data).every(key => ['format', 'version', 'exportedAt', 'rootDocumentId', 'layoutVersion', 'documents', 'nodes', 'edges'].includes(key)), '文件包含图文档之外的数据');
+  requireValue(data.format === 'qixue-document', '只支持图文档文件；旧版整库或画布备份不能导入', 'INVALID_DOCUMENT_PACKAGE');
+  if (typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version > CURRENT_DOCUMENT_PACKAGE_VERSION) {
+    throw new DomainError(
+      `图文档文件格式版本（v${data.version}）高于当前应用支持的版本（v${CURRENT_DOCUMENT_PACKAGE_VERSION}），请升级图记后再导入`,
+      'UNSUPPORTED_DOCUMENT_PACKAGE_VERSION',
+    );
+  }
+  requireValue(data.version === 1 || data.version === CURRENT_DOCUMENT_PACKAGE_VERSION, '只支持图文档文件；旧版整库或画布备份不能导入', 'INVALID_DOCUMENT_PACKAGE');
+  requireValue(Object.keys(data).every(key => ['format', 'version', 'exportedAt', 'rootDocumentId', 'layoutVersion', 'documents', 'nodes', 'edges', ...(data.version === 2 ? ['figureSources'] : [])].includes(key)), '文件包含图文档之外的数据');
   requireValue(Buffer.byteLength(JSON.stringify(value)) <= MAX_DOCUMENT_PACKAGE_BYTES, '图文档文件不能超过 120 MiB');
-  requireValue(data.layoutVersion === REGION_LAYOUT_VERSION, '图文档布局版本不受支持');
+  requireValue(typeof data.layoutVersion === 'number' && Number.isSafeInteger(data.layoutVersion) && data.layoutVersion >= 1, '图文档布局版本无效', 'INVALID_DOCUMENT_PACKAGE');
+  if (data.layoutVersion > REGION_LAYOUT_VERSION) {
+    throw new DomainError(
+      `图文档布局版本（v${data.layoutVersion}）高于当前应用支持的版本（v${REGION_LAYOUT_VERSION}），请升级图记后再导入`,
+      'UNSUPPORTED_LAYOUT_VERSION',
+    );
+  }
+  const sourceLayoutVersion = data.layoutVersion;
   requireValue(Array.isArray(data.documents) && Array.isArray(data.nodes) && Array.isArray(data.edges), '图文档对象列表无效');
-  const bundle: DocumentPackage = { format: 'qixue-document', version: 1, exportedAt: string(data.exportedAt, '导出时间'), rootDocumentId: identity(data.rootDocumentId),
-    layoutVersion: REGION_LAYOUT_VERSION, documents: data.documents.map(document), nodes: data.nodes.map(node), edges: data.edges.map(edge) };
+  const sources = data.version === 2 ? row(data.figureSources,'图源清单') : {};
+  const bundle: DocumentPackage = { format: 'qixue-document', version: data.version, exportedAt: string(data.exportedAt, '导出时间'), rootDocumentId: identity(data.rootDocumentId),
+    layoutVersion: sourceLayoutVersion, documents: data.documents.map(document), nodes: data.nodes.map(n => node(n,sources,assets)), edges: data.edges.map(edge) };
+  requireValue(Object.keys(sources).length === assets.size,'存在未关联的图源');
+  if (data.version === 2) bundle.figureSources = Object.fromEntries([...assets].map(([key,a])=>[key,a.source]));
   const allIds = [...bundle.documents.map(d => d.documentId), ...bundle.nodes.map(n => n.nodeId), ...bundle.edges.map(e => e.edgeId)];
   requireValue(new Set(allIds).size === allIds.length, '文件包含重复的对象 ID');
-  const graph: GraphState = { layoutVersion: bundle.layoutVersion, documents: Object.fromEntries(bundle.documents.map(d => [d.documentId, d])),
+  let graph: GraphState = { layoutVersion: sourceLayoutVersion, documents: Object.fromEntries(bundle.documents.map(d => [d.documentId, d])),
     nodes: Object.fromEntries(bundle.nodes.map(n => [n.nodeId, n])), edges: bundle.edges, canvases: [] };
   requireValue(graph.documents[bundle.rootDocumentId]?.kind === 'document', '导入根对象必须是图文档');
   // A file is one complete subtree. Reject hidden extra roots, dangling members and cycles.
@@ -109,11 +138,17 @@ function packageGraph(value: unknown): { bundle: DocumentPackage; graph: GraphSt
     p.overlapAllowances = p.overlapAllowances.filter(a => a.parentId === doc.documentId && [...doc.childNodeIds, ...doc.childDocumentIds].includes(a.otherId));
   const nested = bundle.documents.filter(doc => doc.documentId !== bundle.rootDocumentId && doc.kind === 'document');
   for (const doc of nested) doc.kind = 'subgraph';
-  validateStructure(graph); validateRegionLayout(graph);
+  validateStructure(graph);
+  if (sourceLayoutVersion < REGION_LAYOUT_VERSION) {
+    graph = normalizeRegionLayout(graph);
+    bundle.layoutVersion = REGION_LAYOUT_VERSION;
+    bundle.documents = bundle.documents.map(doc => graph.documents[doc.documentId]);
+  }
+  validateRegionLayout(graph);
   return { bundle, graph, downgradedNestedCount: nested.length };
 }
 
-export function exportDocumentPackage(graph: GraphState, rootDocumentId: string): DocumentPackage {
+export function exportDocumentPackage(graph: GraphState, rootDocumentId: string, read?: (f:NodeFigure)=>string): DocumentPackage {
   requireValue(Object.hasOwn(graph.documents, rootDocumentId) && graph.documents[rootDocumentId].kind === 'document', '请选择要导出的图文档');
   const documents: GraphRecord[] = [], nodes = new Map<string, GraphNodeRecord>(), members = new Set<string>(), pending = [rootDocumentId];
   while (pending.length) {
@@ -125,11 +160,21 @@ export function exportDocumentPackage(graph: GraphState, rootDocumentId: string)
   const bundle: DocumentPackage = { format: 'qixue-document', version: 1, exportedAt: new Date().toISOString(), rootDocumentId,
     layoutVersion: graph.layoutVersion ?? REGION_LAYOUT_VERSION, documents, nodes: [...nodes.values()],
     edges: graph.edges.filter(e => !e.removed && members.has(e.sourceNodeId) && members.has(e.targetNodeId)).map(e => structuredClone(e)) };
+  for (const n of nodes.values()) if (n.figure) {
+    requireValue(read,'导出时需要一并读取图源');
+    bundle.version = 2;
+    (bundle.figureSources ??= {})[n.figure.key] ??= read(n.figure);
+  }
   return packageGraph(bundle).bundle;
 }
 
-export function importDocumentPackage(current: GraphState, value: unknown) {
-  const { bundle, graph, downgradedNestedCount } = packageGraph(value);
+export function importDocumentPackage(current: GraphState, value: unknown, store?: (asset:PreparedFigure)=>void) {
+  const assets = new Map<string,PreparedFigure>();
+  const { bundle, graph, downgradedNestedCount } = packageGraph(value,assets);
+  if (assets.size) {
+    requireValue(store,'导入时需要一并保存图源');
+    assets.forEach(asset => store(asset));
+  }
   // Exclude source IDs too, so importing into an empty library still creates a copy.
   const sourceIds = new Set(graphIdentities(graph)), allocate = graphIdAllocator(current);
   const renamed = Object.fromEntries([...sourceIds].map(id => {

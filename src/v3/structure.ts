@@ -7,7 +7,8 @@ import { copyAsSubgraph } from './snapshots';
 import type { CanvasRecord, GraphRecord, GraphState, Placement, Point } from './types';
 import { RECORD_HEADER_HEIGHT, RECORD_PADDING } from './types';
 import { getCanvasPaths, type GraphPath } from './paths';
-import { reconcileCanvasReferences } from './canvasProjection';
+import { documentProjection, reconcileCanvasReferences } from './canvasProjection';
+import { getCanvasMembership, isDocumentOwnedEntity, owningDocumentId } from './hierarchyIndex';
 import { designData, modeOf, remapDesign } from './design';
 import type { DesignNodeData } from './types';
 
@@ -18,14 +19,24 @@ export type StructureCommand =
   | { type: 'deleteNode'; id: string }
   | { type: 'deleteEdge'; id: string }
   | { type: 'deleteSubgraph'; id: string; mode: 'cascade' | 'promote' }
-  | { type: 'deleteDocument'; id: string; mode: 'detach' | 'promote' }
+  | { type: 'deleteDocument'; id: string; mode: 'detach' }
+  | { type: 'destroyDocument'; id: string; mode: 'keepSubgraphs' | 'purge' }
   | { type: 'replaceDocument'; id: string }
   | { type: 'registerDocument'; id: string }
   | { type: 'importDocument'; id: string; mode: 'reference' | 'snapshot'; point?: Point }
   | { type: 'convertDocumentToLocalSubgraph'; id: string }
   | { type: 'duplicate'; id: string; parentId: string; name?: string }
   | { type: 'cleanupEdges' };
-export interface StructureResult { state: GraphState; id?: string; cleanedEdges: number; identityMap?: Record<string, string>; identityMapsByCanvas?: Record<string, Record<string, string>>; detachedCopy?: boolean }
+export interface StructureResult {
+  state: GraphState;
+  id?: string;
+  cleanedEdges: number;
+  identityMap?: Record<string, string>;
+  identityMapsByCanvas?: Record<string, Record<string, string>>;
+  affectedFormalCanvasIds?: string[];
+  detachedCopy?: boolean;
+  cleared?: boolean;
+}
 export type PathOption = GraphPath;
 
 export function getStructurePaths(state: GraphState, canvas: CanvasRecord): PathOption[] {
@@ -85,17 +96,22 @@ export function ownershipNotice(state: GraphState, canvas: CanvasRecord, ids: st
 }
 
 export function applyStructureCommand(state: GraphState, canvasId: string, command: StructureCommand, protectedIds?: ReadonlySet<string>): StructureResult {
+  if (command.type === 'destroyDocument') return destroyDocument(state, command.id, command.mode);
   const source = state.canvases.find((item) => item.canvasId === canvasId); if (!source) throw new Error('画布不存在');
   if (command.type === 'importDocument' && state.documents[command.id] && modeOf(source) !== modeOf(state.documents[command.id])) throw new Error('探索与设计图文档不能互相引入');
   if (command.type === 'deleteEdge') return { state: deleteEdge(state, command.id), cleanedEdges: 0 };
   if (command.type === 'importDocument' && command.mode === 'reference') {
     return { state: commitStructure(prepareDocumentAddition(state, canvasId, command.id, command.point), state), id: command.id, cleanedEdges: 0 };
   }
-  if (command.type === 'deleteDocument' && command.mode === 'detach') {
+  if (command.type === 'deleteDocument') {
     if (state.documents[command.id]?.kind !== 'document') throw new Error('图文档不存在');
     return { state: removeDocument(state, canvasId, command.id), cleanedEdges: 0 };
   }
   if (command.type === 'replaceDocument') return replaceDocumentWithDirectory(state, source, command.id);
+  if (command.type === 'convertDocumentToLocalSubgraph') {
+    const { state: converted, id } = replaceDocumentWithDirectory(state, source, command.id);
+    return { state: converted, id, detachedCopy: true, cleanedEdges: 0 };
+  }
   const natural = buildRenderModel(state, source, { zoom: 1, ignoreCollapse: true, skipEdges: true });
   const world = new Map(natural.blocks.map((block) => [block.id, block.anchor]));
   const next: GraphState = JSON.parse(JSON.stringify(state));
@@ -223,17 +239,7 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
     for (const item of next.canvases) { delete item.directories[id]; delete item.placements[id]; delete item.collapsed[id]; }
   };
   let createdId: string | undefined;
-  let identityMapsByCanvas: StructureResult['identityMapsByCanvas'];
-  if (command.type === 'convertDocumentToLocalSubgraph') {
-    if (state.documents[command.id]?.kind !== 'document' || !parents.has(command.id)) throw new Error('图文档不在当前画布');
-    if (isSubtreeSharedOutsideCanvas(state, canvasId, command.id)) {
-      const copy = replaceDocumentWithDirectory(state, source, command.id);
-      return { state: copy.state, id: copy.id, detachedCopy: true, cleanedEdges: 0 };
-    }
-    next.documents[command.id].kind = 'subgraph';
-    convert(command.id, true);
-    createdId = command.id;
-  } else if (command.type === 'duplicate') {
+  if (command.type === 'duplicate') {
     checkParent(command.parentId);
     if (!parents.has(command.id)) throw new Error('复制对象不在当前画布');
     const target = next.documents[command.parentId] ? undefined : canvas;
@@ -317,19 +323,6 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
       }
       remove(command.id, false);
     } else remove(command.id, true);
-  } else if (command.type === 'deleteDocument') {
-    if (!pathRows.some((row) => row.id === command.id && row.kind === 'document')) throw new Error('图文档不在当前画布');
-    identityMapsByCanvas = dissolveDocument(next, state, source, command.id);
-    const parentId = parents.get(command.id)!;
-    const directory = canvasDirectory(canvas, parentId);
-    const children = [...getChildren(command.id)];
-    const base = canvas.placements[command.id] ?? { x: 0, y: 0 };
-    directory.childIds = directory.childIds.flatMap(id => id === command.id ? children : [id]);
-    for (const child of children) {
-      canvas.placements[child] = promotedPlacement(base, next.documents[command.id].placements[child]);
-      convert(child, true);
-    }
-    remove(command.id, false);
   }
   canvas.updatedAt = now;
   // Keep independent legacy node references visible once on each canvas.
@@ -348,99 +341,232 @@ export function applyStructureCommand(state: GraphState, canvasId: string, comma
   const frame = placed ? { canvasId, ancestors: new Set(pathRows.find(row => row.id === command.parentId)?.segments.map(segment => segment.id)) }
     : undefined;
   const committed = commitStructure(cleaned, state, placed ? protectedIds : undefined, frame);
-  if(identityMapsByCanvas)for(const mapping of Object.values(identityMapsByCanvas)){
-    // Reconciliation creates membership edges after node IDs have been copied.
-    const membership=new Map(committed.edges.filter(e=>e.membershipFor).map(e=>[JSON.stringify([e.sourceNodeId,e.targetNodeId]),e.edgeId]));
-    for(const edge of state.edges)if(edge.membershipFor&&(mapping[edge.sourceNodeId]||mapping[edge.targetNodeId])){
-      const fresh=membership.get(JSON.stringify([mapping[edge.sourceNodeId]??edge.sourceNodeId,mapping[edge.targetNodeId]??edge.targetNodeId]));
-      if(fresh)mapping[edge.edgeId]=fresh;
-    }
-  }
-  return { state: committed, id: createdId, identityMapsByCanvas, cleanedEdges: next.edges.length - cleaned.edges.length };
+  return { state: committed, id: createdId, cleanedEdges: next.edges.length - cleaned.edges.length };
 }
 
 /** Detach only this canvas's projection and replace it with an independent local branch. */
 function replaceDocumentWithDirectory(state: GraphState, source: CanvasRecord, documentId: string): StructureResult {
-  const rows = getStructurePaths(state, source), row = rows.find(row => row.id === documentId);
-  if (row?.kind !== 'document' || state.documents[documentId]?.kind !== 'document') throw new Error('图文档不在当前画布');
+  const scope = documentCopyScope(state, source);
+  const parentId = scope.membership.parents.get(documentId);
+  if (!parentId || state.documents[documentId]?.kind !== 'document') throw new Error('图文档不在当前画布');
   const next = structuredClone(state), canvas = next.canvases.find(c => c.canvasId === source.canvasId)!;
   const mapping = new Map<string, string>();
-  const fresh = copyAsSubgraph(next, canvas, documentId, canvas, mapping);
-  const localParent = row.parentId && canvasDirectory(canvas, row.parentId);
-  if (!localParent) throw new Error('图文档挂载目录无效');
-  localParent.childIds = localParent.childIds.map(id => id === documentId ? fresh : id);
-  canvas.placements[fresh] = { ...(source.placements[documentId] ?? { x: 0, y: 0, source: 'auto' as const }) };
-  for (const [oldId, newId] of mapping) {
-    if (source.collapsed[oldId]) canvas.collapsed[newId] = true;
-  }
-  delete canvas.placements[documentId]; delete canvas.collapsed[documentId];
+  const fresh = replaceDocumentEntry(next, source, canvas, parentId, documentId, mapping);
+  transferDocumentRelationships(state, next, scope, mapping);
   canvas.updatedAt = new Date().toISOString();
-  return { state: commitStructure(next, state), id: fresh, identityMap: Object.fromEntries(mapping), cleanedEdges: 0 };
+  const committed = commitStructure(next, state);
+  mapMembershipEdges(state, committed, [mapping]);
+  return { state: committed, id: fresh, identityMap: Object.fromEntries(mapping), detachedCopy: true, cleanedEdges: 0 };
 }
 
-
-function promotedPlacement(base: Point, p: Placement = { x: 0, y: 0, source: 'auto' }): Placement {
-  const dx = base.x + RECORD_PADDING, dy = base.y + RECORD_HEADER_HEIGHT + RECORD_PADDING;
-  return { ...p, x: dx + p.x, y: dy + p.y, overlapAllowances: undefined,
-    ...(p.manualAnchor ? { manualAnchor: { x: dx + p.manualAnchor.x, y: dy + p.manualAnchor.y } } : {}) };
+function documentCopyScope(state: GraphState, canvas: CanvasRecord) {
+  const membership = getCanvasMembership(state, canvas);
+  const references = new Set(canvas.nodeReferenceIds);
+  const isPrivateLocalNode = (id: string) => Boolean(state.nodes[id]) && membership.members.has(id)
+    && !isDocumentOwnedEntity(state, id) && !references.has(id) && !isSubtreeSharedOutsideCanvas(state, canvas.canvasId, id);
+  return {
+    membership,
+    isPrivateLocalNode,
+    keepsExternal: (id: string) => membership.members.has(id) || isDocumentOwnedEntity(state, id),
+  };
 }
 
-/** Copy each other projection before its canonical owner is dissolved, including old partial mounts. */
-function dissolveDocument(next: GraphState, before: GraphState, source: CanvasRecord, documentId: string) {
-  const subtree = subtreeIds(before, source, documentId);
-  const visible = new Set(getCanvasPaths(before, source).map(row => row.id));
-  const maps: Record<string, Record<string, string>> = {};
-  const reconnected = new Set<string>();
-  for (const oldCanvas of before.canvases) {
-    if (oldCanvas.canvasId === source.canvasId) continue;
-    const entries = canvasDirectoryEntries(oldCanvas).flatMap(([parentId, dir]) =>
-      dir.childIds.filter(id => subtree.has(id)).map(id => ({ parentId, id })));
-    if (!entries.length) continue;
-    const canvas = next.canvases.find(c => c.canvasId === oldCanvas.canvasId)!;
-    const members = new Set(getCanvasPaths(before, oldCanvas).map(row => row.id));
-    const mapping = new Map<string, string>();
-    for (const { parentId, id } of entries) {
-      const copied = new Map<string, string>();
-      const fresh = copyAsSubgraph(next, oldCanvas, id, canvas, copied);
-      for (const pair of copied) mapping.set(...pair);
-      const parent = canvasDirectory(canvas, parentId);
-      const p = oldCanvas.placements[id] ?? { x: 0, y: 0, source: 'auto' as const };
-      const children = id === documentId ? canvas.directories[fresh].childIds : [fresh];
-      parent.childIds = parent.childIds.flatMap(child => child === id ? children : [child]);
-      delete canvas.placements[id];
-      if (id === documentId) {
-        for (const child of children) canvas.placements[child] = promotedPlacement(p, canvas.placements[child]);
-        delete canvas.directories[fresh]; mapping.delete(id);
-      } else canvas.placements[fresh] = { ...p };
-    }
-    const remap = Object.fromEntries(mapping);
-    for (const [old, fresh] of mapping) {
-      if (oldCanvas.collapsed[old]) canvas.collapsed[fresh] = true;
-      const original = before.nodes[old];
-      if (original?.design) next.nodes[fresh].design = remapDesign(original.design, remap, true);
-    }
-    // External references on privately owned nodes follow this canvas's copies.
-    for (const dir of canvasDirectories(oldCanvas)) for (const id of dir.childIds) {
-      if (!mapping.has(id) && !oldCanvas.nodeReferenceIds?.includes(id) && next.nodes[id]?.design
-        && !isSubtreeSharedOutsideCanvas(before, oldCanvas.canvasId, id))
-        next.nodes[id].design = remapDesign(next.nodes[id].design, remap, true);
-    }
-    const allocate = graphIdAllocator(next);
-    for (const old of before.edges) {
-      if (old.removed || old.membershipFor || mapping.has(old.edgeId)) continue;
-      const a = mapping.get(old.sourceNodeId), b = mapping.get(old.targetNodeId);
-      if ((!a && !b) || !members.has(old.sourceNodeId) || !members.has(old.targetNodeId)) continue;
-      const keepOriginal = visible.has(old.sourceNodeId) && visible.has(old.targetNodeId);
-      const clone = (a && b) || keepOriginal || reconnected.has(old.edgeId);
-      const edgeId = clone ? allocate() : old.edgeId;
-      const edge = { ...old, edgeId, sourceNodeId: a ?? old.sourceNodeId, targetNodeId: b ?? old.targetNodeId };
-      if (clone) next.edges.push(edge);
-      else { next.edges[next.edges.findIndex(e => e.edgeId === old.edgeId)] = edge; reconnected.add(old.edgeId); }
-      mapping.set(old.edgeId, edgeId);
-    }
-    canvas.nodeReferenceIds = canvas.nodeReferenceIds?.filter(id => !mapping.has(id));
-    canvas.updatedAt = new Date().toISOString();
-    maps[canvas.canvasId] = Object.fromEntries(mapping);
+function replaceDocumentEntry(next: GraphState, before: CanvasRecord, canvas: CanvasRecord, parentId: string,
+  id: string, mapping: Map<string, string>): string {
+  const copied = new Map<string, string>();
+  const fresh = copyAsSubgraph(next, before, id, canvas, copied);
+  const parent = canvasDirectory(canvas, parentId);
+  if (!parent) throw new Error('图文档挂载目录无效');
+  parent.childIds = parent.childIds.map(child => child === id ? fresh : child);
+  canvas.placements[fresh] = { ...(before.placements[id] ?? { x: 0, y: 0, source: 'auto' }) };
+  delete canvas.placements[id];
+  for (const [old, copy] of copied) {
+    mapping.set(old, copy);
+    if (before.collapsed[old]) canvas.collapsed[copy] = true;
+    delete canvas.collapsed[old];
   }
-  return maps;
+  return fresh;
+}
+
+/** Use the original node fields to rebuild both directions of design references after all copies exist. */
+function transferDocumentRelationships(before: GraphState, next: GraphState, scope: ReturnType<typeof documentCopyScope>,
+  mapping: Map<string, string>, removedIds: ReadonlySet<string> = new Set(), reconnected = new Set<string>()) {
+  const remapped: Record<string, string> = Object.assign(Object.create(null), Object.fromEntries(mapping));
+  const keep = (id: string) => mapping.has(id) || (!removedIds.has(id) && scope.keepsExternal(id));
+  for (const [oldId, copy] of mapping) {
+    const design = before.nodes[oldId]?.design;
+    if (!design) continue;
+    const refs = (ids: string[]) => [...new Set(ids.filter(keep).map(id => mapping.get(id) ?? id))];
+    next.nodes[copy].design = {
+      ...design,
+      ...(design.memberIds && { memberIds: refs(design.memberIds) }),
+      ...(design.subjectIds && { subjectIds: refs(design.subjectIds) }),
+    };
+  }
+  for (const id of scope.membership.members) {
+    const node = next.nodes[id], design = node?.design;
+    if (!design || ![...design.memberIds ?? [], ...design.subjectIds ?? []].some(ref => mapping.has(ref))
+      || mapping.has(id) || !scope.isPrivateLocalNode(id)) continue;
+    next.nodes[id] = { ...node, design: remapDesign(design, remapped, true) };
+  }
+  const edgePositions = new Map(next.edges.map((edge, i) => [edge.edgeId, i]));
+  const allocate = graphIdAllocator(next);
+  for (const old of before.edges) {
+    if (old.removed || old.membershipFor || mapping.has(old.edgeId)) continue;
+    const a = mapping.get(old.sourceNodeId), b = mapping.get(old.targetNodeId);
+    if (!a && !b) continue;
+    const outside = a ? old.targetNodeId : old.sourceNodeId;
+    if (!(a && b) && !keep(outside)) continue;
+    const reconnect = !(a && b) && scope.isPrivateLocalNode(outside) && !reconnected.has(old.edgeId);
+    const edgeId = reconnect ? old.edgeId : allocate();
+    const edge = { ...old, edgeId, sourceNodeId: a ?? old.sourceNodeId, targetNodeId: b ?? old.targetNodeId };
+    if (reconnect) {
+      next.edges[edgePositions.get(old.edgeId)!] = edge;
+      reconnected.add(old.edgeId);
+    } else next.edges.push(edge);
+    mapping.set(old.edgeId, edgeId);
+  }
+}
+
+function mapMembershipEdges(before: GraphState, after: GraphState, mappings: Iterable<Map<string, string>>) {
+  const key = (source: string, target: string) => JSON.stringify([source, target]);
+  const edges = new Map(after.edges.filter(e => e.membershipFor).map(e => [key(e.sourceNodeId, e.targetNodeId), e.edgeId]));
+  for (const mapping of mappings) for (const edge of before.edges) {
+    if (!edge.membershipFor || edge.removed) continue;
+    const from = mapping.get(edge.sourceNodeId), to = mapping.get(edge.targetNodeId);
+    if (!from && !to) continue;
+    const fresh = edges.get(key(from ?? edge.sourceNodeId, to ?? edge.targetNodeId));
+    if (fresh) mapping.set(edge.edgeId, fresh);
+  }
+}
+
+export function analyzeDocumentDeleteImpact(state: GraphState, documentId: string) {
+  if (state.documents[documentId]?.kind !== 'document') throw new Error('图文档不存在');
+  const { records, nodes } = documentProjection(state, documentId);
+  const subtreeSet = new Set([...records, ...nodes]);
+  const directFormalCanvases: CanvasRecord[] = [], previewDraftCanvases: CanvasRecord[] = [];
+  const coveringScopes: ReturnType<typeof documentCopyScope>[] = [];
+  const covered = new Set<string>();
+  const external = new Set<string>();
+  let affectedCrossEdgeCount = 0, affectedMembershipEdgeCount = 0;
+  let affectedInboundDesignRefCount = 0, affectedOutboundDesignRefCount = 0;
+  let droppedEdgeCountOnKeepSubgraphs = 0;
+  for (const canvas of state.canvases) {
+    const scope = documentCopyScope(state, canvas);
+    const mounted = [...subtreeSet].filter(id => scope.membership.members.has(id));
+    if (!mounted.length) continue;
+    if (canvas.isDraft) previewDraftCanvases.push(canvas);
+    else {
+      directFormalCanvases.push(canvas);
+      coveringScopes.push(scope);
+      mounted.forEach(id => covered.add(id));
+    }
+  }
+  for (const edge of state.edges) {
+    if (edge.removed) continue;
+    const a = subtreeSet.has(edge.sourceNodeId), b = subtreeSet.has(edge.targetNodeId);
+    if (!a && !b) continue;
+    const inside = a ? edge.sourceNodeId : edge.targetNodeId, other = a ? edge.targetNodeId : edge.sourceNodeId;
+    if (a !== b) {
+      external.add(other);
+      if (edge.membershipFor) affectedMembershipEdgeCount++;
+      else affectedCrossEdgeCount++;
+    }
+    if (edge.membershipFor) continue;
+    const kept = coveringScopes.some(scope => scope.membership.members.has(inside)
+      && (subtreeSet.has(other) ? scope.membership.members.has(other) : scope.keepsExternal(other)));
+    if (!kept) droppedEdgeCountOnKeepSubgraphs++;
+  }
+  for (const node of Object.values(state.nodes)) {
+    const internal = nodes.has(node.nodeId);
+    for (const ref of [...node.design?.memberIds ?? [], ...node.design?.subjectIds ?? []]) {
+      if (internal === nodes.has(ref)) continue;
+      external.add(internal ? ref : node.nodeId);
+      if (internal) affectedOutboundDesignRefCount++;
+      else affectedInboundDesignRefCount++;
+    }
+  }
+  const indirectDocumentIds = new Set<string>();
+  for (const id of external) {
+    const owner = owningDocumentId(state, id);
+    if (owner && owner !== documentId) indirectDocumentIds.add(owner);
+  }
+  const indirectDocuments = [...indirectDocumentIds].map(id => state.documents[id]);
+  const direct = new Set(directFormalCanvases);
+  const indirectFormalCanvases = state.canvases.filter(canvas => {
+    if (canvas.isDraft || direct.has(canvas)) return false;
+    const { members } = getCanvasMembership(state, canvas);
+    return [...external].some(id => members.has(id));
+  });
+  const affectedDesignRefCount = affectedInboundDesignRefCount + affectedOutboundDesignRefCount;
+  return {
+    directFormalCanvases, previewDraftCanvases, indirectDocuments, indirectFormalCanvases,
+    uncoveredOwnedNodeCount: [...nodes].filter(id => !covered.has(id)).length,
+    uncoveredOwnedSubgraphCount: [...records].filter(id => id !== documentId && !covered.has(id)).length,
+    droppedEdgeCountOnKeepSubgraphs, affectedCrossEdgeCount, affectedMembershipEdgeCount,
+    affectedInboundDesignRefCount, affectedOutboundDesignRefCount, affectedDesignRefCount,
+    hasAnyExternalImpact: Boolean(directFormalCanvases.length || indirectDocuments.length || indirectFormalCanvases.length
+      || affectedCrossEdgeCount || affectedMembershipEdgeCount || affectedDesignRefCount),
+  };
+}
+
+function destroyDocument(before: GraphState, documentId: string, mode: 'keepSubgraphs' | 'purge'): StructureResult {
+  const impact = analyzeDocumentDeleteImpact(before, documentId);
+  const { records, nodes } = documentProjection(before, documentId);
+  const subtree = new Set([...records, ...nodes]);
+  const direct = new Set(impact.directFormalCanvases);
+  const next = structuredClone(before);
+  const mappings = new Map<string, Map<string, string>>();
+  const reconnected = new Set<string>();
+  const now = new Date().toISOString();
+  for (const [i, oldCanvas] of before.canvases.entries()) {
+    const canvas = next.canvases[i];
+    if (mode === 'keepSubgraphs' && direct.has(oldCanvas)) {
+      const mapping = new Map<string, string>();
+      for (const [parent, dir] of canvasDirectoryEntries(oldCanvas)) for (const id of dir.childIds) {
+        if (subtree.has(id)) replaceDocumentEntry(next, oldCanvas, canvas, parent, id, mapping);
+      }
+      transferDocumentRelationships(before, next, documentCopyScope(before, oldCanvas), mapping, subtree, reconnected);
+      mappings.set(canvas.canvasId, mapping);
+      canvas.updatedAt = now;
+    }
+    const remove = (ids: string[]) => ids.filter(id => !subtree.has(id));
+    for (const dir of canvasDirectories(canvas)) {
+      const retained = remove(dir.childIds);
+      if (retained.length !== dir.childIds.length) { dir.childIds = retained; canvas.updatedAt = now; }
+    }
+    for (const table of [canvas.directories, canvas.placements, canvas.collapsed]) for (const id of Object.keys(table)) {
+      if (subtree.has(id)) { delete table[id]; canvas.updatedAt = now; }
+    }
+    if (canvas.nodeReferenceIds) {
+      const retained = remove(canvas.nodeReferenceIds);
+      if (retained.length !== canvas.nodeReferenceIds.length) { canvas.nodeReferenceIds = retained; canvas.updatedAt = now; }
+    }
+  }
+
+  records.forEach(id => { delete next.documents[id]; });
+  nodes.forEach(id => { delete next.nodes[id]; });
+  const touchedDocuments = new Set<string>();
+  for (const node of Object.values(next.nodes)) {
+    const design = node.design;
+    if (!design || ![...design.memberIds ?? [], ...design.subjectIds ?? []].some(ref => nodes.has(ref))) continue;
+    node.design = {
+      ...design,
+      ...(design.memberIds && { memberIds: design.memberIds.filter(id => !nodes.has(id)) }),
+      ...(design.subjectIds && { subjectIds: design.subjectIds.filter(id => !nodes.has(id)) }),
+    };
+    const owner = owningDocumentId(before, node.nodeId);
+    if (owner) touchedDocuments.add(owner);
+  }
+  for (const id of touchedDocuments) { next.documents[id].rev++; next.documents[id].metadata.updatedAt = now; }
+  next.canvases = next.canvases.map(canvas => reconcileCanvasReferences(next, canvas));
+  const cleaned = pruneInvalidEdges(next);
+  const committed = commitStructure(cleaned, before);
+  mapMembershipEdges(before, committed, mappings.values());
+  return {
+    state: committed,
+    cleanedEdges: next.edges.length - cleaned.edges.length,
+    identityMapsByCanvas: Object.fromEntries([...mappings].map(([id, mapping]) => [id, Object.fromEntries(mapping)])),
+    affectedFormalCanvasIds: [...impact.directFormalCanvases, ...impact.indirectFormalCanvases].map(canvas => canvas.canvasId),
+  };
 }

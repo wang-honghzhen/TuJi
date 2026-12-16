@@ -1,18 +1,44 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAiStore } from '../client';
 import type { OrderedTaskSelection } from '../domain';
 import { AiChatPage } from './AiChatPage';
 import { AiError, AiModal } from './common';
 import { historyTurns } from '../history';
+import type { InheritanceOutcome } from '../server/sessions';
+
+export function referenceHistoryStatus(preview: InheritanceOutcome): string {
+  return preview.referenceOnly
+    ? `参考历史模式（工具已回执 ${preview.receiptedCallCount} 项，占用约 ${preview.referenceHistoryTokens} / ${preview.referenceHistoryCapTokens} tokens）。`
+    : '';
+}
 
 /** The flat selection is also the inheritance/eviction order, including interleaved sources. */
 export function AiHistoryPicker({ canvasId, initial = [], initialSourceId, singleSource = false, allowAdd = true, maxRounds,
-  onApply, onClose, busy = false, error }: { canvasId: string; initial?: OrderedTaskSelection[]; initialSourceId?: string; singleSource?: boolean;
+  onApply, onClose, busy = false, error, temporaryPreview }: { canvasId: string; initial?: OrderedTaskSelection[]; initialSourceId?: string; singleSource?: boolean;
   allowAdd?: boolean; maxRounds?: number; busy?: boolean; error?: string;
+  temporaryPreview?: { sessionId: string; revision: number };
   onApply: (selections: OrderedTaskSelection[]) => void; onClose: () => void }) {
   const snapshot = useAiStore(s => s.snapshot);
+  const command = useAiStore(s => s.command);
   const [draft, setDraft] = useState<OrderedTaskSelection[]>(initial);
   const [source, setSource] = useState(initialSourceId ?? initial[0]?.sessionId);
+  const [preview, setPreview] = useState<InheritanceOutcome>();
+  const [previewError, setPreviewError] = useState('');
+  const previewSessionId = temporaryPreview?.sessionId, previewRevision = temporaryPreview?.revision;
+  useEffect(() => {
+    setPreview(undefined); setPreviewError('');
+    if (!previewSessionId || !initialSourceId || !draft.length) return;
+    let current = true;
+    void command<InheritanceOutcome>('inheritance.preview', { temporaryConfiguration: {
+      sessionId: previewSessionId, expectedRevision: previewRevision, mode: 'custom',
+      sourceSessionId: initialSourceId, currentSessionId: initialSourceId, orderedTasks: draft,
+    } }, { reportError: false }).then(result => {
+      if (current) setPreview(result);
+    }).catch(cause => {
+      if (current) setPreviewError(cause instanceof Error ? cause.message : '无法预览继承内容。');
+    });
+    return () => { current = false; };
+  }, [command, previewSessionId, previewRevision, initialSourceId, draft]);
   const sessions = snapshot?.sessions.filter(s => s.canvasId === canvasId && s.mode !== 'temporary' && s.lifecycle !== 'deleted'
     && (!singleSource || s.id === initialSourceId)) ?? [];
   const select = (taskIds: string[]) => setDraft(old => {
@@ -39,10 +65,14 @@ export function AiHistoryPicker({ canvasId, initial = [], initialSourceId, singl
     {!!draft.length && <ol className="ai-column" data-ai-inheritance-order>{draft.map((item,index)=>{
       const turn=snapshot&&historyTurns(snapshot,item.sessionId).find(t=>t.taskId===item.taskId);
       const title=turn?.messages.find(m=>m.id===turn.rootMessageId)?.text??'任务';
-      return <li className="ai-row ai-spread" key={item.taskId}><span>{index+1}. {sessions.find(s=>s.id===item.sessionId)?.title} · {title.slice(0,60)}</span>
+      return <li className="ai-row ai-spread" key={item.taskId}><span>{index+1}. {sessions.find(s=>s.id===item.sessionId)?.title} · {title.slice(0,60)}
+        {preview && ` · ${preview.residentTaskIds.includes(item.taskId) ? '进入上下文' : '仅保留档案'}`}
+        {preview?.reusedSummaryTaskIds.includes(item.taskId) && ' · 复用摘要'}</span>
         <span className="ai-row"><button className="ai-button" aria-label={`上移第${index+1}个任务`} disabled={index===0} onClick={()=>move(index,-1)}>上移</button>
           <button className="ai-button" aria-label={`下移第${index+1}个任务`} disabled={index===draft.length-1} onClick={()=>move(index,1)}>下移</button>
           <button className="ai-button" onClick={()=>setDraft(old=>old.filter(t=>t.taskId!==item.taskId))}>移除</button></span></li>;
     })}</ol>}
+    {temporaryPreview && draft.length > 0 && <p role="status" className="ai-muted">{preview
+      ? referenceHistoryStatus(preview) : previewError || '正在预览参考历史…'}</p>}
   </AiModal>;
 }

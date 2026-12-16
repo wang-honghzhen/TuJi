@@ -9,7 +9,7 @@ const RESPONSE_TIMEOUT_MS = 15000, SAVE_TIMEOUT_MS = 125000;
 const clamp = (n, low, high) => Math.max(low, Math.min(n, high));
 
 /** One owner for window visibility and editing. Renderers never open native windows. */
-export function createCompanion({ main, origin, preload, icon, directory, secure, quit, onPrepareProgress }) {
+export function createCompanion({ main, origin, preload, icon, directory, secure, quit, revealMain, onPrepareProgress }) {
   const settingsPath = path.join(directory, 'desktop-profile', 'companion.json');
   let saved = {};
   try { const value = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); if (value && typeof value === 'object' && !Array.isArray(value)) saved = value; } catch { /* First run or disposable UI cache. */ }
@@ -176,7 +176,7 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
   async function createPanel() {
     const window = await makeWindow('panel', { width: state.width, height: 760, minWidth: 360, minHeight: 360,
       transparent: true, backgroundColor: '#00000000', hasShadow: false, alwaysOnTop: true, maximizable: false });
-    if (quitting) { window.destroy(); return; }
+    if (quitting) { if (!window.isDestroyed()) window.destroy(); return; }
     panel = window;
     attachWindowDrag(panel, origin, () => state.detached && state.host === 'panel' && !transition);
     panel.on('resize', () => { if (!transition && panel.isVisible()) { state.width = panel.getBounds().width;
@@ -222,6 +222,7 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       state.background = false; state.host = 'none'; state.detached = false;
       orb?.hide(); panel?.hide(); publish();
     }
+    if (quitting || main.isDestroyed() || revealMain?.()) return;
     if (main.isMinimized()) main.restore(); main.show(); main.focus();
   }
   async function openPanel(tab) {
@@ -352,6 +353,10 @@ export function createCompanion({ main, origin, preload, icon, directory, secure
       }).finally(() => { closing = undefined; });
       return closing;
     },
-    destroy() { quitting = true; clearTimeout(saveTimer); clearInterval(orbPointerTimer); if (tray && !tray.isDestroyed()) tray.destroy(); orb?.destroy(); panel?.destroy(); }
+    destroy() {
+      quitting = true; clearTimeout(saveTimer); clearInterval(orbPointerTimer);
+      if (tray && !tray.isDestroyed()) tray.destroy();
+      for (const { window } of windows.values()) if (window !== main && !window.isDestroyed()) window.destroy();
+    }
   };
 }
